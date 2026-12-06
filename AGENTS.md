@@ -39,7 +39,8 @@ JSONL v1 rules (`src/record.rs`, `README.md`):
 
 ## Key Directories
 
-- `src/`: all code. Unit tests live in `#[cfg(test)] mod tests` at the end of each file.
+- `src/`: all collector code. Unit tests live in `#[cfg(test)] mod tests` at the end of each file.
+- `overlay/`: experimental overlay prototypes outside the collector build: `quickshell/shell.qml` (niri layer-shell overlay that reads JSONL captures), `win32-probe/` (standalone crate testing layered windows), and `proton-run.sh` (runs a Windows executable in the running game's Proton session). Usage is in each file's header.
 - Generated output (`target/`, `captures/`, `*.jsonl`) is gitignored. The repo has no `tests/`, `scripts/`, `docs/`, CI, toolchain pin, or rustfmt/clippy config.
 
 ## Development Commands

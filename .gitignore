@@ -1,3 +1,4 @@
 /target/
+/overlay/win32-probe/target/
 /captures/
 *.jsonl
