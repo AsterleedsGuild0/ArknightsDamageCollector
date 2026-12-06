@@ -4,7 +4,7 @@
 
 `arknights-damage-collector` is a Windows x64 Rust CLI. It reads cumulative per-operator damage in the garrison protocol mode (卫戍协议, `AutoChessGameMode`) from the official Arknights PC client through read-only process memory, then appends validated snapshots to local JSONL. Only client data layout `2.8.01` is supported (`record::LAYOUT = "windows-pc-2.8.01"`). Out of scope for the collector: per-hit events, overlays, packet capture, memory writes or injection, protection bypass, healing, leaderboard and teammate damage.
 
-The repo is a Cargo workspace: the collector at the root, the Win32 overlay `overlay/win32`, and the Tauri GUI `gui/src-tauri`. The GUI starts the overlay with its saved settings, and the overlay starts the collector and reads its JSONL; neither reads the game process.
+The repo is a Cargo workspace: the collector at the root, the Win32 overlay `overlay/win32`, and the Tauri GUI `gui/src-tauri`. The GUI starts the overlay with its saved settings, and the overlay starts the collector and reads its JSONL; neither reads the game's memory. The overlay only queries the game's window and image name; on Linux the GUI reads the game's `/proc/<pid>/comm` and `/proc/<pid>/environ` to join its Wine session.
 
 ## Architecture & Data Flow
 
