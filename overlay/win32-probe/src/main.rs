@@ -2,10 +2,10 @@
 //! windows pinned to the top-left and bottom-right corners of the Unity client area.
 //!
 //! Usage: `w32probe.exe [--owned]`; under Proton start it with `overlay/proton-run.sh`.
-//! `--owned` makes the game window the owner. Under Proton with xwayland-satellite (niri)
-//! only owned windows follow the game; unowned ones attach to an arbitrary X11 toplevel.
-//! On Windows a cross-process owner attaches both threads' input queues, so a stalled
-//! owned overlay also stalls game input; unowned stays the Windows default until tested.
+//! `--owned` makes the game window the owner. xwayland-satellite (niri) ignores the owner:
+//! it attaches each newly mapped popup to the X11 window the pointer last entered, else the
+//! last focused one. On Windows a cross-process owner attaches both threads' input queues,
+//! so a stalled owned overlay also stalls game input.
 use std::{
     ffi::c_void,
     mem::size_of,

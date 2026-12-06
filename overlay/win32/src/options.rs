@@ -1,0 +1,70 @@
+use std::{ffi::OsString, path::PathBuf};
+
+pub const USAGE: &str = "Usage: arknights-damage-overlay [--collector <exe>] [--output-dir <directory>] [--allow-uac]\n\
+    [--scale <factor>] [--anchor <x>,<y>]\n\n\
+    Starts arknights-damage-collector (default: next to this program) and shows per-operator\n\
+    damage over the game window. On Windows, use the tray icon to hide the panel or exit; the\n\
+    overlay also exits a few seconds after the game closes. Under Wine/Proton there is no tray,\n\
+    and the overlay exits if the game window does not appear within a minute. The panel shows\n\
+    while the game window is active; under Wine/Proton it appears once the pointer is over\n\
+    the game.\n\n\
+    --output-dir: capture directory passed to the collector\n\
+    (default: %LOCALAPPDATA%\\ArknightsDamageCollector\\captures).\n\
+    --allow-uac: passed to the collector.\n\
+    --scale: size multiplier on top of the game-height based scale (0.25 to 4).\n\
+    --anchor: panel top-left corner as fractions of the game client area (default 0.01,0.2).";
+
+#[derive(Debug)]
+pub struct Options {
+    pub collector: Option<PathBuf>,
+    pub output: Option<PathBuf>,
+    pub allow_uac: bool,
+    pub scale: f32,
+    pub anchor: (f32, f32),
+}
+
+/// Returns `Ok(None)` for `--help`.
+pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>, String> {
+    let mut options = Options {
+        collector: None,
+        output: None,
+        allow_uac: false,
+        scale: 1.0,
+        anchor: (0.01, 0.2),
+    };
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let mut value = || {
+            args.next()
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| format!("{} requires a value", arg.to_string_lossy()))
+        };
+        match arg.to_str() {
+            Some("--help" | "-h") => return Ok(None),
+            Some("--allow-uac") => options.allow_uac = true,
+            Some("--collector") => options.collector = Some(value()?.into()),
+            Some("--output-dir") => options.output = Some(value()?.into()),
+            Some("--scale") => {
+                options.scale = value()?
+                    .to_str()
+                    .and_then(|text| text.parse().ok())
+                    .filter(|scale| (0.25..=4.0).contains(scale))
+                    .ok_or("--scale takes a number from 0.25 to 4")?
+            }
+            Some("--anchor") => {
+                options.anchor = value()?
+                    .to_str()
+                    .and_then(anchor)
+                    .ok_or("--anchor takes <x>,<y> fractions from 0 to 1")?
+            }
+            _ => return Err(format!("unknown option {}", arg.to_string_lossy())),
+        }
+    }
+    Ok(Some(options))
+}
+
+fn anchor(text: &str) -> Option<(f32, f32)> {
+    let (x, y) = text.split_once(',')?;
+    let unit = |part: &str| part.trim().parse().ok().filter(|v| (0.0..=1.0).contains(v));
+    Some((unit(x)?, unit(y)?))
+}
