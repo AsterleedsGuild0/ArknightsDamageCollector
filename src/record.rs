@@ -1,0 +1,250 @@
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{self, BufWriter, Write},
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub(crate) const LAYOUT: &str = "windows-pc-2.8.01";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct OperatorDamage {
+    pub physical: f64,
+    pub arts: f64,
+    pub true_damage: f64,
+    pub elemental: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Frame {
+    pub round_marker: u64,
+    pub frame: u32,
+    pub game_seconds: f64,
+    pub ended: bool,
+    pub operators: BTreeMap<String, OperatorDamage>,
+}
+
+pub(crate) struct Observation {
+    pub frame: Frame,
+    pub counters_carried_forward: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct RoundHistory {
+    last: Option<Observation>,
+}
+
+impl RoundHistory {
+    pub fn observe(&mut self, mut frame: Frame) -> Option<&Observation> {
+        let counters_carried_forward = frame.operators.is_empty();
+        let previous = self
+            .last
+            .as_ref()
+            .filter(|last| last.frame.round_marker == frame.round_marker);
+        if let Some(last) = previous {
+            if last.frame.ended && (!frame.ended || counters_carried_forward) {
+                return None;
+            }
+            if counters_carried_forward {
+                if !frame.ended {
+                    return None;
+                }
+                frame.operators.clone_from(&last.frame.operators);
+            }
+            if last.frame == frame && last.counters_carried_forward == counters_carried_forward {
+                return None;
+            }
+        } else if counters_carried_forward {
+            return None;
+        }
+        Some(self.last.insert(Observation {
+            frame,
+            counters_carried_forward,
+        }))
+    }
+}
+
+#[derive(Serialize)]
+struct Entry<'a> {
+    schema_version: u32,
+    source_layout: &'static str,
+    capture_id: &'a str,
+    stream_id: u64,
+    counters_carried_forward: bool,
+    #[serde(flatten)]
+    frame: &'a Frame,
+}
+
+pub(crate) struct Recorder {
+    id: String,
+    path: PathBuf,
+    file: Option<BufWriter<File>>,
+}
+
+impl Recorder {
+    pub fn new(directory: PathBuf) -> io::Result<Self> {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos();
+        let id = format!("{}-{}", nonce, std::process::id());
+        let path = directory.join(format!("{id}.jsonl"));
+        Ok(Self {
+            id,
+            path,
+            file: None,
+        })
+    }
+
+    pub fn append(&mut self, stream_id: u64, observation: &Observation) -> io::Result<()> {
+        let sink = match &mut self.file {
+            Some(sink) => sink,
+            slot @ None => {
+                let parent = self
+                    .path
+                    .parent()
+                    .expect("recording path includes an output directory");
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+                let file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&self.path)?;
+                eprintln!("Recording to {}", self.path.display());
+                slot.insert(BufWriter::new(file))
+            }
+        };
+        serde_json::to_writer(
+            &mut *sink,
+            &Entry {
+                schema_version: 1,
+                source_layout: LAYOUT,
+                capture_id: &self.id,
+                stream_id,
+                counters_carried_forward: observation.counters_carried_forward,
+                frame: &observation.frame,
+            },
+        )?;
+        sink.write_all(b"\n")?;
+        sink.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(round_marker: u64, value: f64) -> Frame {
+        Frame {
+            round_marker,
+            frame: 57,
+            game_seconds: 2.5,
+            ended: false,
+            operators: [(
+                "char_test".into(),
+                OperatorDamage {
+                    physical: value,
+                    arts: 0.25,
+                    true_damage: 0.0,
+                    elemental: 4.5,
+                },
+            )]
+            .into(),
+        }
+    }
+
+    #[test]
+    fn an_empty_teardown_does_not_erase_damage_or_duplicate_the_end() {
+        let mut history = RoundHistory::default();
+        let raw = frame(2, 123.75);
+        assert_eq!(
+            history.observe(raw.clone()).map(|item| &item.frame),
+            Some(&raw)
+        );
+        assert!(history.observe(raw.clone()).is_none());
+        let mut empty = raw.clone();
+        empty.operators.clear();
+        assert!(history.observe(empty.clone()).is_none());
+        empty.ended = true;
+        let accepted = history.observe(empty.clone()).unwrap();
+        assert!(accepted.frame.ended);
+        assert!(accepted.counters_carried_forward);
+        assert_eq!(accepted.frame.operators, raw.operators);
+        assert!(history.observe(empty.clone()).is_none());
+        let mut confirmed = raw.clone();
+        confirmed.ended = true;
+        let accepted = history.observe(confirmed).unwrap();
+        assert!(!accepted.counters_carried_forward);
+        assert!(history.observe(empty).is_none());
+        assert!(history.observe(raw).is_none());
+    }
+
+    #[test]
+    fn a_real_settlement_correction_survives_and_no_damage_crosses_rounds() {
+        let mut history = RoundHistory::default();
+        history.observe(frame(2, 10.0));
+        let mut final_frame = frame(2, 27.5);
+        final_frame.ended = true;
+        assert_eq!(
+            history.observe(final_frame.clone()).map(|item| &item.frame),
+            Some(&final_frame)
+        );
+
+        let mut corrected = final_frame;
+        corrected.operators.get_mut("char_test").unwrap().physical = 28.0;
+        assert_eq!(
+            history.observe(corrected.clone()).map(|item| &item.frame),
+            Some(&corrected)
+        );
+
+        let mut next_empty = frame(3, 0.0);
+        next_empty.operators.clear();
+        next_empty.ended = true;
+        assert!(history.observe(next_empty).is_none());
+        let next = frame(3, 0.0);
+        assert_eq!(
+            history.observe(next.clone()).map(|item| &item.frame),
+            Some(&next)
+        );
+    }
+
+    #[test]
+    fn appended_lines_are_readable_before_the_recorder_closes() -> io::Result<()> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "arknights-damage-test-{}-{now}",
+            std::process::id()
+        ));
+        let mut recorder = Recorder::new(dir.clone())?;
+        assert!(!dir.exists());
+        let first = frame(2, 123.75);
+        let mut last = first.clone();
+        last.ended = true;
+        let mut history = RoundHistory::default();
+        recorder.append(8, history.observe(first.clone()).unwrap())?;
+        let mut ended_without_counters = last.clone();
+        ended_without_counters.operators.clear();
+        recorder.append(8, history.observe(ended_without_counters).unwrap())?;
+        let text = fs::read_to_string(&recorder.path)?;
+        assert!(text.ends_with('\n'));
+        let mut lines = text.lines();
+        for (expected, carried) in [(first, false), (last, true)] {
+            let value: serde_json::Value = serde_json::from_str(lines.next().unwrap())?;
+            assert_eq!(value["schema_version"], 1);
+            assert_eq!(value["stream_id"], 8);
+            assert_eq!(value["capture_id"], recorder.id);
+            assert_eq!(value["counters_carried_forward"], carried);
+            assert_eq!(serde_json::from_value::<Frame>(value)?, expected);
+        }
+        assert_eq!(lines.next(), None);
+        drop(recorder);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+}
