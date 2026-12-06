@@ -1,0 +1,136 @@
+//! Finds the official client's window and its client area in screen pixels.
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use windows_sys::{
+    Win32::{
+        Foundation::{HWND, LPARAM, POINT, RECT},
+        Graphics::Gdi::ClientToScreen,
+        System::{
+            LibraryLoader::{GetModuleHandleW, GetProcAddress},
+            Threading::{
+                OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+                QueryFullProcessImageNameW,
+            },
+        },
+        UI::WindowsAndMessaging::{
+            EnumWindows, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow,
+            GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+        },
+    },
+    core::BOOL,
+};
+
+const GAME_EXE: &str = "Arknights.exe";
+const GAME_CLASS: &str = "UnityWndClass";
+
+pub enum Lookup {
+    None,
+    One(HWND),
+    /// More than one client is running; like the collector, the overlay does not pick one.
+    Many,
+}
+
+pub fn find() -> Lookup {
+    let mut found: Vec<(HWND, u32)> = Vec::new();
+    // SAFETY: The callback only runs during this call, while `found` is alive.
+    unsafe { EnumWindows(Some(collect), (&raw mut found) as LPARAM) };
+    let Some(&(hwnd, pid)) = found.first() else {
+        return Lookup::None;
+    };
+    if found.iter().any(|&(_, other)| other != pid) {
+        Lookup::Many
+    } else {
+        Lookup::One(hwnd)
+    }
+}
+
+unsafe extern "system" fn collect(hwnd: HWND, found: LPARAM) -> BOOL {
+    // SAFETY: `find` passes a pointer to its live vector.
+    let found = unsafe { &mut *(found as *mut Vec<(HWND, u32)>) };
+    let mut class = [0u16; 32];
+    // SAFETY: The buffer length is passed alongside the buffer.
+    let length = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+    let visible = unsafe { IsWindowVisible(hwnd) } != 0;
+    if visible && String::from_utf16_lossy(&class[..length.max(0) as usize]) == GAME_CLASS {
+        let mut pid = 0;
+        // SAFETY: `hwnd` comes from EnumWindows and `pid` is a valid out pointer.
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if is_game_process(pid) {
+            found.push((hwnd, pid));
+        }
+    }
+    1
+}
+
+fn is_game_process(pid: u32) -> bool {
+    // SAFETY: A failed open returns null and is handled below.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return false;
+    }
+    // SAFETY: OpenProcess returned a handle that nothing else owns.
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    let mut name = [0u16; 1024];
+    let mut length = name.len() as u32;
+    // SAFETY: `length` holds the buffer capacity in characters.
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            process.as_raw_handle(),
+            PROCESS_NAME_WIN32,
+            name.as_mut_ptr(),
+            &mut length,
+        )
+    };
+    ok != 0
+        && String::from_utf16_lossy(&name[..length as usize])
+            .rsplit(['\\', '/'])
+            .next()
+            .is_some_and(|base| base.eq_ignore_ascii_case(GAME_EXE))
+}
+
+pub fn is_alive(hwnd: HWND) -> bool {
+    // SAFETY: IsWindow accepts any handle value.
+    unsafe { IsWindow(hwnd) != 0 }
+}
+
+pub fn is_foreground(hwnd: HWND) -> bool {
+    // SAFETY: No arguments.
+    unsafe { GetForegroundWindow() == hwnd }
+}
+
+pub fn cursor_in(rect: &RECT) -> bool {
+    let mut cursor = POINT { x: 0, y: 0 };
+    // SAFETY: `cursor` is a valid out pointer.
+    let known = unsafe { GetCursorPos(&mut cursor) } != 0;
+    known
+        && (rect.left..rect.right).contains(&cursor.x)
+        && (rect.top..rect.bottom).contains(&cursor.y)
+}
+
+/// The client area in screen pixels, or `None` while the window is minimized or gone.
+pub fn client_rect(hwnd: HWND) -> Option<RECT> {
+    let mut client = RECT::default();
+    let mut origin = POINT { x: 0, y: 0 };
+    // SAFETY: Out pointers are valid; the calls fail harmlessly for a destroyed window.
+    let ok = unsafe {
+        IsWindow(hwnd) != 0
+            && IsIconic(hwnd) == 0
+            && GetClientRect(hwnd, &mut client) != 0
+            && ClientToScreen(hwnd, &mut origin) != 0
+    };
+    (ok && client.right > 0 && client.bottom > 0).then(|| RECT {
+        left: origin.x,
+        top: origin.y,
+        right: origin.x + client.right,
+        bottom: origin.y + client.bottom,
+    })
+}
+
+/// Wine exports `wine_get_version` from ntdll; Windows does not.
+pub fn under_wine() -> bool {
+    let ntdll: Vec<u16> = "ntdll.dll".encode_utf16().chain([0]).collect();
+    // SAFETY: Both names are NUL-terminated; ntdll is always loaded.
+    unsafe {
+        let module = GetModuleHandleW(ntdll.as_ptr());
+        !module.is_null() && GetProcAddress(module, c"wine_get_version".as_ptr().cast()).is_some()
+    }
+}
