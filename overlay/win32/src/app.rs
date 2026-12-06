@@ -231,6 +231,15 @@ impl App {
                 let since = *self.missing_since.get_or_insert(now);
                 let limit = if self.seen_game { GAME_GONE } else { GAME_WAIT };
                 if now - since >= limit {
+                    // A launcher reading stderr (the GUI) shows this as the exit reason.
+                    eprintln!(
+                        "{}",
+                        if self.seen_game {
+                            "The game window closed."
+                        } else {
+                            "No game window appeared within a minute."
+                        }
+                    );
                     self.quit = true;
                 }
             }
@@ -460,8 +469,10 @@ fn message(text: &str, style: MESSAGEBOX_STYLE) {
     unsafe { MessageBoxW(null_mut(), text.as_ptr(), caption.as_ptr(), style) };
 }
 
-/// Shows the error and exits; a running collector ends with the job handle.
+/// Shows the error, also on stderr for a launcher, and exits; a running collector ends with the
+/// job handle.
 fn fail(text: &str) -> ! {
+    eprintln!("{text}");
     message(text, MB_OK | MB_ICONERROR);
     std::process::exit(1)
 }

@@ -32,6 +32,20 @@ Exiting the main process disconnects the child's data channel.
 
 Records are saved to `%LOCALAPPDATA%\ArknightsDamageCollector\captures` by default. A file is created only after a valid frame with operator counters is received. Each record is flushed as soon as it is written, so readers can open a file that is still being written. If the last line is incomplete, wait for it or ignore it; never treat it as zero.
 
+## GUI and overlay (experimental)
+
+`arknights-damage-gui` is a settings window and launcher. Its Overlay page starts `arknights-damage-overlay.exe` with the saved settings; the overlay starts the collector and shows per-operator total damage and 5-second DPS in a click-through panel over the game window. Stopping the overlay, or closing the GUI, also stops the collector. The panel shows only while the game window is active. The Settings page has two tabs: Overlay (panel scale and position) and Capture (capture directory and `--allow-uac`). Settings are saved as `settings.json` in the app config directory.
+
+Keep `arknights-damage-gui`, `arknights-damage-overlay.exe`, and `arknights-damage-collector.exe` in the same folder. Building needs Rust 1.90+ and [Bun](https://bun.sh); on Linux also the Tauri WebKitGTK prerequisites.
+
+```bash
+cd gui
+bun install --frozen-lockfile
+bun run tauri build --no-bundle
+```
+
+On Linux with Proton, run the Linux build of the GUI next to the Windows builds of the overlay and collector. Start the game first: the GUI starts the overlay inside the game's Wine/Proton session, so the overlay and collector see the game. There the panel appears once the pointer is over the game, and an absolute Linux capture directory is passed to the collector as a `Z:` path.
+
 ## JSONL v1
 
 Each line is a cumulative snapshot, not a damage event. A round is identified by `capture_id`, `stream_id`, and `round_marker`. A reconnect gets a new stream ID. `round_marker` is a grouping marker internal to the collector, not the round number shown in the game HUD.

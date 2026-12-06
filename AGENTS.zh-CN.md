@@ -2,7 +2,9 @@
 
 ## 项目概览
 
-`arknights-damage-collector` 是一个 Windows x64 Rust 命令行程序。它以只读方式读取《明日方舟》官方 PC 客户端卫戍协议模式（`AutoChessGameMode`）中每名干员的累计伤害，把通过校验的快照追加写入本地 JSONL。只支持客户端数据布局 `2.8.01`（`record::LAYOUT = "windows-pc-2.8.01"`）。不在范围内：逐击事件、悬浮窗、抓包、内存写入或注入、绕过保护、治疗量、领袖榜和队友伤害。
+`arknights-damage-collector` 是一个 Windows x64 Rust 命令行程序。它以只读方式读取《明日方舟》官方 PC 客户端卫戍协议模式（`AutoChessGameMode`）中每名干员的累计伤害，把通过校验的快照追加写入本地 JSONL。只支持客户端数据布局 `2.8.01`（`record::LAYOUT = "windows-pc-2.8.01"`）。采集器的范围之外：逐击事件、悬浮窗、抓包、内存写入或注入、绕过保护、治疗量、领袖榜和队友伤害。
+
+仓库是一个 Cargo workspace：根目录是采集器，`overlay/win32` 是 Win32 覆盖层，`gui/src-tauri` 是 Tauri GUI。GUI 按保存的设置启动覆盖层，覆盖层再启动采集器并读取其 JSONL；两者都不读取游戏进程。
 
 ## 架构与数据流
 
@@ -40,7 +42,8 @@ JSONL v1 规则（见 `src/record.rs`、`README.zh-CN.md`）：
 ## 关键目录
 
 - `src/`：采集器的全部代码。单元测试位于各文件末尾的 `#[cfg(test)] mod tests`。
-- `overlay/`：实验性覆盖层，不参与采集器构建：`win32/`（独立 crate `arknights-damage-overlay`：在关闭即结束的 Job Object 中以子进程启动采集器，追读其 JSONL 记录，并在游戏上绘制点击穿透的分层面板；`cargo test` 可在任意平台运行其记录解析测试）、`quickshell/shell.qml`（niri 下读取 JSONL 记录的 layer-shell 覆盖层）、`win32-probe/`（测试分层窗口的独立 crate）、`proton-run.sh`（在正在运行的游戏 Proton 会话中启动 Windows 程序）。用法见各文件开头注释。
+- `gui/`：Tauri 2 配置 GUI（Bun、Vue 3、TypeScript、Vuetify `md3` blueprint、Pinia）。`gui/src-tauri` 是 crate `arknights-damage-gui`：负责应用配置目录下的设置 JSON，以及覆盖层启动器（Windows 上直接启动；Linux 上启动到正在运行的游戏所在的 Wine/Proton 会话中）。前端位于 `gui/src`。
+- `overlay/`：实验性覆盖层，不参与采集器构建：`win32/`（crate `arknights-damage-overlay`：在关闭即结束的 Job Object 中以子进程启动采集器，追读其 JSONL 记录，并在游戏上绘制点击穿透的分层面板；`cargo test` 可在任意平台运行其记录解析测试）、`quickshell/shell.qml`（niri 下读取 JSONL 记录的 layer-shell 覆盖层）、`win32-probe/`（测试分层窗口的独立 crate，不在 workspace 内）、`proton-run.sh`（在正在运行的游戏 Proton 会话中启动 Windows 程序）。用法见各文件开头注释。
 - 生成物（`target/`、`captures/`、`*.jsonl`）已被 Git 忽略。仓库没有 `tests/`、`scripts/`、`docs/` 目录，也没有 CI、工具链版本锁定或 rustfmt/clippy 配置。
 
 ## 开发命令
@@ -58,7 +61,19 @@ cargo run --release --locked -- --output-dir ./captures   # 实战采集：须�
 cargo run --release --locked -- --allow-uac  # 仅在普通运行输出 open_read_handle 和 os error 5 之后使用
 ```
 
-`src/main.rs` 开头用 `compile_error!` 拒绝 Windows x86-64 以外的所有目标，所以在 Linux 或 macOS 上连 `cargo check` 都会失败。安装 rustup 目标 `x86_64-pc-windows-msvc` 后，加 `--target` 交叉检查也许能完成类型检查，但未经验证。
+`src/main.rs` 开头用 `compile_error!` 拒绝 Windows x86-64 以外的所有目标，所以在 Linux 或 macOS 上连 `cargo check` 都会失败；在这些平台上运行 workspace 命令时必须用 `-p` 指定包。
+
+在任意平台上检查 workspace 的其他成员（Linux 需要 Tauri 的 WebKitGTK 依赖）：
+
+```bash
+cargo test --locked -p arknights-damage-overlay -p arknights-damage-gui
+cargo clippy --locked -p arknights-damage-overlay -p arknights-damage-gui --all-targets -- -D warnings
+cd gui && bun install --frozen-lockfile && bun run typecheck && bun run lint && bun run build
+cd gui && bun run tauri dev                  # 带 Vite 开发服务器的 GUI
+cd gui && bun run tauri build --no-bundle    # 为当前平台构建发布版 GUI
+```
+
+在 Linux 上，用 `cargo build --locked --release --target x86_64-pc-windows-gnullvm -p arknights-damage-collector -p arknights-damage-overlay -p arknights-damage-gui` 配合 llvm-mingw 工具链可交叉构建这三个程序（把 `CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER` 设为其中的 `x86_64-w64-mingw32-clang`，并把它的 `bin` 加入 `PATH`；需先构建 `gui/dist`）。这样构建的程序运行时要从同目录加载 `libunwind.dll`，GUI 还要加载 `WebView2Loader.dll`；正式发布版使用 MSVC 工具链。
 
 ## 代码约定与常用模式
 
@@ -108,17 +123,22 @@ cargo run --release --locked -- --allow-uac  # 仅在普通运行输出 open_rea
 |`src/record.rs`|`Frame`/`OperatorDamage`、`RoundHistory`、`Recorder`、JSONL v1 的 `Entry`|
 |`README.md`、`README.zh-CN.md`|用户文档（英文、简体中文）：用法、UAC 行为、JSONL v1 字段表；两份内容保持一致|
 |`AGENTS.md`、`AGENTS.zh-CN.md`|本指南的英文版和简体中文版；两份内容保持一致|
-|`Cargo.toml`、`Cargo.lock`|最低工具链版本、依赖、`windows-sys` 特性列表；锁文件已提交|
+|`Cargo.toml`、`Cargo.lock`|workspace 成员、最低工具链版本、采集器依赖和 `windows-sys` 特性列表；整个 workspace 共用一个已提交的锁文件|
+|`overlay/win32/src/app.rs`|覆盖层生命周期：采集器子进程、查找游戏窗口、面板的焦点与指针判断、托盘（仅 Windows）|
+|`gui/src-tauri/src/main.rs`|Tauri 命令（`load_settings`、`save_settings`、`start_overlay`、`stop_overlay`、`overlay_status`）；退出时停止覆盖层|
+|`gui/src-tauri/src/settings.rs`、`launcher.rs`|设置 JSON 及其对应的覆盖层参数；覆盖层的启动和停止，以及查找 Proton 会话|
+|`gui/src/`|Vue 应用：导航抽屉、覆盖层控制页、设置标签页、由种子色生成 Material 3 配色（`theme.ts`）|
 
 ## 运行环境与工具
 
 - Rust 1.90+（`rust-version`）、2024 edition、Windows x64 MSVC 工具链、PowerShell 7。Cargo 命令一律加 `--locked`。
-- 依赖只有 `windows-sys` 0.61（仅在 `cfg(windows)` 下引入）、`serde`（启用 derive）、`serde_json` 和 `ctrlc`，没有开发依赖。需要新的 Win32 API 时，优先在 `Cargo.toml` 中启用 `windows-sys` 的对应特性，不要新增 crate。项目不使用 Node.js 或 Bun。
+- 采集器的依赖只有 `windows-sys` 0.61（仅在 `cfg(windows)` 下引入）、`serde`（启用 derive）、`serde_json` 和 `ctrlc`，没有开发依赖。需要新的 Win32 API 时，优先在 `Cargo.toml` 中启用 `windows-sys` 的对应特性，不要新增 crate。Tauri 及其依赖树只属于 `gui/src-tauri`。
+- GUI 前端只用 Bun（不用 npm 或 pnpm），`gui/bun.lock` 已提交。ESLint 只检查正确性，格式交给 oxfmt（`bun run format`）。TypeScript 保持 6.x，因为 vue-tsc 和 typescript-eslint 需要它的 JavaScript API。`@tauri-apps/api` 和 `@tauri-apps/cli` 必须与 `tauri` crate 保持相同的次版本号，否则 Tauri CLI 拒绝构建。
 - 默认输出目录是 `%LOCALAPPDATA%\ArknightsDamageCollector\captures`。不要提交采集记录，也不要同时运行其他读取同一游戏进程的工具。
 
 ## 测试与质量检查
 
-- 共 17 个 Rust 内置的 `#[cfg(test)]` 单元测试，用 `cargo test --locked <module>::tests` 按模块运行。测试名是描述行为的短句，例如 `rejects_clock_or_object_changes_during_counter_read`。
+- 采集器有 17 个 Rust 内置的 `#[cfg(test)]` 单元测试，用 `cargo test --locked <module>::tests` 按模块运行。覆盖层有记录解析测试（`capture::tests`），GUI 有设置和 Proton 会话测试（`settings::tests`、`launcher::proton::tests`），两者都能在 Linux 上运行。测试名是描述行为的短句，例如 `rejects_clock_or_object_changes_during_counter_read`。
 - 测试夹具：
   - `battle::tests::Scene`：基于稀疏字节表的 `Memory` 实现，读取缺失字节会返回错误，而不是零。`Racing` 在读取伤害后修改后续读取结果；`Denied` 总是返回 `PermissionDenied`。
   - `record::tests`：使用以 PID 和时间命名的临时目录，测试结束时删除。
