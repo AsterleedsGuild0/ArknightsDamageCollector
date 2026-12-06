@@ -126,7 +126,7 @@ Hard invariants:
 |`Cargo.toml`, `Cargo.lock`|Workspace members, toolchain floor, collector dependencies and `windows-sys` features; one lockfile for the workspace, committed|
 |`overlay/win32/src/app.rs`|Overlay lifecycle: collector child, game window lookup, focus and pointer gating for the panel, tray (Windows only)|
 |`gui/src-tauri/src/main.rs`|Tauri commands (`load_settings`, `save_settings`, `start_overlay`, `stop_overlay`, `overlay_status`); stops the overlay on exit|
-|`gui/src-tauri/src/settings.rs`, `launcher.rs`|Settings JSON and its overlay options; overlay start/stop and the Proton session lookup|
+|`gui/src-tauri/src/settings.rs`, `launcher.rs`|Settings JSON and its overlay options; overlay start/stop (a kill-on-close job on Windows; on Linux the Proton session lookup and replacing an overlay left from an earlier session before Start)|
 |`gui/src/`|Vue app: navigation drawer, overlay control page, settings tabs, Material 3 colors from a seed (`theme.ts`)|
 
 ## Runtime/Tooling Preferences

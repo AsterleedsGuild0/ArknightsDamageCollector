@@ -29,15 +29,36 @@ pub fn overlay_path() -> io::Result<PathBuf> {
 pub struct Overlay {
     child: Child,
     last_line: Arc<Mutex<Option<String>>>,
+    /// Kill-on-close job holding the overlay: if this program dies without stopping it, Windows
+    /// ends the overlay, which ends the collector through its own job.
+    #[cfg(windows)]
+    _job: std::os::windows::io::OwnedHandle,
+    /// Wine command lines of the overlay and the collector it starts.
+    #[cfg(unix)]
+    programs: [String; 2],
 }
 
 impl Overlay {
     pub fn start(overlay: &Path, settings: &Settings) -> io::Result<Self> {
-        let mut child = command(overlay, settings)?
+        let mut command = command(overlay, settings)?;
+        #[cfg(unix)]
+        let programs = programs(overlay);
+        // Nothing ends the overlay under Wine when a previous GUI died without stopping it; it
+        // would also hold the overlay's single-instance lock. Replace it.
+        #[cfg(unix)]
+        end(&programs, None)?;
+        #[cfg(windows)]
+        let job = job::kill_on_close()?;
+        let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()?;
+        #[cfg(windows)]
+        if let Err(error) = job::assign(&job, &child) {
+            let _ = child.kill();
+            return Err(error);
+        }
         let last_line = Arc::new(Mutex::new(None));
         if let Some(stderr) = child.stderr.take() {
             // The overlay writes why it exits to stderr; keep the latest line until the pipe closes.
@@ -52,7 +73,14 @@ impl Overlay {
                 }
             });
         }
-        Ok(Self { child, last_line })
+        Ok(Self {
+            child,
+            last_line,
+            #[cfg(windows)]
+            _job: job,
+            #[cfg(unix)]
+            programs,
+        })
     }
 
     /// `Some` once the overlay has exited on its own.
@@ -73,7 +101,13 @@ impl Overlay {
         if self.child.try_wait()?.is_some() {
             return Ok(());
         }
-        terminate(&mut self.child)
+        #[cfg(windows)]
+        {
+            self.child.kill()?;
+            self.child.wait().map(drop)
+        }
+        #[cfg(unix)]
+        end(&self.programs, Some(&mut self.child))
     }
 }
 
@@ -85,9 +119,52 @@ fn command(overlay: &Path, settings: &Settings) -> io::Result<Command> {
 }
 
 #[cfg(windows)]
-fn terminate(child: &mut Child) -> io::Result<()> {
-    child.kill()?;
-    child.wait().map(drop)
+mod job {
+    use std::{
+        io,
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        process::Child,
+        ptr::null,
+    };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    /// A job whose processes end when its last handle closes, including when this program dies.
+    pub fn kill_on_close() -> io::Result<OwnedHandle> {
+        // SAFETY: Null attributes and name create an anonymous job owned by the returned handle.
+        let job = unsafe { CreateJobObjectW(null(), null()) };
+        if job.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: CreateJobObjectW returned a valid handle that nothing else owns.
+        let job = unsafe { OwnedHandle::from_raw_handle(job) };
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: The structure matches the information class and outlives the call.
+        let set = unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if set == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+
+    pub fn assign(job: &OwnedHandle, child: &Child) -> io::Result<()> {
+        // SAFETY: Both handles are open for the duration of the call.
+        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(unix)]
@@ -105,24 +182,27 @@ fn command(overlay: &Path, settings: &Settings) -> io::Result<Command> {
     Ok(command)
 }
 
-/// Wine's `start.exe` (the child) and the overlay share a process group, but Wine starts the
-/// collector in a session of its own; the overlay's kill-on-close job ends it. The overlay is also
-/// signalled by its Wine command line in case it runs outside the group. Returns once the child,
-/// the overlay and the collector are all gone.
 #[cfg(unix)]
-fn terminate(child: &mut Child) -> io::Result<()> {
-    use std::{thread::sleep, time::Duration};
-    let overlay = overlay_path()?;
-    let programs = [
-        proton::windows_path(&overlay),
+fn programs(overlay: &Path) -> [String; 2] {
+    [
+        proton::windows_path(overlay),
         proton::windows_path(&overlay.with_file_name(COLLECTOR_EXE)),
-    ];
-    let group = -(child.id() as libc::pid_t);
+    ]
+}
+
+/// Ends the overlay and the collector, plus `child` (Wine's `start.exe`) and its process group
+/// when given. The overlay shares that group, but Wine starts the collector in a session of its
+/// own; the overlay's kill-on-close job ends it. The overlay is also signalled by its Wine command
+/// line, which covers one left from an earlier session. Returns once all of them are gone.
+#[cfg(unix)]
+fn end(programs: &[String; 2], mut child: Option<&mut Child>) -> io::Result<()> {
+    use std::{thread::sleep, time::Duration};
+    let group = child.as_ref().map(|child| -(child.id() as libc::pid_t));
     for (signal, targets) in [
         (libc::SIGTERM, &programs[..1]),
         (libc::SIGKILL, &programs[..]),
     ] {
-        for pid in proton::pids_running(targets)?.into_iter().chain([group]) {
+        for pid in proton::pids_running(targets)?.into_iter().chain(group) {
             // SAFETY: Signals the child's own process group or a process running our programs.
             if unsafe { libc::kill(pid, signal) } != 0 {
                 let error = io::Error::last_os_error();
@@ -132,7 +212,11 @@ fn terminate(child: &mut Child) -> io::Result<()> {
             }
         }
         for _ in 0..50 {
-            if child.try_wait()?.is_some() && proton::pids_running(&programs)?.is_empty() {
+            let child_gone = match child.as_deref_mut() {
+                Some(child) => child.try_wait()?.is_some(),
+                None => true,
+            };
+            if child_gone && proton::pids_running(programs)?.is_empty() {
                 return Ok(());
             }
             sleep(Duration::from_millis(100));

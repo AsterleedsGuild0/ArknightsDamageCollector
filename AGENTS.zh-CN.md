@@ -126,7 +126,7 @@ cd gui && bun run tauri build --no-bundle    # 为当前平台构建发布版 GU
 |`Cargo.toml`、`Cargo.lock`|workspace 成员、最低工具链版本、采集器依赖和 `windows-sys` 特性列表；整个 workspace 共用一个已提交的锁文件|
 |`overlay/win32/src/app.rs`|覆盖层生命周期：采集器子进程、查找游戏窗口、面板的焦点与指针判断、托盘（仅 Windows）|
 |`gui/src-tauri/src/main.rs`|Tauri 命令（`load_settings`、`save_settings`、`start_overlay`、`stop_overlay`、`overlay_status`）；退出时停止覆盖层|
-|`gui/src-tauri/src/settings.rs`、`launcher.rs`|设置 JSON 及其对应的覆盖层参数；覆盖层的启动和停止，以及查找 Proton 会话|
+|`gui/src-tauri/src/settings.rs`、`launcher.rs`|设置 JSON 及其对应的覆盖层参数；覆盖层的启动和停止（Windows 上使用关闭即结束的 Job Object；Linux 上查找 Proton 会话，并在 Start 前替换上一次会话残留的覆盖层）|
 |`gui/src/`|Vue 应用：导航抽屉、覆盖层控制页、设置标签页、由种子色生成 Material 3 配色（`theme.ts`）|
 
 ## 运行环境与工具

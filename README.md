@@ -34,7 +34,7 @@ Records are saved to `%LOCALAPPDATA%\ArknightsDamageCollector\captures` by defau
 
 ## GUI and overlay (experimental)
 
-`arknights-damage-gui` is a settings window and launcher. Its Overlay page starts `arknights-damage-overlay.exe` with the saved settings; the overlay starts the collector and shows per-operator total damage and 5-second DPS in a click-through panel over the game window. Stopping the overlay, or closing the GUI, also stops the collector. The panel shows only while the game window is active. The Settings page has two tabs: Overlay (panel scale and position) and Capture (capture directory and `--allow-uac`). Settings are saved as `settings.json` in the app config directory.
+`arknights-damage-gui` is a settings window and launcher. Its Overlay page starts `arknights-damage-overlay.exe` with the saved settings; the overlay starts the collector and shows per-operator total damage and 5-second DPS in a click-through panel over the game window. Stopping the overlay, or closing the GUI, also stops the collector. If the GUI ends abnormally, Windows ends the overlay and the collector with it; under Proton they stop when the game closes, and the next Start replaces them. The panel shows only while the game window is active. The Settings page has two tabs: Overlay (panel scale and position) and Capture (capture directory and `--allow-uac`). Settings are saved as `settings.json` in the app config directory.
 
 Keep `arknights-damage-gui`, `arknights-damage-overlay.exe`, and `arknights-damage-collector.exe` in the same folder. Building needs Rust 1.90+ and [Bun](https://bun.sh); on Linux also the Tauri WebKitGTK prerequisites.
 

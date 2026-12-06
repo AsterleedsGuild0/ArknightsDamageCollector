@@ -27,7 +27,7 @@ cargo run --release --locked -- --allow-uac
 
 ## GUI 与覆盖层（实验性）
 
-`arknights-damage-gui` 是设置窗口兼启动器。在“Overlay”页按保存的设置启动 `arknights-damage-overlay.exe`；覆盖层再启动采集器，并在游戏窗口上用点击穿透的面板显示每名干员的总伤害和 5 秒 DPS。停止覆盖层或关闭 GUI 时，采集器也会一同停止。面板只在游戏窗口处于活动状态时显示。“Settings”页有两个标签页：Overlay（面板缩放和位置）与 Capture（记录目录和 `--allow-uac`）。设置保存在应用配置目录下的 `settings.json` 中。
+`arknights-damage-gui` 是设置窗口兼启动器。在“Overlay”页按保存的设置启动 `arknights-damage-overlay.exe`；覆盖层再启动采集器，并在游戏窗口上用点击穿透的面板显示每名干员的总伤害和 5 秒 DPS。停止覆盖层或关闭 GUI 时，采集器也会一同停止。GUI 异常退出时，Windows 会把覆盖层和采集器一起结束；在 Proton 下它们会在游戏关闭时停止，下次点 Start 时也会被替换。面板只在游戏窗口处于活动状态时显示。“Settings”页有两个标签页：Overlay（面板缩放和位置）与 Capture（记录目录和 `--allow-uac`）。设置保存在应用配置目录下的 `settings.json` 中。
 
 `arknights-damage-gui`、`arknights-damage-overlay.exe`、`arknights-damage-collector.exe` 需放在同一目录。构建需要 Rust 1.90+ 和 [Bun](https://bun.sh)；Linux 上还需要 Tauri 的 WebKitGTK 依赖。
 
