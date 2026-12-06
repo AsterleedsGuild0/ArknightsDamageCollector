@@ -1,57 +1,133 @@
 # Repository Guidelines
 
-## 项目概览
+## Project Overview
 
-这是一个 Windows x64 Rust 命令行采集器，读取《明日方舟》官方 PC 客户端卫戍协议模式的累计伤害，并写入本地 JSONL。支持的客户端数据布局为 `2.8.01`。不记录逐击事件，不提供悬浮窗，也不抓包。
+`arknights-damage-collector` is a Windows x64 Rust CLI. It reads cumulative per-operator damage in the garrison protocol mode (卫戍协议, `AutoChessGameMode`) from the official Arknights PC client through read-only process memory, then appends validated snapshots to local JSONL. Only client data layout `2.8.01` is supported (`record::LAYOUT = "windows-pc-2.8.01"`). Out of scope: per-hit events, overlays, packet capture, memory writes or injection, protection bypass, healing, leaderboard and teammate damage.
 
-## 架构与数据流
+## Architecture & Data Flow
 
-`Monitor` 只在找到唯一候选客户端时继续。Windows 适配层验证可执行文件身份并打开只读句柄；解码器校验布局和读数一致性，生成 `Frame`。`RoundHistory` 去重并处理结算，`Recorder` 逐行追加和刷新 JSONL。使用 UAC 时，采集子进程通过经双端验证的本地 IPC 发送有效帧，只有主进程写记录。
+Single binary crate. All modules are declared in `src/main.rs`, and shared items are `pub(crate)`.
 
-JSONL v1 的每行是累计快照，不是伤害增量。按 `capture_id`、`stream_id` 和 `round_marker` 分组，以该组最后一帧有效数据为观测伤害。`round_marker` 不是游戏界面上的回合编号。不要累加各帧总伤、把缺失值补成零，或把采集间隔当成结算。`counters_carried_forward` 标明计数是否沿用前一帧；文件格式不依赖 Windows 读取器。
+1. `collect()` polls every 500 ms with `thread::park_timeout`. `windows::discover()` returns `Target::{Idle, MultipleGames, Game(pid)}` by exact `Arknights.exe` basename. It never chooses between multiple clients.
+2. `Monitor::step()` is the state machine. It returns a `Status`, which is printed only when it changes. For a new PID, `Game::attach()`:
+   1. Opens a limited query handle.
+   2. Checks the image basename, the x64 PE32+ headers, and the Authenticode publisher `Shanghai Hypergryph Network Technology Co., Ltd.`.
+   3. Opens a `PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ` handle and uses `CompareObjectHandles` to guard against PID reuse.
+   4. Locates the sibling `GameAssembly.dll` image.
 
-## 关键目录
+   Each new attachment gets `stream_id += 1` and a fresh `RoundHistory`.
+3. `worker::sample()` calls `Decoder::sample(&impl Memory, Image)`, which returns `Snapshot::{Waiting, Live(Frame)}`. `worker::classify()` maps the result to a `worker::Message`.
+4. `Message::Frame` goes through `RoundHistory::observe()`, which deduplicates frames and carries counters forward at settlement, then to `Recorder::append()`.
+5. Elevated path: `uac::Session::launch()` starts the same executable with `ShellExecuteExW("runas")` and the hidden arguments `--uac-reader <token> <parent_pid> <game_pid>`. The child runs `worker::serve()` and streams `Message`s over a named pipe. The parent drains up to 8 messages per tick. **Only the parent writes files.**
 
-- `src/`：采集入口、Windows 适配、解码、写盘、UAC 通信及各模块的单元测试。
-- `target/` 和采集输出为生成物，已被 Git 忽略。仓库没有单独的脚本、文档或测试目录。
+Error outcomes are decided by `io::ErrorKind` and raw Win32 codes:
 
-## 开发命令
+|Condition|Outcome|
+|---|---|
+|`Unsupported` from attach or sampling|`Monitor::reject()`: the PID stays `Status::Locked` until the client is gone or a different PID appears|
+|`InvalidData`, `UnexpectedEof`, Win32 `299`/`487`/`998` while sampling|`Message::InvalidFrame`, then `Status::Rechecking`; nothing is written|
+|`Snapshot::Waiting` or attach `Ok(None)`|`Status::Loading`; retry on the next tick|
+|Stage `open_read_handle` with raw Win32 `5`|The only UAC trigger, and only with `--allow-uac` when not already elevated|
+|Anything else, including UAC cancel `1223`|Fatal: `run()` returns the error and the process exits with code 1|
 
-在 Windows x64 的仓库根目录运行：
+JSONL v1 rules (`src/record.rs`, `README.md`):
+
+- Each line is a cumulative snapshot, not a delta. Group lines by `(capture_id, stream_id, round_marker)`; the last line in a group is the observed damage. Never sum frames.
+- `round_marker` is decoder-internal. It increments when the battle identity changes or the frame or time goes backward; it is not the in-game round number.
+- `counters_carried_forward: true` marks an ended frame whose counter table had disappeared. Its counters are copied from the last frame of the same round. A later non-empty settlement can correct it.
+- Never fill missing data with zeros. The format is platform-independent; a field change is a schema change, so bump `schema_version` and update the field table in both `README.md` and `README.zh-CN.md`.
+
+## Key Directories
+
+- `src/`: all code. Unit tests live in `#[cfg(test)] mod tests` at the end of each file.
+- Generated output (`target/`, `captures/`, `*.jsonl`) is gitignored. The repo has no `tests/`, `scripts/`, `docs/`, CI, toolchain pin, or rustfmt/clippy config.
+
+## Development Commands
+
+Run these from the repo root on Windows x64 in PowerShell 7:
 
 ```powershell
 cargo build --locked
 cargo fmt --check
 cargo clippy --locked --all-targets
 cargo test --locked
-cargo run --locked -- --help
-cargo run --release --locked -- --output-dir ./captures
+cargo test --locked battle::tests            # one module: main|battle|record|uac|windows|worker
+cargo run --locked -- --help                 # offline smoke check, does not touch the game
+cargo run --release --locked -- --output-dir ./captures   # live capture: needs explicit authorization; Ctrl+C stops
+cargo run --release --locked -- --allow-uac  # only after a plain run printed open_read_handle + os error 5
 ```
 
-用 `--help` 做不连接游戏的命令行冒烟检查。最后一条命令会启动实战采集，须先获得授权；按 `Ctrl+C` 停止。
+`src/main.rs` starts with `compile_error!` for every target except Windows x86-64, so even `cargo check` fails on Linux or macOS hosts. Cross-checking with `--target x86_64-pc-windows-msvc` after installing that rustup target might type-check, but this is untested.
 
-## 代码约定与常用模式
+## Code Conventions & Common Patterns
 
-- 使用 rustfmt。函数和字段用 `snake_case`，类型用 `PascalCase`。模块接口优先缩小到 `pub(crate)`，沿用现有状态机。
-- 将 `unsafe` 限制在 Win32 调用边界，用 `OwnedHandle` 管理资源生命周期。使用 `io::Result`，保留操作阶段与 Win32 错误码，区分等待、无效快照和致命错误。
-- 保持同步且有界的轮询，不引入异步运行时或依赖注入框架。通过解码器的 `Memory` trait 和采集子进程的发送闭包注入测试输入。
-- UAC 必须显式启用，每次运行最多请求一次。只有指定 `--allow-uac` 且在 `open_read_handle` 阶段遇到 Win32 错误 `5`，才启动授权流程。保留 IPC 双端验证；不要加入游戏内存写入、静默提权或让采集子进程写文件的请求。
-- 面向开发者和用户的文档默认使用简体中文；命令、路径和代码标识保留原文。
+- Use rustfmt defaults: `snake_case` for functions and fields, `PascalCase` for types. Small private helpers have short names (`require`, `invalid`, `unsupported`, `owned`, `wide`, `stage`). Do not add `anyhow` or `thiserror`.
+- **Errors**: use `io::Result` everywhere. Behavior depends on `ErrorKind` and `raw_os_error()`, so never stringify an error before it is classified (`AttachFailure::should_request_uac`, `worker::classify`). Add context with `stage("snake_case_stage", err)`, for example `discover_process`, `open_read_handle`, `sample_frame`, `write_capture`, or `uac_channel`. Worker failures cross IPC as `Message::Failure { stage, os_error, detail }`.
+- **Decoder validation** (`src/battle.rs`):
+  - `require(cond, "static reason")` produces `InvalidData`.
+  - Check every pointer with `pointer()` (range and 8-byte alignment) and every managed object by IL2CPP class name and namespace.
+  - Use bounded fixed buffers (`MAX_ROWS = 128`, `MAX_KEY = 110`).
+  - After decoding, re-read the reference chain, list headers, state, and clock to reject frames that changed during the read.
+  - Malformed data is never `Waiting` and never zero.
+- **Layout constants**:
+  - `ROOT_RVA` and the field offsets at the top of `src/battle.rs` belong to client `2.8.01`. Change them together with `record::LAYOUT` and the supported version in `README.md` and `README.zh-CN.md`.
+  - Damage slots are physical `1`, arts `2`, true `3`, and elemental `5`; slot `4` is healing and slot `0` is ignored.
+  - Only `char_` keys are kept.
+- **`unsafe`**: allowed only at Win32 call sites. `src/windows.rs` annotates each block with `// SAFETY:`; `src/uac.rs` and most of `single_instance()` in `src/main.rs` do not. Wrap new handles in `OwnedHandle` immediately (`uac::owned`). Other resources use RAII guards (`TrustState`, `ComApartment`, `SecurityDescriptor`).
+- **Concurrency**: synchronous, single-threaded, bounded polling. `POLL_INTERVAL` (500 ms) is defined in both `main.rs` and `worker.rs`. The elevated path drains 8 messages per tick, and IPC reads are bounded per poll. Add no async runtime, DI framework, or extra threads; the only other thread is the `ctrlc` handler.
+- **Injection seams**: `battle::Memory`, the `send` closure of `worker::serve`, and the `is_elevated` closure of `Consent::may_launch`.
+- **State**: keep state in explicit enums and small structs (`Status`, `Source::{Local, Elevated}`, `Attached`, `Consent(bool)`, `Decoder { last, round }`, `RoundHistory { last }`). Extend these instead of adding loose flags.
+- **Language**: docs come in pairs. `README.md` and `AGENTS.md` are English; `README.zh-CN.md` and `AGENTS.zh-CN.md` are Simplified Chinese. When you change one, update its counterpart in the same change. Code, comments, CLI help, and console or error text are in English. Keep commands, paths, and identifiers in their original form.
 
-## 重要文件
+Hard invariants:
 
-| 路径 | 职责 |
-| --- | --- |
-| `src/main.rs` | 命令行入口、`Monitor`、停止信号和单实例保护 |
-| `src/windows.rs`、`src/battle.rs` | 客户端身份验证和进程连接；布局解码与帧一致性校验 |
-| `src/uac.rs`、`src/worker.rs` | 授权、经验证且有界的 IPC、子进程采集生命周期 |
-| `src/record.rs` | JSONL v1 字段、回合记录和逐行刷新 |
-| `README.md`、`Cargo.toml`、`Cargo.lock` | 用法和数据格式；工具链要求和依赖锁定 |
+- **Read-only**: request no process access beyond `PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ`. No `WriteProcessMemory`, injection, or protection bypass.
+- **Identity checks**: run the publisher, PE, and handle-identity checks before opening the read handle. Never pick one of several `Arknights.exe` processes.
+- **UAC**:
+  - Opt-in only, through `--allow-uac`.
+  - At most once per run, because `Consent` is consumed before launch.
+  - Triggered only as described in the table above.
+  - No silent elevation and no retry after cancel.
+- **IPC**:
+  - The elevated worker never writes files.
+  - Keep two-way authentication: the pipe client PID must equal the launched child, and the pipe server PID must equal the parent with the same native image path.
+  - Also keep the 32-hex random token, the protected DACL, `PIPE_REJECT_REMOTE_CLIENTS`, the 10 s handshake, and `u32` little-endian length framing with a payload of 1 B to 64 KiB.
+- **Recording**: the recorder creates `<epoch_nanos>-<pid>.jsonl` with `create_new` (never overwrite) on the first accepted observation. It writes one JSON object, a newline, and a flush per line.
+- **Single instance**: enforced by the `Local\ArknightsDamageCollector` named mutex.
 
-## 运行环境与工具
+## Important Files
 
-使用 Rust 1.90+（2024 版）、Windows x64 MSVC 工具链，以及带有已提交锁文件的 Cargo；Windows 命令用 PowerShell 7。Win32 绑定用 `windows-sys`，序列化用 `serde` 和 `serde_json`，不需要 Node.js 或 Bun。采集输出默认位于 `%LOCALAPPDATA%\ArknightsDamageCollector\captures`，不要提交记录，也不要同时运行读取同一游戏进程的其他工具。
+|Path|Role|
+|---|---|
+|`src/main.rs`|Platform gate, argument parsing, `run`/`collect` loop, `Monitor`, `Consent`, single-instance mutex|
+|`src/windows.rs`|Process discovery, client identity (PE, Authenticode), `Game` attach, `Memory` impl via `ReadProcessMemory`|
+|`src/battle.rs`|Layout constants, `Memory` trait, `Decoder`, structural and stability validation|
+|`src/worker.rs`|`Message` wire enum, `sample`/`classify`, elevated `serve` loop|
+|`src/uac.rs`|Elevation check, `runas` launch, named pipe and ready event, handshake, packet framing|
+|`src/record.rs`|`Frame`/`OperatorDamage`, `RoundHistory`, `Recorder`, JSONL v1 `Entry`|
+|`README.md`, `README.zh-CN.md`|User docs (English, Simplified Chinese): usage, UAC behavior, JSONL v1 field table; keep in sync|
+|`AGENTS.md`, `AGENTS.zh-CN.md`|These guidelines (English, Simplified Chinese); keep in sync|
+|`Cargo.toml`, `Cargo.lock`|Toolchain floor, dependencies, `windows-sys` feature list; lockfile is committed|
 
-## 测试与质量检查
+## Runtime/Tooling Preferences
 
-测试使用 Rust 内置的 `#[cfg(test)]` 模块。按改动范围运行，例如 `cargo test --locked battle::tests`，或把过滤器换成 `record::tests`、`uac::tests`。涉及相应路径时，覆盖读取过程中发生变化或格式错误的帧、换轮与结算、JSONL 刷新、授权触发条件，以及不完整或超大的 IPC 消息。测试样本、临时文件和本地管道都不需要启动游戏或弹出 UAC。真实取数与结算需在明确授权后实测，不能用离线通过代替。仓库未配置覆盖率门槛或 CI。
+- Rust 1.90+ (`rust-version`), edition 2024, Windows x64 MSVC toolchain, PowerShell 7. Always pass `--locked`.
+- Dependencies: `windows-sys` 0.61 (only under `cfg(windows)`), `serde` (derive), `serde_json`, `ctrlc`. There are no dev-dependencies. Prefer enabling another `windows-sys` feature in `Cargo.toml` over adding a crate. Node.js and Bun are not used.
+- Default output is `%LOCALAPPDATA%\ArknightsDamageCollector\captures`. Never commit captures, and do not run other tools that read the same game process at the same time.
+
+## Testing & QA
+
+- 17 built-in `#[cfg(test)]` unit tests, run with `cargo test --locked <module>::tests`. Test names are behavior sentences, e.g. `rejects_clock_or_object_changes_during_counter_read`.
+- Fixtures:
+  - `battle::tests::Scene`: a sparse byte-map `Memory` where missing bytes are errors, not zeros. `Racing` mutates reads after fetching damage; `Denied` always returns `PermissionDenied`.
+  - `record::tests`: uses a pid/time-named temp directory and removes it at the end.
+  - `uac::tests`: a real same-process local named pipe, plus an in-memory packet parser.
+- No test launches the game, prompts for UAC, or needs admin rights or the network.
+- Not covered offline: live layout compatibility, publisher verification against the real client, cross-process elevation, and the `worker::serve` loop. Real capture and settlement require an authorized live match; passing offline tests is not acceptance.
+- When touching the relevant paths, cover:
+  - Reads that change mid-read, and malformed frames.
+  - Round changes, settlement, and carry-forward.
+  - JSONL flushing.
+  - UAC trigger conditions.
+  - Truncated or oversized IPC packets.
+- There is no coverage threshold and no CI.

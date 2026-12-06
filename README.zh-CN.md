@@ -1,0 +1,45 @@
+# 卫戍协议伤害采集器
+
+[English](README.md) | 简体中文
+
+独立的 Windows x64 Rust 控制台程序。只读取《明日方舟》本体官方 PC 客户端卫戍协议的全目标累计伤害，不采集网络流量，不生成逐击日志。首个适配对象是 PC `2.8.01` 的战斗布局；其他游戏版本及未通过校验的读数不属于支持范围。
+
+**只读不是无风险。** 读取游戏进程可能违反游戏用户协议或触发保护机制。程序不修改或注入游戏，不尝试绕过保护，默认不提权。采集器只防止自身多开；请勿同时使用其他读取同一游戏进程的工具。
+
+## 运行
+
+需要 Rust 1.90+、Windows x64 MSVC 工具链。手动启动一次即可等待游戏及开战；不注册服务、计划任务或开机自启，按 Ctrl+C 停止。
+
+```powershell
+cargo run --release --locked
+cargo run --release --locked -- --output-dir ./captures
+```
+
+若普通权限运行时控制台明确显示 `open_read_handle` 和 `os error 5`，可在新一次运行中加 `--allow-uac`：
+
+```powershell
+cargo run --release --locked -- --allow-uac
+```
+
+采集器仍先用当前权限尝试。只有打开已验证的官方客户端只读句柄返回错误 `5` 时，才向 Windows 请求一次 UAC。批准后，只有读取伤害的子进程提权，主进程仍负责写 JSONL。取消授权、子进程读取仍被拒、签名校验或写盘失败时，不会再申请提权。退出主进程会断开子进程的数据通道。
+
+记录默认放在 `%LOCALAPPDATA%\ArknightsDamageCollector\captures`。只有收到含干员计数的有效帧才创建文件。每条记录写完即刷新，读端可以打开正在写入的文件；尾部尚未写完的一行应等待或忽略，不能当零值。
+
+## JSONL v1
+
+一行是一份累计快照，不是伤害事件。以 `capture_id`、`stream_id`、`round_marker` 识别同一轮：重连分配新的流编号，`round_marker` 是采集器内部分组标记，不是游戏 HUD 回合号。
+
+| 字段 | 含义 |
+| --- | --- |
+| `schema_version` | 文件协议版本，当前为 `1` |
+| `source_layout` | 采集端使用的布局标识；不是可移植的进程地址 |
+| `capture_id`、`stream_id` | 此次采集及此项客户端连接的编号 |
+| `round_marker`、`frame`、`game_seconds`、`ended` | 回合分组、游戏帧号、游戏内时间、结束标记 |
+| `counters_carried_forward` | 结束帧是否因计数表已消失而沿用之前同轮的有效计数 |
+| `operators` | 按干员原始键索引的四类累计伤害：`physical`、`arts`、`true_damage`、`elemental`，不含治疗 |
+
+对同一轮，以最后一条快照计总伤，不对各帧累计值求和。结算期间若计数表先消失，结束帧沿用同轮最后一份有效计数并标注来源；若游戏随后提供结算修正，则记录修正。无数据、权限不足、结构不匹配都不补零。首版不记录领袖榜或队友伤害。未来 Arch 采集器可用自己的实现输出同格式，不要求共享 Windows 读取逻辑。
+
+## 验证
+
+`cargo test --locked` 使用离线内存样本检验格式及行为，不连接游戏，不能代替真实对局中的端到端验收。
