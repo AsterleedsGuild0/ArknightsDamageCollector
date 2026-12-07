@@ -9,6 +9,9 @@ use std::{
     thread,
 };
 
+#[cfg(unix)]
+const COLLECTOR_EXE: &str = "arknights-damage-collector.exe";
+
 pub const OVERLAY_EXE: &str = "arknights-damage-overlay.exe";
 
 /// The overlay is expected next to this program, together with the collector it starts.
@@ -31,6 +34,10 @@ pub struct Overlay {
     /// this program dies first, Windows ends it when the handle closes.
     #[cfg(windows)]
     job: std::os::windows::io::OwnedHandle,
+    /// Wine paths of the overlay and the collector: the only programs ended under Wine, so
+    /// shared Wine processes this launch happened to start, such as `wineserver`, are left alone.
+    #[cfg(unix)]
+    programs: [String; 2],
 }
 
 impl Overlay {
@@ -45,12 +52,18 @@ impl Overlay {
         #[cfg(windows)]
         let mut child = job::spawn(&job, &mut command)?;
         // Nothing ends Wine processes when the GUI that started them dies, and a leftover overlay
-        // keeps the overlay's single-instance lock. End what this GUI, or a GUI that is gone,
-        // started; processes started any other way are left alone.
+        // keeps the overlay's single-instance lock. End those that this GUI, or a GUI that is
+        // gone, started; processes started any other way are left alone.
+        #[cfg(unix)]
+        let programs = programs(overlay);
         #[cfg(unix)]
         let mut child = {
             let me = std::process::id();
-            end(&|gui| gui == me || !proton::is_running(gui), None)?;
+            end(
+                &programs,
+                &|gui| gui == me || !proton::is_running(gui),
+                None,
+            )?;
             command.spawn()?
         };
         let last_line = Arc::new(Mutex::new(None));
@@ -72,6 +85,8 @@ impl Overlay {
             last_line,
             #[cfg(windows)]
             job,
+            #[cfg(unix)]
+            programs,
         })
     }
 
@@ -96,7 +111,7 @@ impl Overlay {
         #[cfg(unix)]
         {
             let me = std::process::id();
-            end(&|gui| gui == me, Some(&mut self.child))?;
+            end(&self.programs, &|gui| gui == me, Some(&mut self.child))?;
         }
         self.child.wait().map(drop)
     }
@@ -119,6 +134,7 @@ mod job {
         },
         process::{Child, Command},
         ptr::{null, null_mut},
+        time::{Duration, Instant},
     };
     use windows_sys::Win32::{
         Foundation::{INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
@@ -140,8 +156,8 @@ mod job {
         },
     };
 
-    /// How long Stop waits for each process once the job is ended.
-    const EXIT_WAIT_MS: u32 = 5_000;
+    /// How long Stop waits for the job's processes to exit once it ends them.
+    const EXIT_WAIT: Duration = Duration::from_secs(5);
 
     /// A job whose processes end when its last handle closes, including when this program dies.
     pub fn kill_on_close() -> io::Result<OwnedHandle> {
@@ -227,26 +243,42 @@ mod job {
         ))
     }
 
-    /// Ends every process in the job and returns once each has exited and closed its handles,
-    /// which frees the collector's single-instance lock.
+    /// Ends every process in the job, also one that joins meanwhile, and returns once none is
+    /// left running and each has closed its handles, which frees the collector's single-instance
+    /// lock.
     pub fn end(job: &OwnedHandle) -> io::Result<()> {
-        // Open them first: a process handle is signalled only after its handles are closed.
-        let members = members(job)?;
-        // SAFETY: The job handle is open.
-        if unsafe { TerminateJobObject(job.as_raw_handle(), 1) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        for member in &members {
-            // SAFETY: The handle is open with SYNCHRONIZE access.
-            if unsafe { WaitForSingleObject(member.as_raw_handle(), EXIT_WAIT_MS) } != WAIT_OBJECT_0
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "the overlay or the collector did not exit",
-                ));
+        let deadline = Instant::now() + EXIT_WAIT;
+        loop {
+            // Open them before ending them: a process handle is signalled only after its handles
+            // are closed.
+            let running: Vec<_> = members(job)?
+                .into_iter()
+                .filter(|member| !signalled(member, Duration::ZERO))
+                .collect();
+            if running.is_empty() {
+                return Ok(());
+            }
+            // SAFETY: The job handle is open.
+            if unsafe { TerminateJobObject(job.as_raw_handle(), 1) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            for member in &running {
+                if !signalled(member, deadline.saturating_duration_since(Instant::now())) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "the overlay or the collector did not exit",
+                    ));
+                }
             }
         }
-        Ok(())
+    }
+
+    /// Whether the process exits within `timeout`, which is at most `EXIT_WAIT`.
+    fn signalled(process: &OwnedHandle, timeout: Duration) -> bool {
+        // SAFETY: The handle is open with SYNCHRONIZE access.
+        let waited =
+            unsafe { WaitForSingleObject(process.as_raw_handle(), timeout.as_millis() as u32) };
+        waited == WAIT_OBJECT_0
     }
 
     /// The job's processes, including those of jobs nested in it such as the overlay's own.
@@ -297,15 +329,29 @@ fn command(overlay: &Path, settings: &Settings) -> io::Result<Command> {
     Ok(command)
 }
 
-/// Ends the Wine processes (`start.exe`, the overlay, the collector) started by a GUI that
-/// `accept` takes, given its process ID, and reaps `child`, when given. Returns once all of them
-/// are gone.
 #[cfg(unix)]
-fn end(accept: &dyn Fn(u32) -> bool, mut child: Option<&mut Child>) -> io::Result<()> {
+fn programs(overlay: &Path) -> [String; 2] {
+    [
+        proton::windows_path(overlay),
+        proton::windows_path(&overlay.with_file_name(COLLECTOR_EXE)),
+    ]
+}
+
+/// Ends the overlay and the collector (`programs`) started by a GUI that `accept` takes, given
+/// its process ID, and `child`, Wine's `start.exe`, when given. Returns once all are gone.
+#[cfg(unix)]
+fn end(
+    programs: &[String; 2],
+    accept: &dyn Fn(u32) -> bool,
+    mut child: Option<&mut Child>,
+) -> io::Result<()> {
     use std::{thread::sleep, time::Duration};
+    if let Some(child) = child.as_deref_mut() {
+        child.kill()?;
+    }
     for signal in [libc::SIGTERM, libc::SIGKILL] {
-        for pid in proton::started_by(accept)? {
-            // SAFETY: Signals a process started by a GUI that `accept` takes.
+        for pid in proton::started_by(programs, accept)? {
+            // SAFETY: Signals an overlay or collector started by a GUI that `accept` takes.
             if unsafe { libc::kill(pid, signal) } != 0 {
                 let error = io::Error::last_os_error();
                 if error.raw_os_error() != Some(libc::ESRCH) {
@@ -318,7 +364,7 @@ fn end(accept: &dyn Fn(u32) -> bool, mut child: Option<&mut Child>) -> io::Resul
                 Some(child) => child.try_wait()?.is_some(),
                 None => true,
             };
-            if child_gone && proton::started_by(accept)?.is_empty() {
+            if child_gone && proton::started_by(programs, accept)?.is_empty() {
                 return Ok(());
             }
             sleep(Duration::from_millis(100));
@@ -445,18 +491,32 @@ mod proton {
         Ok(found)
     }
 
-    /// Processes started by a GUI that `accept` takes, given its process ID.
-    pub fn started_by(accept: &dyn Fn(u32) -> bool) -> io::Result<Vec<libc::pid_t>> {
+    /// Processes running one of `programs` (Windows paths) that a GUI accepted by `accept`,
+    /// given its process ID, started.
+    pub fn started_by(
+        programs: &[String],
+        accept: &dyn Fn(u32) -> bool,
+    ) -> io::Result<Vec<libc::pid_t>> {
         Ok(processes()?
             .into_iter()
             .filter(|(_, path)| {
                 // A process that exits meanwhile, or belongs to another user, has no readable
-                // environment; it is not ours to end.
-                fs::read(path.join("environ"))
-                    .is_ok_and(|environ| starter(&environ).is_some_and(accept))
+                // command line or environment; it is not ours to end.
+                fs::read(path.join("cmdline"))
+                    .is_ok_and(|cmdline| programs.iter().any(|p| runs_program(&cmdline, p)))
+                    && fs::read(path.join("environ"))
+                        .is_ok_and(|environ| starter(&environ).is_some_and(accept))
             })
             .map(|(pid, _)| pid)
             .collect())
+    }
+
+    /// Wine sets a process's first argument to the Windows path it was started with.
+    fn runs_program(cmdline: &[u8], program: &str) -> bool {
+        cmdline
+            .split(|&b| b == 0)
+            .next()
+            .is_some_and(|first| first.eq_ignore_ascii_case(program.as_bytes()))
     }
 
     /// The GUI process ID in a process's environment.
@@ -509,6 +569,24 @@ mod proton {
             assert_eq!(starter(b"ARKNIGHTS_DAMAGE_GUI_X=1\0HOME=/h\0"), None);
             assert_eq!(starter(b"ARKNIGHTS_DAMAGE_GUI=\0"), None);
             assert_eq!(starter(b""), None);
+        }
+
+        #[test]
+        fn finds_wine_processes_by_their_program_path() {
+            let overlay = r"Z:\tmp\dist\arknights-damage-overlay.exe";
+            assert!(runs_program(
+                b"z:\\TMP\\dist\\arknights-damage-overlay.exe\0--scale\x001.5\0",
+                overlay
+            ));
+            assert!(!runs_program(
+                b"start.exe\0/exec\0Z:\\tmp\\dist\\arknights-damage-overlay.exe\0",
+                overlay
+            ));
+            assert!(!runs_program(
+                b"C:\\windows\\system32\\services.exe\0",
+                overlay
+            ));
+            assert!(!runs_program(b"", overlay));
         }
     }
 }

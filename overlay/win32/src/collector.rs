@@ -47,8 +47,12 @@ impl Collector {
         // SAFETY: Both handles are open: the job is owned above, the process by `child`.
         if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
             let error = io::Error::last_os_error();
-            let _ = child.kill();
-            return Err(error);
+            // A collector that has already exited, for example on its single-instance lock,
+            // cannot join; `poll` then reports its own reason from stderr.
+            if child.try_wait()?.is_none() {
+                let _ = child.kill();
+                return Err(error);
+            }
         }
         let stderr = child.stderr.take();
         Ok(Self {
