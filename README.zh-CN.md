@@ -25,6 +25,21 @@ cargo run --release --locked -- --allow-uac
 
 记录默认放在 `%LOCALAPPDATA%\ArknightsDamageCollector\captures`。只有收到含干员计数的有效帧才创建文件。每条记录写完即刷新，读端可以打开正在写入的文件；尾部尚未写完的一行应等待或忽略，不能当零值。
 
+## GUI 与覆盖层（实验性）
+
+`arknights-damage-gui` 是设置窗口兼启动器。在“Overlay”页按保存的设置启动 `arknights-damage-overlay.exe`；覆盖层再启动采集器，并在游戏窗口上用点击穿透的面板显示每名干员的总伤害和 5 秒 DPS。采集器退出时（例如已有另一个采集器在运行，或取消了 UAC 提示），覆盖层也会退出，GUI 显示原因，再点 Start 即可重试。点 Stop 或关闭 GUI 会结束覆盖层和采集器，并等两者都退出后才返回。GUI 异常退出时，Windows 会把它们一起结束；在 Proton 下它们会在游戏关闭时停止，下次点 Start 时也会先被结束。不是由 GUI 启动的覆盖层和采集器永远不会被停止。面板只在游戏窗口处于活动状态时显示。“Settings”页有两个标签页：Overlay（面板缩放和位置）与 Capture（记录目录的绝对路径和 `--allow-uac`）。设置保存在应用配置目录下的 `settings.json` 中。
+
+`arknights-damage-gui`、`arknights-damage-overlay.exe`、`arknights-damage-collector.exe` 需用同一份代码构建，并放在同一目录。构建需要 Rust 1.90+ 和 [Bun](https://bun.sh)；Linux 上还需要 Tauri 的 WebKitGTK 依赖。Windows 上的 GUI 需要 Microsoft Edge WebView2 Runtime：Windows 11 自带；Windows 10 若没有，请从 Microsoft 安装 Evergreen Runtime。在 Windows 上，以下命令会把三个程序都生成到 `target\release`：
+
+```powershell
+cargo build --locked --release -p arknights-damage-collector -p arknights-damage-overlay
+cd gui
+bun install --frozen-lockfile
+bun run tauri build --no-bundle -- --locked
+```
+
+在 Linux 上用 Proton 运行游戏时，把 Linux 版 GUI 与 Windows 版覆盖层和采集器放在一起。先启动游戏：GUI 会把覆盖层启动到游戏所在的 Wine/Proton 会话中，覆盖层和采集器因此能看到游戏。此时面板要等鼠标移到游戏上才出现；记录目录若填写 Linux 绝对路径，会以 `Z:` 路径传给采集器。
+
 ## JSONL v1
 
 一行是一份累计快照，不是伤害事件。以 `capture_id`、`stream_id`、`round_marker` 识别同一轮：重连分配新的流编号，`round_marker` 是采集器内部分组标记，不是游戏 HUD 回合号。

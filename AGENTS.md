@@ -2,7 +2,9 @@
 
 ## Project Overview
 
-`arknights-damage-collector` is a Windows x64 Rust CLI. It reads cumulative per-operator damage in the garrison protocol mode (卫戍协议, `AutoChessGameMode`) from the official Arknights PC client through read-only process memory, then appends validated snapshots to local JSONL. Only client data layout `2.8.01` is supported (`record::LAYOUT = "windows-pc-2.8.01"`). Out of scope: per-hit events, overlays, packet capture, memory writes or injection, protection bypass, healing, leaderboard and teammate damage.
+`arknights-damage-collector` is a Windows x64 Rust CLI. It reads cumulative per-operator damage in the garrison protocol mode (卫戍协议, `AutoChessGameMode`) from the official Arknights PC client through read-only process memory, then appends validated snapshots to local JSONL. Only client data layout `2.8.01` is supported (`record::LAYOUT = "windows-pc-2.8.01"`). Out of scope for the collector: per-hit events, overlays, packet capture, memory writes or injection, protection bypass, healing, leaderboard and teammate damage.
+
+The repo is a Cargo workspace: the collector at the root, the Win32 overlay `overlay/win32`, and the Tauri GUI `gui/src-tauri`. The GUI starts the overlay with its saved settings, and the overlay starts the collector and reads its JSONL; neither reads the game's memory. The overlay only queries the game's window and image name; on Linux the GUI reads the game's `/proc/<pid>/comm` and `/proc/<pid>/environ` to join its Wine session.
 
 ## Architecture & Data Flow
 
@@ -40,7 +42,8 @@ JSONL v1 rules (`src/record.rs`, `README.md`):
 ## Key Directories
 
 - `src/`: all collector code. Unit tests live in `#[cfg(test)] mod tests` at the end of each file.
-- `overlay/`: experimental overlays outside the collector build: `win32/` (standalone crate `arknights-damage-overlay`: starts the collector as a child process in a kill-on-close job, follows its JSONL capture, and draws a click-through layered panel over the game; `cargo test` runs its capture tests on any host), `quickshell/shell.qml` (niri layer-shell overlay that reads JSONL captures), `win32-probe/` (standalone crate testing layered windows), and `proton-run.sh` (runs a Windows executable in the running game's Proton session). Usage is in each file's header.
+- `gui/`: Tauri 2 configuration GUI (Bun, Vue 3, TypeScript, Vuetify `md3` blueprint, Pinia). `gui/src-tauri` is the crate `arknights-damage-gui`: settings JSON in the app config directory, and the overlay launcher (directly on Windows; on Linux inside the running game's Wine/Proton session). The frontend lives in `gui/src`.
+- `overlay/`: experimental overlays outside the collector build: `win32/` (crate `arknights-damage-overlay`: starts the collector as a child process in a kill-on-close job and exits with its exit summary if it exits, follows its JSONL capture, and draws a click-through layered panel over the game; `cargo test` runs its capture tests on any host), `quickshell/shell.qml` (niri layer-shell overlay that reads JSONL captures), `win32-probe/` (standalone crate testing layered windows, excluded from the workspace), and `proton-run.sh` (runs a Windows executable in the running game's Proton session). Usage is in each file's header.
 - Generated output (`target/`, `captures/`, `*.jsonl`) is gitignored. The repo has no `tests/`, `scripts/`, `docs/`, CI, toolchain pin, or rustfmt/clippy config.
 
 ## Development Commands
@@ -58,7 +61,19 @@ cargo run --release --locked -- --output-dir ./captures   # live capture: needs 
 cargo run --release --locked -- --allow-uac  # only after a plain run printed open_read_handle + os error 5
 ```
 
-`src/main.rs` starts with `compile_error!` for every target except Windows x86-64, so even `cargo check` fails on Linux or macOS hosts. Cross-checking with `--target x86_64-pc-windows-msvc` after installing that rustup target might type-check, but this is untested.
+`src/main.rs` starts with `compile_error!` for every target except Windows x86-64, so even `cargo check` fails on Linux or macOS hosts; workspace commands there must name packages with `-p`.
+
+Workspace members on any host (Linux needs the Tauri WebKitGTK prerequisites):
+
+```bash
+cargo test --locked -p arknights-damage-overlay -p arknights-damage-gui
+cargo clippy --locked -p arknights-damage-overlay -p arknights-damage-gui --all-targets -- -D warnings
+cd gui && bun install --frozen-lockfile && bun run typecheck && bun run lint && bun run build
+cd gui && bun run tauri dev                  # GUI with the Vite dev server
+cd gui && bun run tauri build --no-bundle    # release GUI for this host
+```
+
+From Linux, `cargo build --locked --release --target x86_64-pc-windows-gnullvm -p arknights-damage-collector -p arknights-damage-overlay -p arknights-damage-gui` cross-builds all three with an llvm-mingw toolchain (set `CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER` to its `x86_64-w64-mingw32-clang` and put its `bin` on `PATH`; build `gui/dist` first). These builds load `libunwind.dll`, and the GUI also `WebView2Loader.dll`, from next to the executable; release builds use the MSVC toolchain.
 
 ## Code Conventions & Common Patterns
 
@@ -108,17 +123,22 @@ Hard invariants:
 |`src/record.rs`|`Frame`/`OperatorDamage`, `RoundHistory`, `Recorder`, JSONL v1 `Entry`|
 |`README.md`, `README.zh-CN.md`|User docs (English, Simplified Chinese): usage, UAC behavior, JSONL v1 field table; keep in sync|
 |`AGENTS.md`, `AGENTS.zh-CN.md`|These guidelines (English, Simplified Chinese); keep in sync|
-|`Cargo.toml`, `Cargo.lock`|Toolchain floor, dependencies, `windows-sys` feature list; lockfile is committed|
+|`Cargo.toml`, `Cargo.lock`|Workspace members, toolchain floor, collector dependencies and `windows-sys` features, and a `[patch.crates-io]` source for `static_vcruntime` (its 3.0.0 package cannot be unpacked on Windows); one lockfile for the workspace, committed|
+|`overlay/win32/src/app.rs`|Overlay lifecycle: collector child (the overlay exits when it does), game window lookup, focus and pointer gating for the panel, tray (Windows only)|
+|`gui/src-tauri/src/main.rs`|Tauri commands (`load_settings`, `save_settings`, `start_overlay`, `stop_overlay`, `overlay_status`); stops the overlay on exit|
+|`gui/src-tauri/src/settings.rs`, `launcher.rs`|Settings JSON and its overlay options; overlay start/stop. Windows: the overlay starts suspended and runs only inside a kill-on-close job, and Stop ends the job until no process in it is left running. Linux: the Proton session lookup; started processes carry `ARKNIGHTS_DAMAGE_GUI=<GUI pid>`, and only overlay and collector processes (by file name, so also from another folder) of this GUI, or of a GUI that is gone, are ended, never shared Wine processes such as `wineserver`|
+|`gui/src/`|Vue app: navigation drawer, overlay control page, settings tabs, Material 3 colors from a seed (`theme.ts`)|
 
 ## Runtime/Tooling Preferences
 
 - Rust 1.90+ (`rust-version`), edition 2024, Windows x64 MSVC toolchain, PowerShell 7. Always pass `--locked`.
-- Dependencies: `windows-sys` 0.61 (only under `cfg(windows)`), `serde` (derive), `serde_json`, `ctrlc`. There are no dev-dependencies. Prefer enabling another `windows-sys` feature in `Cargo.toml` over adding a crate. Node.js and Bun are not used.
+- Collector dependencies: `windows-sys` 0.61 (only under `cfg(windows)`), `serde` (derive), `serde_json`, `ctrlc`. There are no dev-dependencies. Prefer enabling another `windows-sys` feature in `Cargo.toml` over adding a crate. Tauri and its dependency tree belong to `gui/src-tauri` only.
+- GUI frontend: Bun only (no npm or pnpm), `gui/bun.lock` committed. ESLint checks correctness and oxfmt formats (`bun run format`). TypeScript stays on 6.x because vue-tsc and typescript-eslint need its JavaScript API. Keep `@tauri-apps/api` and `@tauri-apps/cli` on the same minor version as the `tauri` crate; the Tauri CLI refuses to build otherwise.
 - Default output is `%LOCALAPPDATA%\ArknightsDamageCollector\captures`. Never commit captures, and do not run other tools that read the same game process at the same time.
 
 ## Testing & QA
 
-- 17 built-in `#[cfg(test)]` unit tests, run with `cargo test --locked <module>::tests`. Test names are behavior sentences, e.g. `rejects_clock_or_object_changes_during_counter_read`.
+- Collector: 17 built-in `#[cfg(test)]` unit tests, run with `cargo test --locked <module>::tests`. Overlay: capture tests (`capture::tests`); GUI: settings and Proton session tests (`settings::tests`, `launcher::proton::tests`); both run on Linux. Test names are behavior sentences, e.g. `rejects_clock_or_object_changes_during_counter_read`.
 - Fixtures:
   - `battle::tests::Scene`: a sparse byte-map `Memory` where missing bytes are errors, not zeros. `Racing` mutates reads after fetching damage; `Denied` always returns `PermissionDenied`.
   - `record::tests`: uses a pid/time-named temp directory and removes it at the end.

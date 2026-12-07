@@ -11,7 +11,7 @@ use crate::{
 use std::{
     cell::Cell,
     env, io,
-    os::windows::io::{FromRawHandle, OwnedHandle},
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::PathBuf,
     ptr::{null, null_mut},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -20,6 +20,7 @@ use windows_sys::Win32::{
     Foundation::{
         ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, SetLastError, WPARAM,
     },
+    Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType},
     System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
     UI::{
         HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
@@ -175,7 +176,11 @@ impl App {
     fn tick(&mut self, now: Instant) {
         if now >= self.next_poll {
             self.next_poll = now + POLL;
-            self.collector.poll();
+            if self.collector.poll() {
+                // Without the collector there is nothing to show; a launcher (the GUI) shows why
+                // it ended and can start again.
+                fail(self.collector.status());
+            }
             if self.tail.is_none() {
                 self.problem =
                     match capture::find_capture(&self.output, self.collector.id(), self.not_before)
@@ -231,6 +236,15 @@ impl App {
                 let since = *self.missing_since.get_or_insert(now);
                 let limit = if self.seen_game { GAME_GONE } else { GAME_WAIT };
                 if now - since >= limit {
+                    // A launcher reading stderr (the GUI) shows this as the exit reason.
+                    eprintln!(
+                        "{}",
+                        if self.seen_game {
+                            "The game window closed."
+                        } else {
+                            "No game window appeared within a minute."
+                        }
+                    );
                     self.quit = true;
                 }
             }
@@ -460,8 +474,14 @@ fn message(text: &str, style: MESSAGEBOX_STYLE) {
     unsafe { MessageBoxW(null_mut(), text.as_ptr(), caption.as_ptr(), style) };
 }
 
-/// Shows the error and exits; a running collector ends with the job handle.
+/// Writes the error to stderr and exits; a running collector ends with the job handle. A launcher
+/// reading stderr (the GUI) shows the error and must see the exit at once, so the message box is
+/// only for runs whose stderr goes nowhere, such as a double-click.
 fn fail(text: &str) -> ! {
-    message(text, MB_OK | MB_ICONERROR);
+    eprintln!("{text}");
+    // SAFETY: Only queries the type of this process's stderr handle; a missing handle is UNKNOWN.
+    if unsafe { GetFileType(io::stderr().as_raw_handle()) } == FILE_TYPE_UNKNOWN {
+        message(text, MB_OK | MB_ICONERROR);
+    }
     std::process::exit(1)
 }

@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.90"
 publish = false
 
+[workspace]
+members = [".", "overlay/win32", "gui/src-tauri"]
+exclude = ["overlay/win32-probe"]
+
 [dependencies]
 ctrlc = "3.5"
 serde = { version = "1.0", features = ["derive"] }
@@ -31,3 +35,9 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# static_vcruntime 3.0.0, which tauri-build requires, was published with both README.md and
+# Readme.md, so Cargo cannot unpack it on case-insensitive Windows file systems. This is the
+# commit it was published from: the same sources with one readme.
+[patch.crates-io]
+static_vcruntime = { git = "https://github.com/ChrisDenton/static_vcruntime", rev = "93a57e8d7441031ca685341cb7210f9b9b03e3b6" }

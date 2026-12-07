@@ -1,9 +1,10 @@
-//! The collector child process. It lives in a kill-on-close job, so it ends with the overlay
-//! even if the overlay crashes; every capture line is already flushed when that happens.
+//! The collector child process. The overlay joins a kill-on-close job before starting it, so the
+//! collector belongs to that job from its creation and ends with the overlay even if the overlay
+//! crashes; every capture line is already flushed when that happens.
 use std::{
     io::{self, Read},
     os::windows::{
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle},
         process::CommandExt,
     },
     path::Path,
@@ -17,13 +18,12 @@ use windows_sys::Win32::System::{
         SetInformationJobObject,
     },
     Pipes::PeekNamedPipe,
-    Threading::CREATE_NO_WINDOW,
+    Threading::{CREATE_NO_WINDOW, GetCurrentProcess},
 };
 
 pub struct Collector {
     child: Child,
     stderr: Option<ChildStderr>,
-    _job: OwnedHandle,
     pending: Vec<u8>,
     status: String,
     exited: bool,
@@ -32,6 +32,14 @@ pub struct Collector {
 impl Collector {
     pub fn spawn(exe: &Path, output: &Path, allow_uac: bool) -> io::Result<Self> {
         let job = kill_on_close_job()?;
+        // SAFETY: The job is owned above; the current-process pseudo handle needs no closing.
+        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), GetCurrentProcess()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // This process is a member too, so closing the job would end it along with the collector,
+        // before the rest of shutdown (such as removing the tray icon) runs. Keep the handle until
+        // Windows closes it at exit, which then ends the collector.
+        let _ = job.into_raw_handle();
         let mut command = Command::new(exe);
         command
             .arg("--output-dir")
@@ -44,17 +52,10 @@ impl Collector {
             command.arg("--allow-uac");
         }
         let mut child = command.spawn()?;
-        // SAFETY: Both handles are open: the job is owned above, the process by `child`.
-        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
-            let error = io::Error::last_os_error();
-            let _ = child.kill();
-            return Err(error);
-        }
         let stderr = child.stderr.take();
         Ok(Self {
             child,
             stderr,
-            _job: job,
             pending: Vec::new(),
             status: "Starting the collector.".into(),
             exited: false,
@@ -70,10 +71,11 @@ impl Collector {
         &self.status
     }
 
-    /// Takes in status lines without blocking and notes when the collector exits.
-    pub fn poll(&mut self) {
+    /// Takes in status lines without blocking. Returns true once the collector has exited;
+    /// `status` then holds its exit summary.
+    pub fn poll(&mut self) -> bool {
         if self.exited {
-            return;
+            return true;
         }
         let exit = self.child.try_wait().ok().flatten();
         self.read_available();
@@ -86,6 +88,7 @@ impl Collector {
                 None => format!("Collector exited: {}", self.status),
             };
         }
+        self.exited
     }
 
     /// Returns whether bytes were read.

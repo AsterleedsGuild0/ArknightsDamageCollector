@@ -1,5 +1,7 @@
 /target/
 /overlay/win32-probe/target/
-/overlay/win32/target/
+/gui/node_modules/
+/gui/dist/
+/gui/src-tauri/gen/
 /captures/
 *.jsonl
