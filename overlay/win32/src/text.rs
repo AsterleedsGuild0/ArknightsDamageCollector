@@ -311,6 +311,8 @@ mod tests {
         // Tests never choose a language, so the text is English.
         assert_eq!(operator("char_143_ghost"), "Specter");
         assert_eq!(operator("char_1012_skadi2"), "Skadi the Corrupting Heart");
+        // Alternate forms carry their class, so all three Amiyas stay apart.
+        assert_eq!(operator("char_1001_amiya2"), "Amiya (Guard)");
         assert_eq!(operator("char_9999_newcomer"), "newcomer");
     }
 }

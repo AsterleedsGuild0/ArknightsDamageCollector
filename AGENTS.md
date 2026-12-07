@@ -131,7 +131,7 @@ Hard invariants:
 |`gui/src-tauri/src/settings.rs`, `launcher.rs`|Settings JSON and its overlay options; overlay start/stop. Windows: the overlay starts suspended and runs only inside a kill-on-close job, and Stop ends the job until no process in it is left running. Linux: the Proton session lookup; started processes carry `ARKNIGHTS_DAMAGE_GUI=<GUI pid>`, and only overlay and collector processes (by file name, so also from another folder) of this GUI, or of a GUI that is gone, are ended, never shared Wine processes such as `wineserver`|
 |`gui/src/`|Vue app: navigation drawer, overlay control page, settings tabs, language menu, Material 3 colors from a seed (`theme.ts`); `i18n.ts` sets up vue-i18n and Vuetify's adapter, detects the system language, and translates command errors|
 |`overlay/win32/src/text.rs`|Overlay text in English and Simplified Chinese, translation of the collector's fixed lines, operator name lookup, `--lang` codes, Windows display language detection|
-|`overlay/win32/src/operators.rs`, `operators.sh`|Operator names by key (Simplified Chinese, English), generated from the CN game data (Kengxxiao/ArknightsGameData) and the global server's English names (Kengxxiao/ArknightsGameData_YoStar); do not edit by hand|
+|`overlay/win32/src/operators.rs`, `operators.sh`|Operator names by key (Simplified Chinese, English), generated from the CN game data (Kengxxiao/ArknightsGameData; alternate forms from `char_patch_table.json` get their class, e.g. `Amiya (Guard)`) and the global server's English names (Kengxxiao/ArknightsGameData_YoStar), at commits recorded in the header; do not edit by hand|
 
 ## Runtime/Tooling Preferences
 

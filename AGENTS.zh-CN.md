@@ -131,7 +131,7 @@ overlay/win32/operators.sh                   # 客户端更新后重新生成干
 |`gui/src-tauri/src/settings.rs`、`launcher.rs`|设置 JSON 及其对应的覆盖层参数；覆盖层的启动和停止。Windows：覆盖层以挂起状态启动，加入关闭即结束的 Job Object 后才开始运行；Stop 反复结束该 Job，直到其中没有仍在运行的进程。Linux：查找 Proton 会话；启动的进程带有 `ARKNIGHTS_DAMAGE_GUI=<GUI pid>`，只结束本 GUI 或已不存在的 GUI 启动的覆盖层和采集器进程（按文件名识别，因此也包括其他目录中的副本），从不结束 `wineserver` 等共享的 Wine 进程|
 |`gui/src/`|Vue 应用：导航抽屉、覆盖层控制页、设置标签页、语言菜单、由种子色生成 Material 3 配色（`theme.ts`）；`i18n.ts` 配置 vue-i18n 和 Vuetify 适配器，检测系统语言并翻译命令错误|
 |`overlay/win32/src/text.rs`|覆盖层的英文和简体中文文字、采集器固定输出的翻译、干员名称查询、`--lang` 取值、Windows 显示语言检测|
-|`overlay/win32/src/operators.rs`、`operators.sh`|按 key 排列的干员名称（简体中文、英文），由国服游戏数据（Kengxxiao/ArknightsGameData）和国际服英文名（Kengxxiao/ArknightsGameData_YoStar）生成；不要手工修改|
+|`overlay/win32/src/operators.rs`、`operators.sh`|按 key 排列的干员名称（简体中文、英文），由国服游戏数据（Kengxxiao/ArknightsGameData；`char_patch_table.json` 中的其他形态会带上职业，例如 `阿米娅（近卫）`）和国际服英文名（Kengxxiao/ArknightsGameData_YoStar）生成，所用提交记录在文件开头；不要手工修改|
 
 ## 运行环境与工具
 
