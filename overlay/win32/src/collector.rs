@@ -4,7 +4,7 @@
 use std::{
     io::{self, Read},
     os::windows::{
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle},
         process::CommandExt,
     },
     path::Path,
@@ -24,7 +24,6 @@ use windows_sys::Win32::System::{
 pub struct Collector {
     child: Child,
     stderr: Option<ChildStderr>,
-    _job: OwnedHandle,
     pending: Vec<u8>,
     status: String,
     exited: bool,
@@ -37,6 +36,10 @@ impl Collector {
         if unsafe { AssignProcessToJobObject(job.as_raw_handle(), GetCurrentProcess()) } == 0 {
             return Err(io::Error::last_os_error());
         }
+        // This process is a member too, so closing the job would end it along with the collector,
+        // before the rest of shutdown (such as removing the tray icon) runs. Keep the handle until
+        // Windows closes it at exit, which then ends the collector.
+        let _ = job.into_raw_handle();
         let mut command = Command::new(exe);
         command
             .arg("--output-dir")
@@ -53,7 +56,6 @@ impl Collector {
         Ok(Self {
             child,
             stderr,
-            _job: job,
             pending: Vec::new(),
             status: "Starting the collector.".into(),
             exited: false,
