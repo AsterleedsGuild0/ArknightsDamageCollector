@@ -34,10 +34,6 @@ pub struct Overlay {
     /// this program dies first, Windows ends it when the handle closes.
     #[cfg(windows)]
     job: std::os::windows::io::OwnedHandle,
-    /// Wine paths of the overlay and the collector: the only programs ended under Wine, so
-    /// shared Wine processes this launch happened to start, such as `wineserver`, are left alone.
-    #[cfg(unix)]
-    programs: [String; 2],
 }
 
 impl Overlay {
@@ -53,17 +49,11 @@ impl Overlay {
         let mut child = job::spawn(&job, &mut command)?;
         // Nothing ends Wine processes when the GUI that started them dies, and a leftover overlay
         // keeps the overlay's single-instance lock. End those that this GUI, or a GUI that is
-        // gone, started; processes started any other way are left alone.
-        #[cfg(unix)]
-        let programs = programs(overlay);
+        // gone, started, from whichever folder; processes started any other way are left alone.
         #[cfg(unix)]
         let mut child = {
             let me = std::process::id();
-            end(
-                &programs,
-                &|gui| gui == me || !proton::is_running(gui),
-                None,
-            )?;
+            end(&|gui| gui == me || !proton::is_running(gui), None)?;
             command.spawn()?
         };
         let last_line = Arc::new(Mutex::new(None));
@@ -85,8 +75,6 @@ impl Overlay {
             last_line,
             #[cfg(windows)]
             job,
-            #[cfg(unix)]
-            programs,
         })
     }
 
@@ -111,7 +99,7 @@ impl Overlay {
         #[cfg(unix)]
         {
             let me = std::process::id();
-            end(&self.programs, &|gui| gui == me, Some(&mut self.child))?;
+            end(&|gui| gui == me, Some(&mut self.child))?;
         }
         self.child.wait().map(drop)
     }
@@ -329,28 +317,16 @@ fn command(overlay: &Path, settings: &Settings) -> io::Result<Command> {
     Ok(command)
 }
 
+/// Ends the overlays and collectors started by a GUI that `accept` takes, given its process ID,
+/// and `child`, Wine's `start.exe`, when given. Returns once all are gone.
 #[cfg(unix)]
-fn programs(overlay: &Path) -> [String; 2] {
-    [
-        proton::windows_path(overlay),
-        proton::windows_path(&overlay.with_file_name(COLLECTOR_EXE)),
-    ]
-}
-
-/// Ends the overlay and the collector (`programs`) started by a GUI that `accept` takes, given
-/// its process ID, and `child`, Wine's `start.exe`, when given. Returns once all are gone.
-#[cfg(unix)]
-fn end(
-    programs: &[String; 2],
-    accept: &dyn Fn(u32) -> bool,
-    mut child: Option<&mut Child>,
-) -> io::Result<()> {
+fn end(accept: &dyn Fn(u32) -> bool, mut child: Option<&mut Child>) -> io::Result<()> {
     use std::{thread::sleep, time::Duration};
     if let Some(child) = child.as_deref_mut() {
         child.kill()?;
     }
     for signal in [libc::SIGTERM, libc::SIGKILL] {
-        for pid in proton::started_by(programs, accept)? {
+        for pid in proton::started_by(accept)? {
             // SAFETY: Signals an overlay or collector started by a GUI that `accept` takes.
             if unsafe { libc::kill(pid, signal) } != 0 {
                 let error = io::Error::last_os_error();
@@ -364,7 +340,7 @@ fn end(
                 Some(child) => child.try_wait()?.is_some(),
                 None => true,
             };
-            if child_gone && proton::started_by(programs, accept)?.is_empty() {
+            if child_gone && proton::started_by(accept)?.is_empty() {
                 return Ok(());
             }
             sleep(Duration::from_millis(100));
@@ -491,33 +467,35 @@ mod proton {
         Ok(found)
     }
 
-    /// Processes running one of `programs` (Windows paths) that a GUI accepted by `accept`,
-    /// given its process ID, started.
-    pub fn started_by(
-        programs: &[String],
-        accept: &dyn Fn(u32) -> bool,
-    ) -> io::Result<Vec<libc::pid_t>> {
+    /// Overlays and collectors that a GUI accepted by `accept`, given its process ID, started.
+    /// Shared Wine processes this GUI happened to start, such as `wineserver`, are not among them.
+    pub fn started_by(accept: &dyn Fn(u32) -> bool) -> io::Result<Vec<libc::pid_t>> {
         Ok(processes()?
             .into_iter()
             .filter(|(_, path)| {
                 // A process that exits meanwhile, or belongs to another user, has no readable
                 // command line or environment; it is not ours to end.
-                fs::read(path.join("cmdline"))
-                    .is_ok_and(|cmdline| programs.iter().any(|p| runs_program(&cmdline, p)))
-                    && fs::read(path.join("environ"))
-                        .is_ok_and(|environ| starter(&environ).is_some_and(accept))
+                fs::read(path.join("cmdline")).is_ok_and(|cmdline| {
+                    [super::OVERLAY_EXE, super::COLLECTOR_EXE]
+                        .iter()
+                        .any(|program| runs_program(&cmdline, program))
+                }) && fs::read(path.join("environ"))
+                    .is_ok_and(|environ| starter(&environ).is_some_and(accept))
             })
             .map(|(pid, _)| pid)
             .collect())
     }
 
-    /// Whether `program` is one of the arguments. A new Wine process first carries its parent's
-    /// arguments, then the loader's with the program second, and only then its own with the
-    /// program first; Stop must find it at every stage.
+    /// Whether one of the arguments is `program` in any folder, as a GUI started from another
+    /// folder runs it from there. A new Wine process first carries its parent's arguments, then
+    /// the loader's with the program second, and only then its own with the program first; Stop
+    /// must find it at every stage.
     fn runs_program(cmdline: &[u8], program: &str) -> bool {
-        cmdline
-            .split(|&b| b == 0)
-            .any(|arg| arg.eq_ignore_ascii_case(program.as_bytes()))
+        cmdline.split(|&b| b == 0).any(|arg| {
+            arg.rsplit(|&b| b == b'\\' || b == b'/')
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case(program.as_bytes()))
+        })
     }
 
     /// The GUI process ID in a process's environment.
@@ -574,10 +552,10 @@ mod proton {
 
         #[test]
         fn finds_wine_processes_by_their_program_at_every_start_stage() {
-            let overlay = r"Z:\tmp\dist\arknights-damage-overlay.exe";
+            let overlay = "arknights-damage-overlay.exe";
             // Rewritten, then in the loader, then a fork of `start.exe` that has not run it yet.
             assert!(runs_program(
-                b"z:\\TMP\\dist\\arknights-damage-overlay.exe\0--scale\x001.5\0",
+                b"z:\\TMP\\dist\\Arknights-Damage-Overlay.exe\0--scale\x001.5\0",
                 overlay
             ));
             assert!(runs_program(
@@ -586,6 +564,11 @@ mod proton {
             ));
             assert!(runs_program(
                 b"start.exe\0/exec\0Z:\\tmp\\dist\\arknights-damage-overlay.exe\0",
+                overlay
+            ));
+            // A copy unpacked to another folder.
+            assert!(runs_program(
+                b"Z:\\home\\u\\old version\\arknights-damage-overlay.exe\0",
                 overlay
             ));
             assert!(!runs_program(
