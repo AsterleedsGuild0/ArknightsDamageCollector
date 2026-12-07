@@ -43,7 +43,7 @@ JSONL v1 rules (`src/record.rs`, `README.md`):
 
 - `src/`: all collector code. Unit tests live in `#[cfg(test)] mod tests` at the end of each file.
 - `gui/`: Tauri 2 configuration GUI (Bun, Vue 3, TypeScript, Vuetify `md3` blueprint, Pinia). `gui/src-tauri` is the crate `arknights-damage-gui`: settings JSON in the app config directory, and the overlay launcher (directly on Windows; on Linux inside the running game's Wine/Proton session). The frontend lives in `gui/src`.
-- `overlay/`: experimental overlays outside the collector build: `win32/` (crate `arknights-damage-overlay`: starts the collector as a child process in a kill-on-close job, follows its JSONL capture, and draws a click-through layered panel over the game; `cargo test` runs its capture tests on any host), `quickshell/shell.qml` (niri layer-shell overlay that reads JSONL captures), `win32-probe/` (standalone crate testing layered windows, excluded from the workspace), and `proton-run.sh` (runs a Windows executable in the running game's Proton session). Usage is in each file's header.
+- `overlay/`: experimental overlays outside the collector build: `win32/` (crate `arknights-damage-overlay`: starts the collector as a child process in a kill-on-close job and exits with its exit summary if it exits, follows its JSONL capture, and draws a click-through layered panel over the game; `cargo test` runs its capture tests on any host), `quickshell/shell.qml` (niri layer-shell overlay that reads JSONL captures), `win32-probe/` (standalone crate testing layered windows, excluded from the workspace), and `proton-run.sh` (runs a Windows executable in the running game's Proton session). Usage is in each file's header.
 - Generated output (`target/`, `captures/`, `*.jsonl`) is gitignored. The repo has no `tests/`, `scripts/`, `docs/`, CI, toolchain pin, or rustfmt/clippy config.
 
 ## Development Commands
@@ -123,10 +123,10 @@ Hard invariants:
 |`src/record.rs`|`Frame`/`OperatorDamage`, `RoundHistory`, `Recorder`, JSONL v1 `Entry`|
 |`README.md`, `README.zh-CN.md`|User docs (English, Simplified Chinese): usage, UAC behavior, JSONL v1 field table; keep in sync|
 |`AGENTS.md`, `AGENTS.zh-CN.md`|These guidelines (English, Simplified Chinese); keep in sync|
-|`Cargo.toml`, `Cargo.lock`|Workspace members, toolchain floor, collector dependencies and `windows-sys` features; one lockfile for the workspace, committed|
-|`overlay/win32/src/app.rs`|Overlay lifecycle: collector child, game window lookup, focus and pointer gating for the panel, tray (Windows only)|
+|`Cargo.toml`, `Cargo.lock`|Workspace members, toolchain floor, collector dependencies and `windows-sys` features, and a `[patch.crates-io]` source for `static_vcruntime` (its 3.0.0 package cannot be unpacked on Windows); one lockfile for the workspace, committed|
+|`overlay/win32/src/app.rs`|Overlay lifecycle: collector child (the overlay exits when it does), game window lookup, focus and pointer gating for the panel, tray (Windows only)|
 |`gui/src-tauri/src/main.rs`|Tauri commands (`load_settings`, `save_settings`, `start_overlay`, `stop_overlay`, `overlay_status`); stops the overlay on exit|
-|`gui/src-tauri/src/settings.rs`, `launcher.rs`|Settings JSON and its overlay options; overlay start/stop (a kill-on-close job on Windows; on Linux the Proton session lookup and replacing an overlay left from an earlier session before Start)|
+|`gui/src-tauri/src/settings.rs`, `launcher.rs`|Settings JSON and its overlay options; overlay start/stop. Windows: the overlay starts suspended and runs only inside a kill-on-close job, and Stop ends the job and waits for every process in it. Linux: the Proton session lookup; started processes carry `ARKNIGHTS_DAMAGE_GUI=<GUI pid>`, and only those of this GUI, or of a GUI that is gone, are ended|
 |`gui/src/`|Vue app: navigation drawer, overlay control page, settings tabs, Material 3 colors from a seed (`theme.ts`)|
 
 ## Runtime/Tooling Preferences

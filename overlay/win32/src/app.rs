@@ -175,7 +175,11 @@ impl App {
     fn tick(&mut self, now: Instant) {
         if now >= self.next_poll {
             self.next_poll = now + POLL;
-            self.collector.poll();
+            if self.collector.poll() {
+                // Without the collector there is nothing to show; a launcher (the GUI) shows why
+                // it ended and can start again.
+                fail(self.collector.status());
+            }
             if self.tail.is_none() {
                 self.problem =
                     match capture::find_capture(&self.output, self.collector.id(), self.not_before)

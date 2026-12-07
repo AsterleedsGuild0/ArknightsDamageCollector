@@ -70,10 +70,11 @@ impl Collector {
         &self.status
     }
 
-    /// Takes in status lines without blocking and notes when the collector exits.
-    pub fn poll(&mut self) {
+    /// Takes in status lines without blocking. Returns true once the collector has exited;
+    /// `status` then holds its exit summary.
+    pub fn poll(&mut self) -> bool {
         if self.exited {
-            return;
+            return true;
         }
         let exit = self.child.try_wait().ok().flatten();
         self.read_available();
@@ -86,6 +87,7 @@ impl Collector {
                 None => format!("Collector exited: {}", self.status),
             };
         }
+        self.exited
     }
 
     /// Returns whether bytes were read.

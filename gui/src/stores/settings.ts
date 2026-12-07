@@ -23,10 +23,12 @@ export const useSettingsStore = defineStore('settings', () => {
 
   async function save(): Promise<boolean> {
     if (!draft.value) return false;
+    // Edits made while the file is written stay unsaved.
+    const snapshot = { ...draft.value };
     saving.value = true;
     try {
-      await saveSettings(draft.value);
-      saved.value = { ...draft.value };
+      await saveSettings(snapshot);
+      saved.value = snapshot;
       error.value = null;
       return true;
     } catch (cause) {

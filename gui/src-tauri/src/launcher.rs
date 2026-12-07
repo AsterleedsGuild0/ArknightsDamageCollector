@@ -8,8 +8,6 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
     thread,
 };
-#[cfg(unix)]
-const COLLECTOR_EXE: &str = "arknights-damage-collector.exe";
 
 pub const OVERLAY_EXE: &str = "arknights-damage-overlay.exe";
 
@@ -29,36 +27,32 @@ pub fn overlay_path() -> io::Result<PathBuf> {
 pub struct Overlay {
     child: Child,
     last_line: Arc<Mutex<Option<String>>>,
-    /// Kill-on-close job holding the overlay: if this program dies without stopping it, Windows
-    /// ends the overlay, which ends the collector through its own job.
+    /// Kill-on-close job holding the overlay and the collector it starts. Stop ends the job; if
+    /// this program dies first, Windows ends it when the handle closes.
     #[cfg(windows)]
-    _job: std::os::windows::io::OwnedHandle,
-    /// Wine command lines of the overlay and the collector it starts.
-    #[cfg(unix)]
-    programs: [String; 2],
+    job: std::os::windows::io::OwnedHandle,
 }
 
 impl Overlay {
     pub fn start(overlay: &Path, settings: &Settings) -> io::Result<Self> {
         let mut command = command(overlay, settings)?;
-        #[cfg(unix)]
-        let programs = programs(overlay);
-        // Nothing ends the overlay under Wine when a previous GUI died without stopping it; it
-        // would also hold the overlay's single-instance lock. Replace it.
-        #[cfg(unix)]
-        end(&programs, None)?;
-        #[cfg(windows)]
-        let job = job::kill_on_close()?;
-        let mut child = command
+        command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .stderr(Stdio::piped());
         #[cfg(windows)]
-        if let Err(error) = job::assign(&job, &child) {
-            let _ = child.kill();
-            return Err(error);
-        }
+        let job = job::kill_on_close()?;
+        #[cfg(windows)]
+        let mut child = job::spawn(&job, &mut command)?;
+        // Nothing ends Wine processes when the GUI that started them dies, and a leftover overlay
+        // keeps the overlay's single-instance lock. End what this GUI, or a GUI that is gone,
+        // started; processes started any other way are left alone.
+        #[cfg(unix)]
+        let mut child = {
+            let me = std::process::id();
+            end(&|gui| gui == me || !proton::is_running(gui), None)?;
+            command.spawn()?
+        };
         let last_line = Arc::new(Mutex::new(None));
         if let Some(stderr) = child.stderr.take() {
             // The overlay writes why it exits to stderr; keep the latest line until the pipe closes.
@@ -77,9 +71,7 @@ impl Overlay {
             child,
             last_line,
             #[cfg(windows)]
-            _job: job,
-            #[cfg(unix)]
-            programs,
+            job,
         })
     }
 
@@ -96,18 +88,17 @@ impl Overlay {
             .clone()
     }
 
-    /// Ends the overlay; it ends the collector through its kill-on-close job.
+    /// Ends the overlay and the collector, also after the overlay has exited on its own, and
+    /// returns once both are gone, so the next start can take their single-instance locks.
     pub fn stop(mut self) -> io::Result<()> {
-        if self.child.try_wait()?.is_some() {
-            return Ok(());
-        }
         #[cfg(windows)]
-        {
-            self.child.kill()?;
-            self.child.wait().map(drop)
-        }
+        job::end(&self.job)?;
         #[cfg(unix)]
-        end(&self.programs, Some(&mut self.child))
+        {
+            let me = std::process::id();
+            end(&|gui| gui == me, Some(&mut self.child))?;
+        }
+        self.child.wait().map(drop)
     }
 }
 
@@ -122,15 +113,35 @@ fn command(overlay: &Path, settings: &Settings) -> io::Result<Command> {
 mod job {
     use std::{
         io,
-        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-        process::Child,
-        ptr::null,
+        os::windows::{
+            io::{AsRawHandle, FromRawHandle, OwnedHandle},
+            process::CommandExt,
+        },
+        process::{Child, Command},
+        ptr::{null, null_mut},
     };
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject,
+    use windows_sys::Win32::{
+        Foundation::{INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
+        System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
+                Thread32Next,
+            },
+            JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
+                QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+            },
+            Threading::{
+                CREATE_SUSPENDED, OpenProcess, OpenThread, PROCESS_SYNCHRONIZE, ResumeThread,
+                THREAD_SUSPEND_RESUME, WaitForSingleObject,
+            },
+        },
     };
+
+    /// How long Stop waits for each process once the job is ended.
+    const EXIT_WAIT_MS: u32 = 5_000;
 
     /// A job whose processes end when its last handle closes, including when this program dies.
     pub fn kill_on_close() -> io::Result<OwnedHandle> {
@@ -158,18 +169,122 @@ mod job {
         Ok(job)
     }
 
-    pub fn assign(job: &OwnedHandle, child: &Child) -> io::Result<()> {
+    /// Starts `command` suspended and lets it run only once it is in `job`, so it never runs, or
+    /// starts the collector, outside the job.
+    pub fn spawn(job: &OwnedHandle, command: &mut Command) -> io::Result<Child> {
+        let mut child = command.creation_flags(CREATE_SUSPENDED).spawn()?;
         // SAFETY: Both handles are open for the duration of the call.
-        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
+        let joined =
+            if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0
+            {
+                Err(io::Error::last_os_error())
+            } else {
+                resume(child.id())
+            };
+        if let Err(error) = joined {
+            let _ = child.kill();
+            return Err(error);
+        }
+        Ok(child)
+    }
+
+    /// Resumes the only thread of a process started suspended; `Child` keeps no thread handle.
+    fn resume(process: u32) -> io::Result<()> {
+        // SAFETY: Snapshots every thread; the handle is owned right below.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: A valid handle that nothing else owns.
+        let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+        let mut entry = THREADENTRY32 {
+            dwSize: size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `entry` is a valid out pointer with its size set.
+        let mut more = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) } != 0;
+        while more {
+            if entry.th32OwnerProcessID == process {
+                // SAFETY: Opens a thread by ID; the handle is owned right below.
+                let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+                if thread.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: A valid handle that nothing else owns.
+                let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
+                // SAFETY: The handle is open with THREAD_SUSPEND_RESUME.
+                if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+                    return Err(io::Error::last_os_error());
+                }
+                return Ok(());
+            }
+            // SAFETY: As for Thread32First.
+            more = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) } != 0;
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the overlay's thread was not found",
+        ))
+    }
+
+    /// Ends every process in the job and returns once each has exited and closed its handles,
+    /// which frees the collector's single-instance lock.
+    pub fn end(job: &OwnedHandle) -> io::Result<()> {
+        // Open them first: a process handle is signalled only after its handles are closed.
+        let members = members(job)?;
+        // SAFETY: The job handle is open.
+        if unsafe { TerminateJobObject(job.as_raw_handle(), 1) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for member in &members {
+            // SAFETY: The handle is open with SYNCHRONIZE access.
+            if unsafe { WaitForSingleObject(member.as_raw_handle(), EXIT_WAIT_MS) } != WAIT_OBJECT_0
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the overlay or the collector did not exit",
+                ));
+            }
+        }
         Ok(())
+    }
+
+    /// The job's processes, including those of jobs nested in it such as the overlay's own.
+    fn members(job: &OwnedHandle) -> io::Result<Vec<OwnedHandle>> {
+        // Two `u32` counts, then the IDs: room for far more than the overlay and the collector.
+        let mut list = [0usize; 64];
+        // SAFETY: The buffer is aligned for the structure, its size is given, and it outlives the
+        // call.
+        let queried = unsafe {
+            QueryInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectBasicProcessIdList,
+                list.as_mut_ptr().cast(),
+                size_of_val(&list) as u32,
+                null_mut(),
+            )
+        };
+        if queried == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: The call filled in the structure at the start of the buffer.
+        let count = unsafe {
+            (*list.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()).NumberOfProcessIdsInList
+        } as usize;
+        Ok(list[1..=count]
+            .iter()
+            .filter_map(|&id| {
+                // SAFETY: Opens a process by ID; null means it has exited meanwhile.
+                let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, id as u32) };
+                // SAFETY: A valid handle that nothing else owns.
+                (!process.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(process) })
+            })
+            .collect())
     }
 }
 
 #[cfg(unix)]
 fn command(overlay: &Path, settings: &Settings) -> io::Result<Command> {
-    use std::os::unix::process::CommandExt;
     let session = proton::Session::find()?;
     let output = settings
         .output_dir()
@@ -178,32 +293,19 @@ fn command(overlay: &Path, settings: &Settings) -> io::Result<Command> {
     command
         .arg(proton::windows_path(overlay))
         .args(settings.overlay_args(output))
-        .process_group(0);
+        .env(proton::STARTER_VAR, std::process::id().to_string());
     Ok(command)
 }
 
+/// Ends the Wine processes (`start.exe`, the overlay, the collector) started by a GUI that
+/// `accept` takes, given its process ID, and reaps `child`, when given. Returns once all of them
+/// are gone.
 #[cfg(unix)]
-fn programs(overlay: &Path) -> [String; 2] {
-    [
-        proton::windows_path(overlay),
-        proton::windows_path(&overlay.with_file_name(COLLECTOR_EXE)),
-    ]
-}
-
-/// Ends the overlay and the collector, plus `child` (Wine's `start.exe`) and its process group
-/// when given. The overlay shares that group, but Wine starts the collector in a session of its
-/// own; the overlay's kill-on-close job ends it. The overlay is also signalled by its Wine command
-/// line, which covers one left from an earlier session. Returns once all of them are gone.
-#[cfg(unix)]
-fn end(programs: &[String; 2], mut child: Option<&mut Child>) -> io::Result<()> {
+fn end(accept: &dyn Fn(u32) -> bool, mut child: Option<&mut Child>) -> io::Result<()> {
     use std::{thread::sleep, time::Duration};
-    let group = child.as_ref().map(|child| -(child.id() as libc::pid_t));
-    for (signal, targets) in [
-        (libc::SIGTERM, &programs[..1]),
-        (libc::SIGKILL, &programs[..]),
-    ] {
-        for pid in proton::pids_running(targets)?.into_iter().chain(group) {
-            // SAFETY: Signals the child's own process group or a process running our programs.
+    for signal in [libc::SIGTERM, libc::SIGKILL] {
+        for pid in proton::started_by(accept)? {
+            // SAFETY: Signals a process started by a GUI that `accept` takes.
             if unsafe { libc::kill(pid, signal) } != 0 {
                 let error = io::Error::last_os_error();
                 if error.raw_os_error() != Some(libc::ESRCH) {
@@ -216,7 +318,7 @@ fn end(programs: &[String; 2], mut child: Option<&mut Child>) -> io::Result<()> 
                 Some(child) => child.try_wait()?.is_some(),
                 None => true,
             };
-            if child_gone && proton::pids_running(programs)?.is_empty() {
+            if child_gone && proton::started_by(accept)?.is_empty() {
                 return Ok(());
             }
             sleep(Duration::from_millis(100));
@@ -237,6 +339,9 @@ mod proton {
     };
 
     const GAME_COMM: &str = "Arknights.exe";
+    /// Set to this GUI's process ID on what it starts. Wine starts every process with the Unix
+    /// environment of the one starting it, so the collector that the overlay starts has it too.
+    pub const STARTER_VAR: &str = "ARKNIGHTS_DAMAGE_GUI";
     /// Variables that belong to one Wine process rather than the session.
     const PER_PROCESS: [&str; 4] = [
         "WINESERVERSOCKET",
@@ -340,25 +445,31 @@ mod proton {
         Ok(found)
     }
 
-    /// Processes whose Wine command line starts with one of `programs` (Windows paths).
-    pub fn pids_running(programs: &[String]) -> io::Result<Vec<libc::pid_t>> {
+    /// Processes started by a GUI that `accept` takes, given its process ID.
+    pub fn started_by(accept: &dyn Fn(u32) -> bool) -> io::Result<Vec<libc::pid_t>> {
         Ok(processes()?
             .into_iter()
             .filter(|(_, path)| {
-                // A process that exits meanwhile has no command line; it no longer matters.
-                fs::read(path.join("cmdline"))
-                    .is_ok_and(|cmdline| programs.iter().any(|p| runs_program(&cmdline, p)))
+                // A process that exits meanwhile, or belongs to another user, has no readable
+                // environment; it is not ours to end.
+                fs::read(path.join("environ"))
+                    .is_ok_and(|environ| starter(&environ).is_some_and(accept))
             })
             .map(|(pid, _)| pid)
             .collect())
     }
 
-    /// Wine sets a process's first argument to the Windows path it was started with.
-    fn runs_program(cmdline: &[u8], program: &str) -> bool {
-        cmdline
+    /// The GUI process ID in a process's environment.
+    fn starter(environ: &[u8]) -> Option<u32> {
+        environ
             .split(|&b| b == 0)
-            .next()
-            .is_some_and(|first| first.eq_ignore_ascii_case(program.as_bytes()))
+            .filter_map(|entry| std::str::from_utf8(entry).ok()?.split_once('='))
+            .find(|(name, _)| *name == STARTER_VAR)
+            .and_then(|(_, value)| value.parse().ok())
+    }
+
+    pub fn is_running(pid: u32) -> bool {
+        Path::new(&format!("/proc/{pid}")).exists()
     }
 
     #[cfg(test)]
@@ -390,17 +501,14 @@ mod proton {
         }
 
         #[test]
-        fn finds_wine_processes_by_their_program_path() {
-            let overlay = r"Z:\tmp\dist\arknights-damage-overlay.exe";
-            assert!(runs_program(
-                b"z:\\TMP\\dist\\arknights-damage-overlay.exe\0--scale\x001.5\0",
-                overlay
-            ));
-            assert!(!runs_program(
-                b"start.exe\0/exec\0Z:\\tmp\\dist\\arknights-damage-overlay.exe\0",
-                overlay
-            ));
-            assert!(!runs_program(b"", overlay));
+        fn reads_the_gui_that_started_a_process() {
+            assert_eq!(
+                starter(b"HOME=/h\0ARKNIGHTS_DAMAGE_GUI=4242\0WINEFSYNC=1\0"),
+                Some(4242)
+            );
+            assert_eq!(starter(b"ARKNIGHTS_DAMAGE_GUI_X=1\0HOME=/h\0"), None);
+            assert_eq!(starter(b"ARKNIGHTS_DAMAGE_GUI=\0"), None);
+            assert_eq!(starter(b""), None);
         }
     }
 }

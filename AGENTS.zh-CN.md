@@ -43,7 +43,7 @@ JSONL v1 规则（见 `src/record.rs`、`README.zh-CN.md`）：
 
 - `src/`：采集器的全部代码。单元测试位于各文件末尾的 `#[cfg(test)] mod tests`。
 - `gui/`：Tauri 2 配置 GUI（Bun、Vue 3、TypeScript、Vuetify `md3` blueprint、Pinia）。`gui/src-tauri` 是 crate `arknights-damage-gui`：负责应用配置目录下的设置 JSON，以及覆盖层启动器（Windows 上直接启动；Linux 上启动到正在运行的游戏所在的 Wine/Proton 会话中）。前端位于 `gui/src`。
-- `overlay/`：实验性覆盖层，不参与采集器构建：`win32/`（crate `arknights-damage-overlay`：在关闭即结束的 Job Object 中以子进程启动采集器，追读其 JSONL 记录，并在游戏上绘制点击穿透的分层面板；`cargo test` 可在任意平台运行其记录解析测试）、`quickshell/shell.qml`（niri 下读取 JSONL 记录的 layer-shell 覆盖层）、`win32-probe/`（测试分层窗口的独立 crate，不在 workspace 内）、`proton-run.sh`（在正在运行的游戏 Proton 会话中启动 Windows 程序）。用法见各文件开头注释。
+- `overlay/`：实验性覆盖层，不参与采集器构建：`win32/`（crate `arknights-damage-overlay`：在关闭即结束的 Job Object 中以子进程启动采集器，采集器退出时覆盖层带着其退出摘要一起退出；追读其 JSONL 记录，并在游戏上绘制点击穿透的分层面板；`cargo test` 可在任意平台运行其记录解析测试）、`quickshell/shell.qml`（niri 下读取 JSONL 记录的 layer-shell 覆盖层）、`win32-probe/`（测试分层窗口的独立 crate，不在 workspace 内）、`proton-run.sh`（在正在运行的游戏 Proton 会话中启动 Windows 程序）。用法见各文件开头注释。
 - 生成物（`target/`、`captures/`、`*.jsonl`）已被 Git 忽略。仓库没有 `tests/`、`scripts/`、`docs/` 目录，也没有 CI、工具链版本锁定或 rustfmt/clippy 配置。
 
 ## 开发命令
@@ -123,10 +123,10 @@ cd gui && bun run tauri build --no-bundle    # 为当前平台构建发布版 GU
 |`src/record.rs`|`Frame`/`OperatorDamage`、`RoundHistory`、`Recorder`、JSONL v1 的 `Entry`|
 |`README.md`、`README.zh-CN.md`|用户文档（英文、简体中文）：用法、UAC 行为、JSONL v1 字段表；两份内容保持一致|
 |`AGENTS.md`、`AGENTS.zh-CN.md`|本指南的英文版和简体中文版；两份内容保持一致|
-|`Cargo.toml`、`Cargo.lock`|workspace 成员、最低工具链版本、采集器依赖和 `windows-sys` 特性列表；整个 workspace 共用一个已提交的锁文件|
-|`overlay/win32/src/app.rs`|覆盖层生命周期：采集器子进程、查找游戏窗口、面板的焦点与指针判断、托盘（仅 Windows）|
+|`Cargo.toml`、`Cargo.lock`|workspace 成员、最低工具链版本、采集器依赖和 `windows-sys` 特性列表，以及 `static_vcruntime` 的 `[patch.crates-io]` 来源（其 3.0.0 发布包在 Windows 上无法解包）；整个 workspace 共用一个已提交的锁文件|
+|`overlay/win32/src/app.rs`|覆盖层生命周期：采集器子进程（采集器退出时覆盖层随之退出）、查找游戏窗口、面板的焦点与指针判断、托盘（仅 Windows）|
 |`gui/src-tauri/src/main.rs`|Tauri 命令（`load_settings`、`save_settings`、`start_overlay`、`stop_overlay`、`overlay_status`）；退出时停止覆盖层|
-|`gui/src-tauri/src/settings.rs`、`launcher.rs`|设置 JSON 及其对应的覆盖层参数；覆盖层的启动和停止（Windows 上使用关闭即结束的 Job Object；Linux 上查找 Proton 会话，并在 Start 前替换上一次会话残留的覆盖层）|
+|`gui/src-tauri/src/settings.rs`、`launcher.rs`|设置 JSON 及其对应的覆盖层参数；覆盖层的启动和停止。Windows：覆盖层以挂起状态启动，加入关闭即结束的 Job Object 后才开始运行；Stop 结束该 Job 并等待其中每个进程退出。Linux：查找 Proton 会话；启动的进程带有 `ARKNIGHTS_DAMAGE_GUI=<GUI pid>`，只结束本 GUI 或已不存在的 GUI 启动的进程|
 |`gui/src/`|Vue 应用：导航抽屉、覆盖层控制页、设置标签页、由种子色生成 Material 3 配色（`theme.ts`）|
 
 ## 运行环境与工具

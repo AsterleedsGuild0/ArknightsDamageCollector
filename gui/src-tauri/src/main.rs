@@ -67,6 +67,12 @@ async fn start_overlay(app: AppHandle, session: State<'_, Session>) -> Result<()
     {
         return Err("The overlay is already running.".into());
     }
+    // It has exited; end anything it left, such as a collector still holding its lock.
+    if let Some(previous) = current.take() {
+        previous
+            .stop()
+            .map_err(|error| format!("Cannot stop the previous overlay: {error}"))?;
+    }
     let settings = load_settings(app)?;
     settings.validate()?;
     let path = launcher::overlay_path().map_err(|error| error.to_string())?;

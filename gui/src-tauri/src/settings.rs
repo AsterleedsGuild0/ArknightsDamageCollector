@@ -43,6 +43,11 @@ impl Settings {
         if !(0.0..=1.0).contains(&self.anchor_x) || !(0.0..=1.0).contains(&self.anchor_y) {
             return Err("Panel position must be between 0 and 1.".into());
         }
+        // Relative paths depend on the working directory, and the collector refuses values
+        // that look like options, such as `--captures`.
+        if self.output_dir().is_some_and(|dir| !dir.is_absolute()) {
+            return Err("The capture directory must be an absolute path.".into());
+        }
         Ok(())
     }
 
@@ -156,7 +161,23 @@ mod tests {
             .validate()
             .is_err()
         );
+        assert!(
+            Settings {
+                output_dir: "--captures".into(),
+                ..Settings::default()
+            }
+            .validate()
+            .is_err()
+        );
         assert!(Settings::default().validate().is_ok());
+        assert!(
+            Settings {
+                output_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+                ..Settings::default()
+            }
+            .validate()
+            .is_ok()
+        );
     }
 
     #[test]

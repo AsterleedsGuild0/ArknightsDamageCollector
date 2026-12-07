@@ -66,7 +66,7 @@ async function save() {
             v-model="settings.draft.outputDir"
             label="Capture directory"
             placeholder="Collector default"
-            hint="Leave empty for the collector default. Under Proton, Linux paths are passed as Z: paths."
+            hint="An absolute path; leave empty for the collector default. Under Proton, Linux paths are passed as Z: paths."
             persistent-hint
             class="mb-6"
           />
