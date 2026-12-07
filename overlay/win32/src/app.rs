@@ -11,7 +11,7 @@ use crate::{
 use std::{
     cell::Cell,
     env, io,
-    os::windows::io::{FromRawHandle, OwnedHandle},
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::PathBuf,
     ptr::{null, null_mut},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -20,6 +20,7 @@ use windows_sys::Win32::{
     Foundation::{
         ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, SetLastError, WPARAM,
     },
+    Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType},
     System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
     UI::{
         HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
@@ -473,10 +474,14 @@ fn message(text: &str, style: MESSAGEBOX_STYLE) {
     unsafe { MessageBoxW(null_mut(), text.as_ptr(), caption.as_ptr(), style) };
 }
 
-/// Shows the error, also on stderr for a launcher, and exits; a running collector ends with the
-/// job handle.
+/// Writes the error to stderr and exits; a running collector ends with the job handle. A launcher
+/// reading stderr (the GUI) shows the error and must see the exit at once, so the message box is
+/// only for runs whose stderr goes nowhere, such as a double-click.
 fn fail(text: &str) -> ! {
     eprintln!("{text}");
-    message(text, MB_OK | MB_ICONERROR);
+    // SAFETY: Only queries the type of this process's stderr handle; a missing handle is UNKNOWN.
+    if unsafe { GetFileType(io::stderr().as_raw_handle()) } == FILE_TYPE_UNKNOWN {
+        message(text, MB_OK | MB_ICONERROR);
+    }
     std::process::exit(1)
 }
