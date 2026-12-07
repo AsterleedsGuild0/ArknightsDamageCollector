@@ -42,8 +42,8 @@ JSONL v1 rules (`src/record.rs`, `README.md`):
 ## Key Directories
 
 - `src/`: all collector code. Unit tests live in `#[cfg(test)] mod tests` at the end of each file.
-- `gui/`: Tauri 2 configuration GUI (Bun, Vue 3, TypeScript, Vuetify `md3` blueprint, Pinia). `gui/src-tauri` is the crate `arknights-damage-gui`: settings JSON in the app config directory, and the overlay launcher (directly on Windows; on Linux inside the running game's Wine/Proton session). The frontend lives in `gui/src`.
-- `overlay/`: experimental overlays outside the collector build: `win32/` (crate `arknights-damage-overlay`: starts the collector as a child process in a kill-on-close job and exits with its exit summary if it exits, follows its JSONL capture, and draws a click-through layered panel over the game; `cargo test` runs its capture tests on any host), `quickshell/shell.qml` (niri layer-shell overlay that reads JSONL captures), `win32-probe/` (standalone crate testing layered windows, excluded from the workspace), and `proton-run.sh` (runs a Windows executable in the running game's Proton session). Usage is in each file's header.
+- `gui/`: Tauri 2 configuration GUI (Bun, Vue 3, TypeScript, Vuetify `md3` blueprint, Pinia, vue-i18n). `gui/src-tauri` is the crate `arknights-damage-gui`: settings JSON in the app config directory, and the overlay launcher (directly on Windows; on Linux inside the running game's Wine/Proton session). The frontend lives in `gui/src`; its text is in `gui/src/locales/`.
+- `overlay/`: experimental overlays outside the collector build: `win32/` (crate `arknights-damage-overlay`: starts the collector as a child process in a kill-on-close job and exits with its exit summary if it exits, follows its JSONL capture, and draws a click-through layered panel over the game; its text is in `src/text.rs`; `cargo test` runs its capture and language tests on any host), `quickshell/shell.qml` (niri layer-shell overlay that reads JSONL captures), `win32-probe/` (standalone crate testing layered windows, excluded from the workspace), and `proton-run.sh` (runs a Windows executable in the running game's Proton session). Usage is in each file's header.
 - Generated output (`target/`, `captures/`, `*.jsonl`) is gitignored. The repo has no `tests/`, `scripts/`, `docs/`, CI, toolchain pin, or rustfmt/clippy config.
 
 ## Development Commands
@@ -93,7 +93,8 @@ From Linux, `cargo build --locked --release --target x86_64-pc-windows-gnullvm -
 - **Concurrency**: synchronous, single-threaded, bounded polling. `POLL_INTERVAL` (500 ms) is defined in both `main.rs` and `worker.rs`. The elevated path drains 8 messages per tick, and IPC reads are bounded per poll. Add no async runtime, DI framework, or extra threads; the only other thread is the `ctrlc` handler.
 - **Injection seams**: `battle::Memory`, the `send` closure of `worker::serve`, and the `is_elevated` closure of `Consent::may_launch`.
 - **State**: keep state in explicit enums and small structs (`Status`, `Source::{Local, Elevated}`, `Attached`, `Consent(bool)`, `Decoder { last, round }`, `RoundHistory { last }`). Extend these instead of adding loose flags.
-- **Language**: docs come in pairs. `README.md` and `AGENTS.md` are English; `README.zh-CN.md` and `AGENTS.zh-CN.md` are Simplified Chinese. When you change one, update its counterpart in the same change. Code, comments, CLI help, and console or error text are in English. Keep commands, paths, and identifiers in their original form.
+- **Language**: docs come in pairs. `README.md` and `AGENTS.md` are English; `README.zh-CN.md` and `AGENTS.zh-CN.md` are Simplified Chinese. When you change one, update its counterpart in the same change. Code, comments, CLI help, and console text are in English. Keep commands, paths, and identifiers in their original form.
+- **Interface text**: the GUI and the overlay show English and Simplified Chinese; add every new string to both. GUI text lives in `gui/src/locales/` (`en.ts` is the fallback, and `zh-CN.ts` is type-checked against it). GUI commands reject with an `Error` kind from `gui/src-tauri/src/error.rs`, which the frontend translates; only the system's own description (`detail`) is shown as is. Overlay text lives in `overlay/win32/src/text.rs`; its CLI usage and option errors stay English. The GUI detects the system language (`detectLocale`) and starts the overlay with `--lang` set to the language it shows; only an overlay started without `--lang` detects the Windows display language itself (`Lang::detect`, the same rule: Simplified Chinese for Chinese tags other than Hant or TW/HK/MO, otherwise English). The collector's output stays English.
 
 Hard invariants:
 
@@ -125,20 +126,21 @@ Hard invariants:
 |`AGENTS.md`, `AGENTS.zh-CN.md`|These guidelines (English, Simplified Chinese); keep in sync|
 |`Cargo.toml`, `Cargo.lock`|Workspace members, toolchain floor, collector dependencies and `windows-sys` features, and a `[patch.crates-io]` source for `static_vcruntime` (its 3.0.0 package cannot be unpacked on Windows); one lockfile for the workspace, committed|
 |`overlay/win32/src/app.rs`|Overlay lifecycle: collector child (the overlay exits when it does), game window lookup, focus and pointer gating for the panel, tray (Windows only)|
-|`gui/src-tauri/src/main.rs`|Tauri commands (`load_settings`, `save_settings`, `start_overlay`, `stop_overlay`, `overlay_status`); stops the overlay on exit|
+|`gui/src-tauri/src/main.rs`, `error.rs`|Tauri commands (`load_settings`, `save_settings`, `start_overlay`, `stop_overlay`, `overlay_status`), which reject with an `Error` kind; stops the overlay on exit|
 |`gui/src-tauri/src/settings.rs`, `launcher.rs`|Settings JSON and its overlay options; overlay start/stop. Windows: the overlay starts suspended and runs only inside a kill-on-close job, and Stop ends the job until no process in it is left running. Linux: the Proton session lookup; started processes carry `ARKNIGHTS_DAMAGE_GUI=<GUI pid>`, and only overlay and collector processes (by file name, so also from another folder) of this GUI, or of a GUI that is gone, are ended, never shared Wine processes such as `wineserver`|
-|`gui/src/`|Vue app: navigation drawer, overlay control page, settings tabs, Material 3 colors from a seed (`theme.ts`)|
+|`gui/src/`|Vue app: navigation drawer, overlay control page, settings tabs, language menu, Material 3 colors from a seed (`theme.ts`); `i18n.ts` sets up vue-i18n and Vuetify's adapter, detects the system language, and translates command errors|
+|`overlay/win32/src/text.rs`|Overlay text in English and Simplified Chinese, `--lang` codes, Windows display language detection|
 
 ## Runtime/Tooling Preferences
 
 - Rust 1.90+ (`rust-version`), edition 2024, Windows x64 MSVC toolchain, PowerShell 7. Always pass `--locked`.
 - Collector dependencies: `windows-sys` 0.61 (only under `cfg(windows)`), `serde` (derive), `serde_json`, `ctrlc`. There are no dev-dependencies. Prefer enabling another `windows-sys` feature in `Cargo.toml` over adding a crate. Tauri and its dependency tree belong to `gui/src-tauri` only.
-- GUI frontend: Bun only (no npm or pnpm), `gui/bun.lock` committed. ESLint checks correctness and oxfmt formats (`bun run format`). TypeScript stays on 6.x because vue-tsc and typescript-eslint need its JavaScript API. Keep `@tauri-apps/api` and `@tauri-apps/cli` on the same minor version as the `tauri` crate; the Tauri CLI refuses to build otherwise.
+- GUI frontend: Bun only (no npm or pnpm), `gui/bun.lock` committed. ESLint checks correctness and oxfmt formats (`bun run format`). TypeScript stays on 6.x because vue-tsc and typescript-eslint need its JavaScript API. Keep `@tauri-apps/api` and `@tauri-apps/cli` on the same minor version as the `tauri` crate; the Tauri CLI refuses to build otherwise. vue-i18n runs in Composition API mode and drives Vuetify's own texts through Vuetify's vue-i18n adapter.
 - Default output is `%LOCALAPPDATA%\ArknightsDamageCollector\captures`. Never commit captures, and do not run other tools that read the same game process at the same time.
 
 ## Testing & QA
 
-- Collector: 17 built-in `#[cfg(test)]` unit tests, run with `cargo test --locked <module>::tests`. Overlay: capture tests (`capture::tests`); GUI: settings and Proton session tests (`settings::tests`, `launcher::proton::tests`); both run on Linux. Test names are behavior sentences, e.g. `rejects_clock_or_object_changes_during_counter_read`.
+- Collector: 17 built-in `#[cfg(test)]` unit tests, run with `cargo test --locked <module>::tests`. Overlay: capture and language tests (`capture::tests`, `text::tests`); GUI: settings and Proton session tests (`settings::tests`, `launcher::proton::tests`); both run on Linux. Test names are behavior sentences, e.g. `rejects_clock_or_object_changes_during_counter_read`.
 - Fixtures:
   - `battle::tests::Scene`: a sparse byte-map `Memory` where missing bytes are errors, not zeros. `Racing` mutates reads after fetching damage; `Denied` always returns `PermissionDenied`.
   - `record::tests`: uses a pid/time-named temp directory and removes it at the end.

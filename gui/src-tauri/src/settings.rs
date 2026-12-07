@@ -1,5 +1,6 @@
 //! User settings, stored as JSON in the app config directory and passed to the overlay as
-//! command-line options.
+//! command-line options; the GUI also shows itself in the chosen language.
+use crate::error::Error;
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
@@ -20,6 +21,20 @@ pub struct Settings {
     /// Capture directory for the collector; empty keeps the collector default.
     pub output_dir: String,
     pub allow_uac: bool,
+    pub language: Language,
+}
+
+/// Language of the GUI and the overlay. `System` follows the system language: the GUI detects it
+/// and starts the overlay in what it shows; an overlay started without `--lang` detects its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Language {
+    #[default]
+    #[serde(rename = "system")]
+    System,
+    #[serde(rename = "en")]
+    English,
+    #[serde(rename = "zh-CN")]
+    SimplifiedChinese,
 }
 
 impl Default for Settings {
@@ -30,23 +45,24 @@ impl Default for Settings {
             anchor_y: 0.2,
             output_dir: String::new(),
             allow_uac: false,
+            language: Language::System,
         }
     }
 }
 
 impl Settings {
     /// Applies the overlay's own option limits so a saved file always launches.
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), Error> {
         if !(0.25..=4.0).contains(&self.scale) {
-            return Err("Scale must be between 0.25 and 4.".into());
+            return Err(Error::ScaleRange);
         }
         if !(0.0..=1.0).contains(&self.anchor_x) || !(0.0..=1.0).contains(&self.anchor_y) {
-            return Err("Panel position must be between 0 and 1.".into());
+            return Err(Error::AnchorRange);
         }
         // Relative paths depend on the working directory, and the collector refuses values
         // that look like options, such as `--captures`.
         if self.output_dir().is_some_and(|dir| !dir.is_absolute()) {
-            return Err("The capture directory must be an absolute path.".into());
+            return Err(Error::RelativeCaptureDir);
         }
         Ok(())
     }
@@ -65,6 +81,14 @@ impl Settings {
         }
         if self.allow_uac {
             args.push("--allow-uac".into());
+        }
+        let lang = match self.language {
+            Language::System => None,
+            Language::English => Some("en"),
+            Language::SimplifiedChinese => Some("zh-CN"),
+        };
+        if let Some(lang) = lang {
+            args.extend(["--lang".into(), lang.into()]);
         }
         args
     }
@@ -136,6 +160,7 @@ mod tests {
             anchor_y: 0.75,
             output_dir: "/tmp/captures".into(),
             allow_uac: true,
+            language: Language::SimplifiedChinese,
         };
         save(&path, &settings).unwrap();
         assert_eq!(load(&path).unwrap(), settings);
@@ -188,6 +213,7 @@ mod tests {
             anchor_y: 0.5,
             output_dir: "ignored".into(),
             allow_uac: true,
+            language: Language::SimplifiedChinese,
         };
         let args = settings.overlay_args(Some(r"Z:\tmp\captures".into()));
         let expected = [
@@ -198,8 +224,11 @@ mod tests {
             "--output-dir",
             r"Z:\tmp\captures",
             "--allow-uac",
+            "--lang",
+            "zh-CN",
         ];
         assert_eq!(args, expected.map(OsString::from));
+        // Without a language, the overlay gets no `--lang` and detects the system language.
         assert_eq!(Settings::default().overlay_args(None).len(), 4);
     }
 }

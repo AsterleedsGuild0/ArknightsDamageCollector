@@ -1,7 +1,8 @@
+use crate::text::Lang;
 use std::{ffi::OsString, path::PathBuf};
 
 pub const USAGE: &str = "Usage: arknights-damage-overlay [--collector <exe>] [--output-dir <directory>] [--allow-uac]\n\
-    [--scale <factor>] [--anchor <x>,<y>]\n\n\
+    [--scale <factor>] [--anchor <x>,<y>] [--lang <en|zh-CN>]\n\n\
     Starts arknights-damage-collector (default: next to this program) and shows per-operator\n\
     damage over the game window. On Windows, use the tray icon to hide the panel or exit; the\n\
     overlay also exits a few seconds after the game closes. Under Wine/Proton there is no tray,\n\
@@ -12,7 +13,9 @@ pub const USAGE: &str = "Usage: arknights-damage-overlay [--collector <exe>] [--
     (default: %LOCALAPPDATA%\\ArknightsDamageCollector\\captures).\n\
     --allow-uac: passed to the collector.\n\
     --scale: size multiplier on top of the game-height based scale (0.25 to 4).\n\
-    --anchor: panel top-left corner as fractions of the game client area (default 0.01,0.2).";
+    --anchor: panel top-left corner as fractions of the game client area (default 0.01,0.2).\n\
+    --lang: language of the panel, tray menu and messages (default: the Windows display\n\
+    language if it is Simplified Chinese, else English).";
 
 #[derive(Debug)]
 pub struct Options {
@@ -21,6 +24,8 @@ pub struct Options {
     pub allow_uac: bool,
     pub scale: f32,
     pub anchor: (f32, f32),
+    /// `None` follows the Windows display language.
+    pub lang: Option<Lang>,
 }
 
 /// Returns `Ok(None)` for `--help`.
@@ -31,6 +36,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
         allow_uac: false,
         scale: 1.0,
         anchor: (0.01, 0.2),
+        lang: None,
     };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -56,6 +62,14 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
                     .to_str()
                     .and_then(anchor)
                     .ok_or("--anchor takes <x>,<y> fractions from 0 to 1")?
+            }
+            Some("--lang") => {
+                options.lang = Some(
+                    value()?
+                        .to_str()
+                        .and_then(Lang::from_code)
+                        .ok_or("--lang takes en or zh-CN")?,
+                )
             }
             _ => return Err(format!("unknown option {}", arg.to_string_lossy())),
         }

@@ -42,8 +42,8 @@ JSONL v1 规则（见 `src/record.rs`、`README.zh-CN.md`）：
 ## 关键目录
 
 - `src/`：采集器的全部代码。单元测试位于各文件末尾的 `#[cfg(test)] mod tests`。
-- `gui/`：Tauri 2 配置 GUI（Bun、Vue 3、TypeScript、Vuetify `md3` blueprint、Pinia）。`gui/src-tauri` 是 crate `arknights-damage-gui`：负责应用配置目录下的设置 JSON，以及覆盖层启动器（Windows 上直接启动；Linux 上启动到正在运行的游戏所在的 Wine/Proton 会话中）。前端位于 `gui/src`。
-- `overlay/`：实验性覆盖层，不参与采集器构建：`win32/`（crate `arknights-damage-overlay`：在关闭即结束的 Job Object 中以子进程启动采集器，采集器退出时覆盖层带着其退出摘要一起退出；追读其 JSONL 记录，并在游戏上绘制点击穿透的分层面板；`cargo test` 可在任意平台运行其记录解析测试）、`quickshell/shell.qml`（niri 下读取 JSONL 记录的 layer-shell 覆盖层）、`win32-probe/`（测试分层窗口的独立 crate，不在 workspace 内）、`proton-run.sh`（在正在运行的游戏 Proton 会话中启动 Windows 程序）。用法见各文件开头注释。
+- `gui/`：Tauri 2 配置 GUI（Bun、Vue 3、TypeScript、Vuetify `md3` blueprint、Pinia、vue-i18n）。`gui/src-tauri` 是 crate `arknights-damage-gui`：负责应用配置目录下的设置 JSON，以及覆盖层启动器（Windows 上直接启动；Linux 上启动到正在运行的游戏所在的 Wine/Proton 会话中）。前端位于 `gui/src`，界面文字在 `gui/src/locales/`。
+- `overlay/`：实验性覆盖层，不参与采集器构建：`win32/`（crate `arknights-damage-overlay`：在关闭即结束的 Job Object 中以子进程启动采集器，采集器退出时覆盖层带着其退出摘要一起退出；追读其 JSONL 记录，并在游戏上绘制点击穿透的分层面板；界面文字在 `src/text.rs`；`cargo test` 可在任意平台运行其记录解析和语言测试）、`quickshell/shell.qml`（niri 下读取 JSONL 记录的 layer-shell 覆盖层）、`win32-probe/`（测试分层窗口的独立 crate，不在 workspace 内）、`proton-run.sh`（在正在运行的游戏 Proton 会话中启动 Windows 程序）。用法见各文件开头注释。
 - 生成物（`target/`、`captures/`、`*.jsonl`）已被 Git 忽略。仓库没有 `tests/`、`scripts/`、`docs/` 目录，也没有 CI、工具链版本锁定或 rustfmt/clippy 配置。
 
 ## 开发命令
@@ -93,7 +93,8 @@ cd gui && bun run tauri build --no-bundle    # 为当前平台构建发布版 GU
 - **并发**：同步、单线程、有界轮询。`main.rs` 和 `worker.rs` 各自定义了 `POLL_INTERVAL`（500 ms）。提权路径每次轮询最多读取 8 条消息，每次轮询的 IPC 读取量也有上限。不要引入异步运行时、依赖注入框架或额外线程；除主线程外，只有 `ctrlc` 的处理线程。
 - **测试注入点**：`battle::Memory`、`worker::serve` 的 `send` 闭包、`Consent::may_launch` 的 `is_elevated` 闭包。
 - **状态管理**：状态放在明确的枚举和小结构体里，例如 `Status`、`Source::{Local, Elevated}`、`Attached`、`Consent(bool)`、`Decoder { last, round }`、`RoundHistory { last }`。需要新状态时扩展这些类型，不要额外添加零散的布尔标志。
-- **语言**：文档成对维护：英文版 `README.md`、`AGENTS.md`，简体中文版 `README.zh-CN.md`、`AGENTS.zh-CN.md`。修改其中一份时，要在同一次改动中同步另一种语言的版本。代码、注释、CLI 帮助、控制台和错误文本使用英文。命令、路径和代码标识保留原文。
+- **语言**：文档成对维护：英文版 `README.md`、`AGENTS.md`，简体中文版 `README.zh-CN.md`、`AGENTS.zh-CN.md`。修改其中一份时，要在同一次改动中同步另一种语言的版本。代码、注释、CLI 帮助和控制台文本使用英文。命令、路径和代码标识保留原文。
+- **界面文字**：GUI 和覆盖层提供英文和简体中文，新增文字必须两种语言都写。GUI 文字在 `gui/src/locales/`（`en.ts` 是回退语言，`zh-CN.ts` 按它做类型检查）。GUI 命令以 `gui/src-tauri/src/error.rs` 中的 `Error` 类型拒绝，由前端翻译；只有系统自身的错误描述（`detail`）原样显示。覆盖层文字在 `overlay/win32/src/text.rs`，其 CLI 用法和参数错误仍为英文。GUI 检测系统语言（`detectLocale`），并用 `--lang` 以自己当前显示的语言启动覆盖层；只有不带 `--lang` 启动的覆盖层才自行检测 Windows 显示语言（`Lang::detect`，规则相同：中文标签除 Hant 或 TW/HK/MO 外都视为简体中文，其他语言一律用英文）。采集器的输出保持英文。
 
 必须保持的约束：
 
@@ -125,20 +126,21 @@ cd gui && bun run tauri build --no-bundle    # 为当前平台构建发布版 GU
 |`AGENTS.md`、`AGENTS.zh-CN.md`|本指南的英文版和简体中文版；两份内容保持一致|
 |`Cargo.toml`、`Cargo.lock`|workspace 成员、最低工具链版本、采集器依赖和 `windows-sys` 特性列表，以及 `static_vcruntime` 的 `[patch.crates-io]` 来源（其 3.0.0 发布包在 Windows 上无法解包）；整个 workspace 共用一个已提交的锁文件|
 |`overlay/win32/src/app.rs`|覆盖层生命周期：采集器子进程（采集器退出时覆盖层随之退出）、查找游戏窗口、面板的焦点与指针判断、托盘（仅 Windows）|
-|`gui/src-tauri/src/main.rs`|Tauri 命令（`load_settings`、`save_settings`、`start_overlay`、`stop_overlay`、`overlay_status`）；退出时停止覆盖层|
+|`gui/src-tauri/src/main.rs`、`error.rs`|Tauri 命令（`load_settings`、`save_settings`、`start_overlay`、`stop_overlay`、`overlay_status`），失败时以 `Error` 类型拒绝；退出时停止覆盖层|
 |`gui/src-tauri/src/settings.rs`、`launcher.rs`|设置 JSON 及其对应的覆盖层参数；覆盖层的启动和停止。Windows：覆盖层以挂起状态启动，加入关闭即结束的 Job Object 后才开始运行；Stop 反复结束该 Job，直到其中没有仍在运行的进程。Linux：查找 Proton 会话；启动的进程带有 `ARKNIGHTS_DAMAGE_GUI=<GUI pid>`，只结束本 GUI 或已不存在的 GUI 启动的覆盖层和采集器进程（按文件名识别，因此也包括其他目录中的副本），从不结束 `wineserver` 等共享的 Wine 进程|
-|`gui/src/`|Vue 应用：导航抽屉、覆盖层控制页、设置标签页、由种子色生成 Material 3 配色（`theme.ts`）|
+|`gui/src/`|Vue 应用：导航抽屉、覆盖层控制页、设置标签页、语言菜单、由种子色生成 Material 3 配色（`theme.ts`）；`i18n.ts` 配置 vue-i18n 和 Vuetify 适配器，检测系统语言并翻译命令错误|
+|`overlay/win32/src/text.rs`|覆盖层的英文和简体中文文字、`--lang` 取值、Windows 显示语言检测|
 
 ## 运行环境与工具
 
 - Rust 1.90+（`rust-version`）、2024 edition、Windows x64 MSVC 工具链、PowerShell 7。Cargo 命令一律加 `--locked`。
 - 采集器的依赖只有 `windows-sys` 0.61（仅在 `cfg(windows)` 下引入）、`serde`（启用 derive）、`serde_json` 和 `ctrlc`，没有开发依赖。需要新的 Win32 API 时，优先在 `Cargo.toml` 中启用 `windows-sys` 的对应特性，不要新增 crate。Tauri 及其依赖树只属于 `gui/src-tauri`。
-- GUI 前端只用 Bun（不用 npm 或 pnpm），`gui/bun.lock` 已提交。ESLint 只检查正确性，格式交给 oxfmt（`bun run format`）。TypeScript 保持 6.x，因为 vue-tsc 和 typescript-eslint 需要它的 JavaScript API。`@tauri-apps/api` 和 `@tauri-apps/cli` 必须与 `tauri` crate 保持相同的次版本号，否则 Tauri CLI 拒绝构建。
+- GUI 前端只用 Bun（不用 npm 或 pnpm），`gui/bun.lock` 已提交。ESLint 只检查正确性，格式交给 oxfmt（`bun run format`）。TypeScript 保持 6.x，因为 vue-tsc 和 typescript-eslint 需要它的 JavaScript API。`@tauri-apps/api` 和 `@tauri-apps/cli` 必须与 `tauri` crate 保持相同的次版本号，否则 Tauri CLI 拒绝构建。vue-i18n 使用 Composition API 模式，并通过 Vuetify 的 vue-i18n 适配器驱动 Vuetify 组件自带的文字。
 - 默认输出目录是 `%LOCALAPPDATA%\ArknightsDamageCollector\captures`。不要提交采集记录，也不要同时运行其他读取同一游戏进程的工具。
 
 ## 测试与质量检查
 
-- 采集器有 17 个 Rust 内置的 `#[cfg(test)]` 单元测试，用 `cargo test --locked <module>::tests` 按模块运行。覆盖层有记录解析测试（`capture::tests`），GUI 有设置和 Proton 会话测试（`settings::tests`、`launcher::proton::tests`），两者都能在 Linux 上运行。测试名是描述行为的短句，例如 `rejects_clock_or_object_changes_during_counter_read`。
+- 采集器有 17 个 Rust 内置的 `#[cfg(test)]` 单元测试，用 `cargo test --locked <module>::tests` 按模块运行。覆盖层有记录解析和语言测试（`capture::tests`、`text::tests`），GUI 有设置和 Proton 会话测试（`settings::tests`、`launcher::proton::tests`），两者都能在 Linux 上运行。测试名是描述行为的短句，例如 `rejects_clock_or_object_changes_during_counter_read`。
 - 测试夹具：
   - `battle::tests::Scene`：基于稀疏字节表的 `Memory` 实现，读取缺失字节会返回错误，而不是零。`Racing` 在读取伤害后修改后续读取结果；`Denied` 总是返回 `PermissionDenied`。
   - `record::tests`：使用以 PID 和时间命名的临时目录，测试结束时删除。

@@ -6,6 +6,7 @@
 
 mod capture;
 mod options;
+mod text;
 
 #[cfg(windows)]
 mod app;

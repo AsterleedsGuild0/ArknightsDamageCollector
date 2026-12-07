@@ -1,0 +1,268 @@
+//! What the overlay shows the user (the panel, the tray menu, and the messages it exits with) in
+//! English or Simplified Chinese. Command-line usage and option errors stay English.
+use std::{fmt::Display, path::Path, sync::OnceLock};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Lang {
+    English,
+    SimplifiedChinese,
+}
+
+impl Lang {
+    /// `--lang` values; the GUI passes the same codes.
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "en" => Some(Self::English),
+            "zh-CN" => Some(Self::SimplifiedChinese),
+            _ => None,
+        }
+    }
+
+    /// The first supported language among `preferred` (BCP 47 tags, most preferred first), else
+    /// English. Chinese counts as Simplified unless its script is Hant or, without a script, its
+    /// region is TW, HK or MO. The GUI's `detectLocale` applies the same rule.
+    pub fn detect<'a>(preferred: impl IntoIterator<Item = &'a str>) -> Self {
+        for tag in preferred {
+            let tag = tag.to_ascii_lowercase();
+            let mut subtags = tag.split(['-', '_']);
+            match subtags.next() {
+                Some("en") => return Self::English,
+                Some("zh") => {
+                    let rest: Vec<&str> = subtags.collect();
+                    let traditional = match rest.iter().find(|subtag| subtag.len() == 4) {
+                        Some(script) => *script == "hant",
+                        None => rest
+                            .iter()
+                            .any(|subtag| matches!(*subtag, "tw" | "hk" | "mo")),
+                    };
+                    if !traditional {
+                        return Self::SimplifiedChinese;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self::English
+    }
+}
+
+static LANG: OnceLock<Lang> = OnceLock::new();
+
+/// Chooses the language once, at startup; anything shown before that is English.
+pub fn init(lang: Lang) {
+    let _ = LANG.set(lang);
+}
+
+fn lang() -> Lang {
+    LANG.get().copied().unwrap_or(Lang::English)
+}
+
+/// The user's Windows display languages, most preferred first; English if they are unavailable.
+#[cfg(windows)]
+pub fn system() -> Lang {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
+    let (mut count, mut length) = (0u32, 0u32);
+    // SAFETY: A null buffer asks for the length, in characters, of the NUL-separated list.
+    if unsafe {
+        GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, null_mut(), &mut length)
+    } == 0
+    {
+        return Lang::English;
+    }
+    let mut names = vec![0u16; length as usize];
+    // SAFETY: `names` holds `length` characters.
+    let filled = unsafe {
+        GetUserPreferredUILanguages(
+            MUI_LANGUAGE_NAME,
+            &mut count,
+            names.as_mut_ptr(),
+            &mut length,
+        )
+    };
+    if filled == 0 {
+        return Lang::English;
+    }
+    let names = String::from_utf16_lossy(&names);
+    Lang::detect(names.split('\0').filter(|name| !name.is_empty()))
+}
+
+/// Picks the text for the current language.
+macro_rules! text {
+    ($english:expr, $chinese:expr $(,)?) => {
+        match lang() {
+            Lang::English => $english,
+            Lang::SimplifiedChinese => $chinese,
+        }
+    };
+}
+
+/// A face with Latin and, for Chinese, CJK glyphs; Wine/Proton prefixes have Microsoft YaHei too.
+pub fn font_face() -> &'static str {
+    text!("Segoe UI", "Microsoft YaHei")
+}
+
+pub fn damage() -> &'static str {
+    text!("Damage", "伤害")
+}
+
+pub fn damage_after(seconds: f64) -> String {
+    text!(
+        format!("Damage   {seconds:.0} s"),
+        format!("伤害   {seconds:.0} 秒"),
+    )
+}
+
+pub fn per_second(value: &str) -> String {
+    text!(format!("{value}/s"), format!("{value}/秒"))
+}
+
+pub fn starting_collector() -> &'static str {
+    text!("Starting the collector.", "正在启动采集器。")
+}
+
+pub fn collector_exited(code: Option<i32>, status: &str) -> String {
+    match code {
+        Some(code) => text!(
+            format!("Collector exited ({code}): {status}"),
+            format!("采集器已退出（{code}）：{status}"),
+        ),
+        None => text!(
+            format!("Collector exited: {status}"),
+            format!("采集器已退出：{status}"),
+        ),
+    }
+}
+
+pub fn cannot_open(path: &Path, error: impl Display) -> String {
+    text!(
+        format!("Cannot open {}: {error}", path.display()),
+        format!("无法打开 {}：{error}", path.display()),
+    )
+}
+
+pub fn cannot_read(path: &Path, error: impl Display) -> String {
+    text!(
+        format!("Cannot read {}: {error}", path.display()),
+        format!("无法读取 {}：{error}", path.display()),
+    )
+}
+
+pub fn cannot_read_capture(error: impl Display) -> String {
+    text!(
+        format!("Cannot read the capture: {error}"),
+        format!("无法读取记录：{error}"),
+    )
+}
+
+pub fn cannot_start(program: &Path, error: impl Display) -> String {
+    text!(
+        format!("Cannot start {}: {error}", program.display()),
+        format!("无法启动 {}：{error}", program.display()),
+    )
+}
+
+pub fn cannot_locate_program(error: impl Display) -> String {
+    text!(
+        format!("Cannot locate this program: {error}"),
+        format!("无法确定本程序的位置：{error}"),
+    )
+}
+
+pub fn no_local_app_data() -> &'static str {
+    text!(
+        "LOCALAPPDATA is unavailable; pass --output-dir",
+        "LOCALAPPDATA 不可用；请传入 --output-dir",
+    )
+}
+
+pub fn cannot_register_panel(error: impl Display) -> String {
+    text!(
+        format!("Cannot register the panel: {error}"),
+        format!("无法注册面板：{error}"),
+    )
+}
+
+pub fn cannot_create_panel(error: impl Display) -> String {
+    text!(
+        format!("Cannot create the panel: {error}"),
+        format!("无法创建面板：{error}"),
+    )
+}
+
+pub fn cannot_draw_panel(error: impl Display) -> String {
+    text!(
+        format!("Cannot draw the panel: {error}"),
+        format!("无法绘制面板：{error}"),
+    )
+}
+
+pub fn cannot_create_tray(error: impl Display) -> String {
+    text!(
+        format!("Cannot create the tray window: {error}"),
+        format!("无法创建托盘窗口：{error}"),
+    )
+}
+
+pub fn cannot_create_mutex(error: impl Display) -> String {
+    text!(
+        format!("Cannot create the instance mutex: {error}"),
+        format!("无法创建单实例互斥量：{error}"),
+    )
+}
+
+pub fn already_running() -> &'static str {
+    text!("The overlay is already running.", "覆盖层已在运行。")
+}
+
+pub fn game_closed() -> &'static str {
+    text!("The game window closed.", "游戏窗口已关闭。")
+}
+
+pub fn no_game_window() -> &'static str {
+    text!(
+        "No game window appeared within a minute.",
+        "一分钟内没有出现游戏窗口。",
+    )
+}
+
+pub fn show_overlay() -> &'static str {
+    text!("Show overlay", "显示覆盖层")
+}
+
+pub fn hide_overlay() -> &'static str {
+    text!("Hide overlay", "隐藏覆盖层")
+}
+
+pub fn exit() -> &'static str {
+    text!("Exit", "退出")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_the_first_supported_system_language_and_falls_back_to_english() {
+        assert_eq!(Lang::detect(["zh-CN"]), Lang::SimplifiedChinese);
+        assert_eq!(Lang::detect(["zh"]), Lang::SimplifiedChinese);
+        assert_eq!(Lang::detect(["zh-SG"]), Lang::SimplifiedChinese);
+        assert_eq!(Lang::detect(["zh-Hans-HK"]), Lang::SimplifiedChinese);
+        assert_eq!(Lang::detect(["en-GB", "zh-CN"]), Lang::English);
+        assert_eq!(Lang::detect(["ja-JP", "zh-CN"]), Lang::SimplifiedChinese);
+        // Traditional Chinese has no translation and falls through to the next language.
+        assert_eq!(Lang::detect(["zh-TW", "zh-CN"]), Lang::SimplifiedChinese);
+        assert_eq!(Lang::detect(["zh-HK"]), Lang::English);
+        assert_eq!(Lang::detect(["zh-Hant-CN"]), Lang::English);
+        assert_eq!(Lang::detect(["ja-JP", "fr"]), Lang::English);
+        assert_eq!(Lang::detect([]), Lang::English);
+    }
+
+    #[test]
+    fn accepts_only_the_codes_the_gui_passes() {
+        assert_eq!(Lang::from_code("en"), Some(Lang::English));
+        assert_eq!(Lang::from_code("zh-CN"), Some(Lang::SimplifiedChinese));
+        assert_eq!(Lang::from_code("zh"), None);
+        assert_eq!(Lang::from_code("system"), None);
+    }
+}

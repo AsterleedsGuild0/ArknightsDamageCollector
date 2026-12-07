@@ -1,6 +1,6 @@
 //! The click-through layered panel. No pixel is ever fully transparent, because Wine with
 //! xwayland-satellite draws alpha 0 as black: the window is sized to the panel instead.
-use crate::wide;
+use crate::{text, wide};
 use std::{
     ffi::c_void,
     io,
@@ -413,7 +413,7 @@ unsafe fn text(dc: HDC, value: &str, mut rect: RECT, color: Rgb, align: DRAW_TEX
 }
 
 fn font(height: i32, weight: u32) -> HFONT {
-    let face = wide("Segoe UI");
+    let face = wide(text::font_face());
     // SAFETY: The face name is NUL-terminated and outlives the call.
     unsafe {
         CreateFontW(

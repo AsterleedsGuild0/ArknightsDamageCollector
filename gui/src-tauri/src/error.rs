@@ -1,0 +1,78 @@
+//! Command errors. The frontend shows each one in the user's language by its `kind`; `detail` is
+//! the system's own description of the cause and is shown as is.
+use serde::Serialize;
+use std::{io, path::Path};
+
+#[derive(Debug, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum Error {
+    ConfigDir {
+        detail: String,
+    },
+    ReadSettings {
+        path: String,
+        detail: String,
+    },
+    WriteSettings {
+        path: String,
+        detail: String,
+    },
+    ScaleRange,
+    AnchorRange,
+    RelativeCaptureDir,
+    AlreadyRunning,
+    OverlayMissing {
+        path: String,
+    },
+    #[cfg(unix)]
+    GameNotRunning,
+    #[cfg(unix)]
+    MultipleGames,
+    /// The game process lacks an environment variable needed to join its Wine session.
+    #[cfg(unix)]
+    GameEnvironment {
+        variable: &'static str,
+    },
+    StartOverlay {
+        detail: String,
+    },
+    StopOverlay {
+        detail: String,
+    },
+    StopTimedOut,
+    OverlayStatus {
+        detail: String,
+    },
+}
+
+impl Error {
+    pub fn read_settings(path: &Path, error: io::Error) -> Self {
+        Self::ReadSettings {
+            path: path.display().to_string(),
+            detail: error.to_string(),
+        }
+    }
+
+    pub fn write_settings(path: &Path, error: io::Error) -> Self {
+        Self::WriteSettings {
+            path: path.display().to_string(),
+            detail: error.to_string(),
+        }
+    }
+
+    pub fn start(error: io::Error) -> Self {
+        Self::StartOverlay {
+            detail: error.to_string(),
+        }
+    }
+
+    pub fn stop(error: io::Error) -> Self {
+        Self::StopOverlay {
+            detail: error.to_string(),
+        }
+    }
+}

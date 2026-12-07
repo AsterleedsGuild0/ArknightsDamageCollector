@@ -1,6 +1,6 @@
 //! Starts and stops `arknights-damage-overlay.exe`, which in turn runs the collector. On Windows
 //! the overlay runs directly; elsewhere it joins the running game's Wine/Proton session.
-use crate::settings::Settings;
+use crate::{error::Error, settings::Settings};
 use std::{
     io::{self, BufRead, BufReader},
     path::{Path, PathBuf},
@@ -15,15 +15,16 @@ const COLLECTOR_EXE: &str = "arknights-damage-collector.exe";
 pub const OVERLAY_EXE: &str = "arknights-damage-overlay.exe";
 
 /// The overlay is expected next to this program, together with the collector it starts.
-pub fn overlay_path() -> io::Result<PathBuf> {
-    let path = std::env::current_exe()?.with_file_name(OVERLAY_EXE);
+pub fn overlay_path() -> Result<PathBuf, Error> {
+    let path = std::env::current_exe()
+        .map_err(Error::start)?
+        .with_file_name(OVERLAY_EXE);
     if path.is_file() {
         Ok(path)
     } else {
-        Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("{} was not found", path.display()),
-        ))
+        Err(Error::OverlayMissing {
+            path: path.display().to_string(),
+        })
     }
 }
 
@@ -37,16 +38,16 @@ pub struct Overlay {
 }
 
 impl Overlay {
-    pub fn start(overlay: &Path, settings: &Settings) -> io::Result<Self> {
+    pub fn start(overlay: &Path, settings: &Settings) -> Result<Self, Error> {
         let mut command = command(overlay, settings)?;
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         #[cfg(windows)]
-        let job = job::kill_on_close()?;
+        let job = job::kill_on_close().map_err(Error::start)?;
         #[cfg(windows)]
-        let mut child = job::spawn(&job, &mut command)?;
+        let mut child = job::spawn(&job, &mut command).map_err(Error::start)?;
         // Nothing ends Wine processes when the GUI that started them dies, and a leftover overlay
         // keeps the overlay's single-instance lock. End those that this GUI, or a GUI that is
         // gone, started, from whichever folder; processes started any other way are left alone.
@@ -54,7 +55,7 @@ impl Overlay {
         let mut child = {
             let me = std::process::id();
             end(&|gui| gui == me || !proton::is_running(gui), None)?;
-            command.spawn()?
+            command.spawn().map_err(Error::start)?
         };
         let last_line = Arc::new(Mutex::new(None));
         if let Some(stderr) = child.stderr.take() {
@@ -93,7 +94,7 @@ impl Overlay {
 
     /// Ends the overlay and the collector, also after the overlay has exited on its own, and
     /// returns once both are gone, so the next start can take their single-instance locks.
-    pub fn stop(mut self) -> io::Result<()> {
+    pub fn stop(mut self) -> Result<(), Error> {
         #[cfg(windows)]
         job::end(&self.job)?;
         #[cfg(unix)]
@@ -101,12 +102,12 @@ impl Overlay {
             let me = std::process::id();
             end(&|gui| gui == me, Some(&mut self.child))?;
         }
-        self.child.wait().map(drop)
+        self.child.wait().map(drop).map_err(Error::stop)
     }
 }
 
 #[cfg(windows)]
-fn command(overlay: &Path, settings: &Settings) -> io::Result<Command> {
+fn command(overlay: &Path, settings: &Settings) -> Result<Command, Error> {
     let mut command = Command::new(overlay);
     command.args(settings.overlay_args(settings.output_dir().map(Into::into)));
     Ok(command)
@@ -114,6 +115,7 @@ fn command(overlay: &Path, settings: &Settings) -> io::Result<Command> {
 
 #[cfg(windows)]
 mod job {
+    use crate::error::Error;
     use std::{
         io,
         os::windows::{
@@ -234,12 +236,13 @@ mod job {
     /// Ends every process in the job, also one that joins meanwhile, and returns once none is
     /// left running and each has closed its handles, which frees the collector's single-instance
     /// lock.
-    pub fn end(job: &OwnedHandle) -> io::Result<()> {
+    pub fn end(job: &OwnedHandle) -> Result<(), Error> {
         let deadline = Instant::now() + EXIT_WAIT;
         loop {
             // Open them before ending them: a process handle is signalled only after its handles
             // are closed.
-            let running: Vec<_> = members(job)?
+            let running: Vec<_> = members(job)
+                .map_err(Error::stop)?
                 .into_iter()
                 .filter(|member| !signalled(member, Duration::ZERO))
                 .collect();
@@ -248,14 +251,11 @@ mod job {
             }
             // SAFETY: The job handle is open.
             if unsafe { TerminateJobObject(job.as_raw_handle(), 1) } == 0 {
-                return Err(io::Error::last_os_error());
+                return Err(Error::stop(io::Error::last_os_error()));
             }
             for member in &running {
                 if !signalled(member, deadline.saturating_duration_since(Instant::now())) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "the overlay or the collector did not exit",
-                    ));
+                    return Err(Error::StopTimedOut);
                 }
             }
         }
@@ -304,7 +304,7 @@ mod job {
 }
 
 #[cfg(unix)]
-fn command(overlay: &Path, settings: &Settings) -> io::Result<Command> {
+fn command(overlay: &Path, settings: &Settings) -> Result<Command, Error> {
     let session = proton::Session::find()?;
     let output = settings
         .output_dir()
@@ -320,40 +320,38 @@ fn command(overlay: &Path, settings: &Settings) -> io::Result<Command> {
 /// Ends the overlays and collectors started by a GUI that `accept` takes, given its process ID,
 /// and `child`, Wine's `start.exe`, when given. Returns once all are gone.
 #[cfg(unix)]
-fn end(accept: &dyn Fn(u32) -> bool, mut child: Option<&mut Child>) -> io::Result<()> {
+fn end(accept: &dyn Fn(u32) -> bool, mut child: Option<&mut Child>) -> Result<(), Error> {
     use std::{thread::sleep, time::Duration};
     if let Some(child) = child.as_deref_mut() {
-        child.kill()?;
+        child.kill().map_err(Error::stop)?;
     }
     for signal in [libc::SIGTERM, libc::SIGKILL] {
-        for pid in proton::started_by(accept)? {
+        for pid in proton::started_by(accept).map_err(Error::stop)? {
             // SAFETY: Signals an overlay or collector started by a GUI that `accept` takes.
             if unsafe { libc::kill(pid, signal) } != 0 {
                 let error = io::Error::last_os_error();
                 if error.raw_os_error() != Some(libc::ESRCH) {
-                    return Err(error);
+                    return Err(Error::stop(error));
                 }
             }
         }
         for _ in 0..50 {
             let child_gone = match child.as_deref_mut() {
-                Some(child) => child.try_wait()?.is_some(),
+                Some(child) => child.try_wait().map_err(Error::stop)?.is_some(),
                 None => true,
             };
-            if child_gone && proton::started_by(accept)?.is_empty() {
+            if child_gone && proton::started_by(accept).map_err(Error::stop)?.is_empty() {
                 return Ok(());
             }
             sleep(Duration::from_millis(100));
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::TimedOut,
-        "the overlay or the collector did not exit",
-    ))
+    Err(Error::StopTimedOut)
 }
 
 #[cfg(unix)]
 mod proton {
+    use crate::error::Error;
     use std::{
         fs, io,
         path::{Path, PathBuf},
@@ -381,26 +379,27 @@ mod proton {
     }
 
     impl Session {
-        pub fn find() -> io::Result<Self> {
+        pub fn find() -> Result<Self, Error> {
             let mut games = Vec::new();
-            for (_, path) in processes()? {
+            for (_, path) in processes().map_err(Error::start)? {
                 if fs::read_to_string(path.join("comm")).is_ok_and(|comm| comm.trim() == GAME_COMM)
                 {
                     games.push(path);
                 }
             }
             match games.as_slice() {
-                [] => Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "Arknights.exe is not running",
-                )),
-                [game] => Self::from_environ(&fs::read(game.join("environ"))?)
-                    .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message)),
-                _ => Err(io::Error::other("Multiple game clients are running")),
+                [] => Err(Error::GameNotRunning),
+                [game] => {
+                    let environ = fs::read(game.join("environ")).map_err(Error::start)?;
+                    Self::from_environ(&environ)
+                        .map_err(|variable| Error::GameEnvironment { variable })
+                }
+                _ => Err(Error::MultipleGames),
             }
         }
 
-        pub fn from_environ(environ: &[u8]) -> Result<Self, String> {
+        /// Fails with the name of a missing variable.
+        pub fn from_environ(environ: &[u8]) -> Result<Self, &'static str> {
             let mut runner = None;
             let mut vars = Vec::new();
             for entry in environ.split(|&b| b == 0).filter(|entry| !entry.is_empty()) {
@@ -430,9 +429,9 @@ mod proton {
                 }
             }
             if !vars.iter().any(|(name, _)| name == "WINEPREFIX") {
-                return Err("The game process has no WINEPREFIX".into());
+                return Err("WINEPREFIX");
             }
-            let runner = runner.ok_or("The game process has no STEAM_COMPAT_TOOL_PATHS")?;
+            let runner = runner.ok_or("STEAM_COMPAT_TOOL_PATHS")?;
             Ok(Self { runner, vars })
         }
 

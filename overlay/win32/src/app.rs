@@ -6,7 +6,7 @@ use crate::{
     game::{self, Lookup},
     options::{self, Options},
     panel::{self, Line, Panel, View},
-    wide,
+    text, wide,
 };
 use std::{
     cell::Cell,
@@ -61,6 +61,7 @@ pub fn main() {
         Ok(None) => return message(options::USAGE, MB_OK),
         Err(error) => fail(&format!("{error}\n\n{}", options::USAGE)),
     };
+    text::init(options.lang.unwrap_or_else(text::system));
     // SAFETY: Called before any window exists; failure leaves the default awareness.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let _instance = single_instance();
@@ -68,7 +69,7 @@ pub fn main() {
         Some(path) => path.clone(),
         None => env::current_exe()
             .map(|exe| exe.with_file_name(COLLECTOR_EXE))
-            .unwrap_or_else(|error| fail(&format!("Cannot locate this program: {error}"))),
+            .unwrap_or_else(|error| fail(&text::cannot_locate_program(error))),
     };
     let output = options
         .output
@@ -80,14 +81,13 @@ pub fn main() {
                     .join("captures")
             })
         })
-        .unwrap_or_else(|| fail("LOCALAPPDATA is unavailable; pass --output-dir"));
-    panel::register().unwrap_or_else(|error| fail(&format!("Cannot register the panel: {error}")));
+        .unwrap_or_else(|| fail(text::no_local_app_data()));
+    panel::register().unwrap_or_else(|error| fail(&text::cannot_register_panel(error)));
     // No tray under Wine: on niri it is a separate X11 window, and the overlay exits with the
     // game there anyway.
     let wine = game::under_wine();
     let controller = (!wine).then(|| {
-        controller_window()
-            .unwrap_or_else(|error| fail(&format!("Cannot create the tray window: {error}")))
+        controller_window().unwrap_or_else(|error| fail(&text::cannot_create_tray(error)))
     });
     let _tray = controller.and_then(Tray::add);
 
@@ -95,13 +95,8 @@ pub fn main() {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos())
         .saturating_sub(1_000_000_000);
-    let collector =
-        Collector::spawn(&collector_exe, &output, options.allow_uac).unwrap_or_else(|error| {
-            fail(&format!(
-                "Cannot start {}: {error}",
-                collector_exe.display()
-            ))
-        });
+    let collector = Collector::spawn(&collector_exe, &output, options.allow_uac)
+        .unwrap_or_else(|error| fail(&text::cannot_start(&collector_exe, error)));
     let now = Instant::now();
     let mut app = App {
         options,
@@ -190,19 +185,17 @@ impl App {
                                 self.tail = Some(tail);
                                 None
                             }
-                            Err(error) => Some(format!("Cannot open {}: {error}", path.display())),
+                            Err(error) => Some(text::cannot_open(&path, error)),
                         },
                         Ok(None) => None,
-                        Err(error) => {
-                            Some(format!("Cannot read {}: {error}", self.output.display()))
-                        }
+                        Err(error) => Some(text::cannot_read(&self.output, error)),
                     };
             }
             if let Some(tail) = &mut self.tail {
                 self.problem = tail
                     .poll(&mut self.board)
                     .err()
-                    .map(|error| format!("Cannot read the capture: {error}"));
+                    .map(text::cannot_read_capture);
             }
             self.rebuild = true;
         }
@@ -225,8 +218,8 @@ impl App {
         match game::find() {
             Lookup::One(hwnd) => {
                 self.missing_since = None;
-                let panel = Panel::create()
-                    .unwrap_or_else(|error| fail(&format!("Cannot create the panel: {error}")));
+                let panel =
+                    Panel::create().unwrap_or_else(|error| fail(&text::cannot_create_panel(error)));
                 self.game = Some((hwnd, panel));
                 self.seen_game = true;
                 self.rebuild = true;
@@ -240,9 +233,9 @@ impl App {
                     eprintln!(
                         "{}",
                         if self.seen_game {
-                            "The game window closed."
+                            text::game_closed()
                         } else {
-                            "No game window appeared within a minute."
+                            text::no_game_window()
                         }
                     );
                     self.quit = true;
@@ -293,16 +286,16 @@ impl App {
         let x = span(client.left, client.right, self.options.anchor.0, width);
         let y = span(client.top, client.bottom, self.options.anchor.1, height);
         if let Err(error) = panel.show(view, x, y) {
-            fail(&format!("Cannot draw the panel: {error}"));
+            fail(&text::cannot_draw_panel(error));
         }
     }
 
     fn view(&self, scale: f32) -> View {
         View {
-            title: self.board.seconds().map_or_else(
-                || "Damage".into(),
-                |seconds| format!("Damage   {seconds:.0} s"),
-            ),
+            title: self
+                .board
+                .seconds()
+                .map_or_else(|| text::damage().into(), text::damage_after),
             status: self
                 .problem
                 .clone()
@@ -316,7 +309,7 @@ impl App {
                     total: grouped(row.total),
                     dps: row
                         .dps
-                        .map_or_else(|| "-".into(), |dps| format!("{}/s", grouped(dps))),
+                        .map_or_else(|| "-".into(), |dps| text::per_second(&grouped(dps))),
                     share: row.share,
                 })
                 .collect(),
@@ -326,11 +319,11 @@ impl App {
 
     fn menu(&mut self, controller: HWND) {
         let toggle = wide(if self.hidden {
-            "Show overlay"
+            text::show_overlay()
         } else {
-            "Hide overlay"
+            text::hide_overlay()
         });
-        let exit = wide("Exit");
+        let exit = wide(text::exit());
         // SAFETY: The menu is created, used and destroyed here; the strings outlive AppendMenuW.
         let choice = unsafe {
             let menu = CreatePopupMenu();
@@ -455,14 +448,13 @@ fn single_instance() -> OwnedHandle {
         let handle = CreateMutexW(null(), 0, name.as_ptr());
         let error = GetLastError();
         if handle.is_null() {
-            fail(&format!(
-                "Cannot create the instance mutex: {}",
-                io::Error::from_raw_os_error(error as i32)
-            ));
+            fail(&text::cannot_create_mutex(io::Error::from_raw_os_error(
+                error as i32,
+            )));
         }
         let handle = OwnedHandle::from_raw_handle(handle);
         if error == ERROR_ALREADY_EXISTS {
-            fail("The overlay is already running.");
+            fail(text::already_running());
         }
         handle
     }

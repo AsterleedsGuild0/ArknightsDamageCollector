@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { mdiChartBoxOutline, mdiFolderOutline } from '@mdi/js';
 import { ref } from 'vue';
+import { useI18n } from 'vue-i18n';
 import { useSettingsStore } from '../stores/settings';
 
+const { t } = useI18n();
 const settings = useSettingsStore();
 const tab = ref<'overlay' | 'capture'>('overlay');
 const saved = ref(false);
@@ -17,8 +19,10 @@ async function save() {
 <template>
   <v-card>
     <v-tabs v-model="tab">
-      <v-tab value="overlay" :prepend-icon="mdiChartBoxOutline">Overlay</v-tab>
-      <v-tab value="capture" :prepend-icon="mdiFolderOutline">Capture</v-tab>
+      <v-tab value="overlay" :prepend-icon="mdiChartBoxOutline">{{
+        t('settings.overlayTab')
+      }}</v-tab>
+      <v-tab value="capture" :prepend-icon="mdiFolderOutline">{{ t('settings.captureTab') }}</v-tab>
     </v-tabs>
     <v-divider />
 
@@ -27,12 +31,12 @@ async function save() {
         <v-tabs-window-item value="overlay">
           <v-slider
             v-model="settings.draft.scale"
-            label="Panel scale"
+            :label="t('settings.scale')"
             :min="0.25"
             :max="4"
             :step="0.05"
             thumb-label
-            hint="Multiplier on top of the size derived from the game height"
+            :hint="t('settings.scaleHint')"
             persistent-hint
             class="mb-6"
           >
@@ -40,7 +44,7 @@ async function save() {
           </v-slider>
           <v-slider
             v-model="settings.draft.anchorX"
-            label="Horizontal position"
+            :label="t('settings.horizontal')"
             :min="0"
             :max="1"
             :step="0.01"
@@ -50,11 +54,11 @@ async function save() {
           </v-slider>
           <v-slider
             v-model="settings.draft.anchorY"
-            label="Vertical position"
+            :label="t('settings.vertical')"
             :min="0"
             :max="1"
             :step="0.01"
-            hint="Panel top-left corner as a share of the game window"
+            :hint="t('settings.positionHint')"
             persistent-hint
           >
             <template #append>{{ percent(settings.draft.anchorY) }}</template>
@@ -64,15 +68,15 @@ async function save() {
         <v-tabs-window-item value="capture">
           <v-text-field
             v-model="settings.draft.outputDir"
-            label="Capture directory"
-            placeholder="Collector default"
-            hint="An absolute path; leave empty for the collector default. Under Proton, Linux paths are passed as Z: paths."
+            :label="t('settings.captureDir')"
+            :placeholder="t('settings.captureDirPlaceholder')"
+            :hint="t('settings.captureDirHint')"
             persistent-hint
             class="mb-6"
           />
           <v-switch
             v-model="settings.draft.allowUac"
-            label="Allow one UAC prompt when Windows denies read access"
+            :label="t('settings.allowUac')"
             color="primary"
           />
         </v-tabs-window-item>
@@ -87,7 +91,9 @@ async function save() {
 
     <v-card-actions>
       <v-spacer />
-      <v-btn variant="text" :disabled="!settings.dirty" @click="settings.revert">Revert</v-btn>
+      <v-btn variant="text" :disabled="!settings.dirty" @click="settings.revert">
+        {{ t('settings.revert') }}
+      </v-btn>
       <v-btn
         variant="flat"
         color="primary"
@@ -95,9 +101,9 @@ async function save() {
         :loading="settings.saving"
         @click="save"
       >
-        Save
+        {{ t('settings.save') }}
       </v-btn>
     </v-card-actions>
   </v-card>
-  <v-snackbar v-model="saved" timeout="2000">Settings saved</v-snackbar>
+  <v-snackbar v-model="saved" timeout="2000">{{ t('settings.saved') }}</v-snackbar>
 </template>

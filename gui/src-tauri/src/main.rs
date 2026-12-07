@@ -2,12 +2,14 @@
 //! runs the collector.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod error;
 mod launcher;
 mod settings;
 
+use error::Error;
 use launcher::Overlay;
 use serde::Serialize;
-use settings::Settings;
+use settings::{Language, Settings};
 use std::{
     path::PathBuf,
     sync::{Mutex, MutexGuard, PoisonError},
@@ -34,80 +36,83 @@ enum OverlayStatus {
     },
 }
 
-fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
+fn settings_path(app: &AppHandle) -> Result<PathBuf, Error> {
     app.path()
         .app_config_dir()
         .map(|dir| dir.join(settings::FILE_NAME))
-        .map_err(|error| format!("Cannot locate the config directory: {error}"))
+        .map_err(|error| Error::ConfigDir {
+            detail: error.to_string(),
+        })
 }
 
 #[tauri::command]
-fn load_settings(app: AppHandle) -> Result<Settings, String> {
+fn load_settings(app: AppHandle) -> Result<Settings, Error> {
     let path = settings_path(&app)?;
-    settings::load(&path).map_err(|error| format!("Cannot read {}: {error}", path.display()))
+    settings::load(&path).map_err(|error| Error::read_settings(&path, error))
 }
 
 #[tauri::command]
-fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
+fn save_settings(app: AppHandle, settings: Settings) -> Result<(), Error> {
     settings.validate()?;
     let path = settings_path(&app)?;
-    settings::save(&path, &settings)
-        .map_err(|error| format!("Cannot write {}: {error}", path.display()))
+    settings::save(&path, &settings).map_err(|error| Error::write_settings(&path, error))
 }
 
-/// Starts the overlay with the saved settings.
+/// Starts the overlay with the saved settings, in `language`: the one the GUI shows, so that the
+/// overlay never detects a different system language (under Proton it sees the game's locale).
 #[tauri::command]
-async fn start_overlay(app: AppHandle, session: State<'_, Session>) -> Result<(), String> {
+async fn start_overlay(
+    app: AppHandle,
+    session: State<'_, Session>,
+    language: Language,
+) -> Result<(), Error> {
     let mut current = session.lock();
     if let Some(overlay) = current.as_mut()
-        && overlay
-            .exit_status()
-            .map_err(|error| error.to_string())?
-            .is_none()
+        && overlay.exit_status().map_err(Error::start)?.is_none()
     {
-        return Err("The overlay is already running.".into());
+        return Err(Error::AlreadyRunning);
     }
     // It has exited; end anything it left, such as a collector still holding its lock.
     if let Some(previous) = current.take() {
-        previous
-            .stop()
-            .map_err(|error| format!("Cannot stop the previous overlay: {error}"))?;
+        previous.stop()?;
     }
-    let settings = load_settings(app)?;
+    let settings = Settings {
+        language,
+        ..load_settings(app)?
+    };
     settings.validate()?;
-    let path = launcher::overlay_path().map_err(|error| error.to_string())?;
-    let overlay = Overlay::start(&path, &settings)
-        .map_err(|error| format!("Cannot start the overlay: {error}"))?;
+    let overlay = Overlay::start(&launcher::overlay_path()?, &settings)?;
     *current = Some(overlay);
     Ok(())
 }
 
 #[tauri::command]
-async fn stop_overlay(session: State<'_, Session>) -> Result<(), String> {
+async fn stop_overlay(session: State<'_, Session>) -> Result<(), Error> {
     let overlay = session.lock().take();
     match overlay {
-        Some(overlay) => overlay
-            .stop()
-            .map_err(|error| format!("Cannot stop the overlay: {error}")),
+        Some(overlay) => overlay.stop(),
         None => Ok(()),
     }
 }
 
 #[tauri::command]
-fn overlay_status(session: State<'_, Session>) -> Result<OverlayStatus, String> {
+fn overlay_status(session: State<'_, Session>) -> Result<OverlayStatus, Error> {
     let mut current = session.lock();
     let Some(overlay) = current.as_mut() else {
         return Ok(OverlayStatus::Stopped);
     };
-    Ok(
-        match overlay.exit_status().map_err(|error| error.to_string())? {
-            None => OverlayStatus::Running,
-            Some(status) => OverlayStatus::Exited {
-                code: status.code(),
-                message: overlay.last_message(),
-            },
+    let status = overlay
+        .exit_status()
+        .map_err(|error| Error::OverlayStatus {
+            detail: error.to_string(),
+        })?;
+    Ok(match status {
+        None => OverlayStatus::Running,
+        Some(status) => OverlayStatus::Exited {
+            code: status.code(),
+            message: overlay.last_message(),
         },
-    )
+    })
 }
 
 fn main() {
@@ -131,7 +136,7 @@ fn main() {
             && let Some(overlay) = app.state::<Session>().lock().take()
             && let Err(error) = overlay.stop()
         {
-            eprintln!("Cannot stop the overlay: {error}");
+            eprintln!("Cannot stop the overlay: {error:?}");
         }
     });
 }
