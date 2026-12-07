@@ -299,13 +299,13 @@ impl App {
             status: self
                 .problem
                 .clone()
-                .unwrap_or_else(|| self.collector.status().to_owned()),
+                .unwrap_or_else(|| text::collector_line(self.collector.status()).to_owned()),
             rows: self
                 .board
                 .rows()
                 .into_iter()
                 .map(|row| Line {
-                    name: row.name,
+                    name: text::operator(&row.key).to_owned(),
                     total: grouped(row.total),
                     dps: row
                         .dps

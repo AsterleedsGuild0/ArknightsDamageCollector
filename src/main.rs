@@ -165,6 +165,7 @@ fn single_instance() -> io::Result<OwnedHandle> {
     // SAFETY: CreateMutexW returned a non-null owned handle, closed by OwnedHandle.
     let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
     if error == ERROR_ALREADY_EXISTS {
+        // The overlay translates this message by its text (`overlay/win32/src/text.rs`).
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "another collector is already running",
@@ -185,6 +186,8 @@ enum Status {
 }
 
 impl Status {
+    /// The overlay translates these lines by their text (`overlay/win32/src/text.rs`); change
+    /// both together.
     fn message(self) -> &'static str {
         match self {
             Self::NoGame => "Waiting for the official Windows client.",

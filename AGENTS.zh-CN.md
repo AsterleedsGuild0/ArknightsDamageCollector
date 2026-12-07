@@ -43,7 +43,7 @@ JSONL v1 规则（见 `src/record.rs`、`README.zh-CN.md`）：
 
 - `src/`：采集器的全部代码。单元测试位于各文件末尾的 `#[cfg(test)] mod tests`。
 - `gui/`：Tauri 2 配置 GUI（Bun、Vue 3、TypeScript、Vuetify `md3` blueprint、Pinia、vue-i18n）。`gui/src-tauri` 是 crate `arknights-damage-gui`：负责应用配置目录下的设置 JSON，以及覆盖层启动器（Windows 上直接启动；Linux 上启动到正在运行的游戏所在的 Wine/Proton 会话中）。前端位于 `gui/src`，界面文字在 `gui/src/locales/`。
-- `overlay/`：实验性覆盖层，不参与采集器构建：`win32/`（crate `arknights-damage-overlay`：在关闭即结束的 Job Object 中以子进程启动采集器，采集器退出时覆盖层带着其退出摘要一起退出；追读其 JSONL 记录，并在游戏上绘制点击穿透的分层面板；界面文字在 `src/text.rs`；`cargo test` 可在任意平台运行其记录解析和语言测试）、`quickshell/shell.qml`（niri 下读取 JSONL 记录的 layer-shell 覆盖层）、`win32-probe/`（测试分层窗口的独立 crate，不在 workspace 内）、`proton-run.sh`（在正在运行的游戏 Proton 会话中启动 Windows 程序）。用法见各文件开头注释。
+- `overlay/`：实验性覆盖层，不参与采集器构建：`win32/`（crate `arknights-damage-overlay`：在关闭即结束的 Job Object 中以子进程启动采集器，采集器退出时覆盖层带着其退出摘要一起退出；追读其 JSONL 记录，并在游戏上绘制点击穿透的分层面板；界面文字在 `src/text.rs`，干员名称在由 `operators.sh` 生成的 `src/operators.rs`；`cargo test` 可在任意平台运行其记录解析和语言测试）、`quickshell/shell.qml`（niri 下读取 JSONL 记录的 layer-shell 覆盖层）、`win32-probe/`（测试分层窗口的独立 crate，不在 workspace 内）、`proton-run.sh`（在正在运行的游戏 Proton 会话中启动 Windows 程序）。用法见各文件开头注释。
 - 生成物（`target/`、`captures/`、`*.jsonl`）已被 Git 忽略。仓库没有 `tests/`、`scripts/`、`docs/` 目录，也没有 CI、工具链版本锁定或 rustfmt/clippy 配置。
 
 ## 开发命令
@@ -71,6 +71,7 @@ cargo clippy --locked -p arknights-damage-overlay -p arknights-damage-gui --all-
 cd gui && bun install --frozen-lockfile && bun run typecheck && bun run lint && bun run build
 cd gui && bun run tauri dev                  # 带 Vite 开发服务器的 GUI
 cd gui && bun run tauri build --no-bundle    # 为当前平台构建发布版 GUI
+overlay/win32/operators.sh                   # 客户端更新后重新生成干员名称（需要 curl、jq）
 ```
 
 在 Linux 上，用 `cargo build --locked --release --target x86_64-pc-windows-gnullvm -p arknights-damage-collector -p arknights-damage-overlay -p arknights-damage-gui` 配合 llvm-mingw 工具链可交叉构建这三个程序（把 `CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER` 设为其中的 `x86_64-w64-mingw32-clang`，并把它的 `bin` 加入 `PATH`；需先构建 `gui/dist`）。这样构建的程序运行时要从同目录加载 `libunwind.dll`，GUI 还要加载 `WebView2Loader.dll`；正式发布版使用 MSVC 工具链。
@@ -94,7 +95,7 @@ cd gui && bun run tauri build --no-bundle    # 为当前平台构建发布版 GU
 - **测试注入点**：`battle::Memory`、`worker::serve` 的 `send` 闭包、`Consent::may_launch` 的 `is_elevated` 闭包。
 - **状态管理**：状态放在明确的枚举和小结构体里，例如 `Status`、`Source::{Local, Elevated}`、`Attached`、`Consent(bool)`、`Decoder { last, round }`、`RoundHistory { last }`。需要新状态时扩展这些类型，不要额外添加零散的布尔标志。
 - **语言**：文档成对维护：英文版 `README.md`、`AGENTS.md`，简体中文版 `README.zh-CN.md`、`AGENTS.zh-CN.md`。修改其中一份时，要在同一次改动中同步另一种语言的版本。代码、注释、CLI 帮助和控制台文本使用英文。命令、路径和代码标识保留原文。
-- **界面文字**：GUI 和覆盖层提供英文和简体中文，新增文字必须两种语言都写。GUI 文字在 `gui/src/locales/`（`en.ts` 是回退语言，`zh-CN.ts` 按它做类型检查）。GUI 命令以 `gui/src-tauri/src/error.rs` 中的 `Error` 类型拒绝，由前端翻译；只有系统自身的错误描述（`detail`）原样显示。覆盖层文字在 `overlay/win32/src/text.rs`，其 CLI 用法和参数错误仍为英文。GUI 检测系统语言（`detectLocale`），并用 `--lang` 以自己当前显示的语言启动覆盖层；只有不带 `--lang` 启动的覆盖层才自行检测 Windows 显示语言（`Lang::detect`，规则相同：中文标签除 Hant 或 TW/HK/MO 外都视为简体中文，其他语言一律用英文）。采集器的输出保持英文。
+- **界面文字**：GUI 和覆盖层提供英文和简体中文，新增文字必须两种语言都写。GUI 文字在 `gui/src/locales/`（`en.ts` 是回退语言，`zh-CN.ts` 按它做类型检查）。GUI 命令以 `gui/src-tauri/src/error.rs` 中的 `Error` 类型拒绝，由前端翻译；只有系统自身的错误描述（`detail`）原样显示。覆盖层文字在 `overlay/win32/src/text.rs`，其 CLI 用法和参数错误仍为英文。GUI 检测系统语言（`detectLocale`），并用 `--lang` 以自己当前显示的语言启动覆盖层；只有不带 `--lang` 启动的覆盖层才自行检测 Windows 显示语言（`Lang::detect`，规则相同：中文标签除 Hant 或 TW/HK/MO 外都视为简体中文，其他语言一律用英文）。采集器的输出保持英文；覆盖层在 `text.rs` 中按原文匹配并翻译采集器的固定输出（`Status::message` 和单实例错误），修改时两处要同步。干员名称来自 `overlay/win32/src/operators.rs`；客户端更新加入新干员后要重新运行 `overlay/win32/operators.sh`，在此之前新干员显示为代号。
 
 必须保持的约束：
 
@@ -129,7 +130,8 @@ cd gui && bun run tauri build --no-bundle    # 为当前平台构建发布版 GU
 |`gui/src-tauri/src/main.rs`、`error.rs`|Tauri 命令（`load_settings`、`save_settings`、`start_overlay`、`stop_overlay`、`overlay_status`），失败时以 `Error` 类型拒绝；退出时停止覆盖层|
 |`gui/src-tauri/src/settings.rs`、`launcher.rs`|设置 JSON 及其对应的覆盖层参数；覆盖层的启动和停止。Windows：覆盖层以挂起状态启动，加入关闭即结束的 Job Object 后才开始运行；Stop 反复结束该 Job，直到其中没有仍在运行的进程。Linux：查找 Proton 会话；启动的进程带有 `ARKNIGHTS_DAMAGE_GUI=<GUI pid>`，只结束本 GUI 或已不存在的 GUI 启动的覆盖层和采集器进程（按文件名识别，因此也包括其他目录中的副本），从不结束 `wineserver` 等共享的 Wine 进程|
 |`gui/src/`|Vue 应用：导航抽屉、覆盖层控制页、设置标签页、语言菜单、由种子色生成 Material 3 配色（`theme.ts`）；`i18n.ts` 配置 vue-i18n 和 Vuetify 适配器，检测系统语言并翻译命令错误|
-|`overlay/win32/src/text.rs`|覆盖层的英文和简体中文文字、`--lang` 取值、Windows 显示语言检测|
+|`overlay/win32/src/text.rs`|覆盖层的英文和简体中文文字、采集器固定输出的翻译、干员名称查询、`--lang` 取值、Windows 显示语言检测|
+|`overlay/win32/src/operators.rs`、`operators.sh`|按 key 排列的干员名称（简体中文、英文），由国服游戏数据（Kengxxiao/ArknightsGameData）和国际服英文名（Kengxxiao/ArknightsGameData_YoStar）生成；不要手工修改|
 
 ## 运行环境与工具
 

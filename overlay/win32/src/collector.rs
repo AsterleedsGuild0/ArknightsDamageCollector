@@ -84,7 +84,7 @@ impl Collector {
             // The collector is gone: drain the pipe so its last error line is not lost.
             while self.read_available() {}
             self.exited = true;
-            self.status = text::collector_exited(exit.code(), &self.status);
+            self.status = text::collector_exited(exit.code(), text::collector_line(&self.status));
         }
         self.exited
     }

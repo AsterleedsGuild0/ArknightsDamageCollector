@@ -1,5 +1,6 @@
 //! What the overlay shows the user (the panel, the tray menu, and the messages it exits with) in
 //! English or Simplified Chinese. Command-line usage and option errors stay English.
+use crate::operators::OPERATORS;
 use std::{fmt::Display, path::Path, sync::OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -119,6 +120,44 @@ pub fn per_second(value: &str) -> String {
 
 pub fn starting_collector() -> &'static str {
     text!("Starting the collector.", "正在启动采集器。")
+}
+
+/// A line the collector printed, in the current language. Its fixed messages (`Status::message`
+/// and the single-instance error in `src/main.rs`) are matched by their text, so change both
+/// together; anything else, such as an error with the system's description, is shown as is.
+pub fn collector_line(line: &str) -> &str {
+    if lang() == Lang::English {
+        return line;
+    }
+    match line {
+        "Waiting for the official Windows client." => "正在等待官方 Windows 客户端。",
+        "Multiple game clients detected; not selecting one." => {
+            "检测到多个游戏客户端，不会自行选择其中一个。"
+        }
+        "Client or data layout unsupported; waiting for a different process." => {
+            "客户端或数据布局不受支持，正在等待其他进程。"
+        }
+        "Waiting for a battle with operator counters." => "正在等待带有干员伤害统计的战斗。",
+        "Waiting for the authorized read-only worker." => "正在等待已授权的只读工作进程。",
+        "No validated frame at this tick; nothing was written." => {
+            "本次读取未通过校验，没有写入记录。"
+        }
+        "Capturing validated damage frames." => "正在记录已校验的伤害数据。",
+        "single_instance: another collector is already running" => "已有另一个采集器在运行。",
+        _ => line,
+    }
+}
+
+/// An operator's name in the current language. One missing from `OPERATORS`, such as an operator
+/// newer than the table, shows its codename (`char_143_ghost` → `ghost`).
+pub fn operator(key: &str) -> &str {
+    match OPERATORS.binary_search_by_key(&key, |&(known, _, _)| known) {
+        Ok(index) => {
+            let (_, chinese, english) = OPERATORS[index];
+            text!(english, chinese)
+        }
+        Err(_) => key.splitn(3, '_').nth(2).unwrap_or(key),
+    }
 }
 
 pub fn collector_exited(code: Option<i32>, status: &str) -> String {
@@ -264,5 +303,14 @@ mod tests {
         assert_eq!(Lang::from_code("zh-CN"), Some(Lang::SimplifiedChinese));
         assert_eq!(Lang::from_code("zh"), None);
         assert_eq!(Lang::from_code("system"), None);
+    }
+
+    #[test]
+    fn names_operators_from_the_sorted_table_or_by_their_codename() {
+        assert!(OPERATORS.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        // Tests never choose a language, so the text is English.
+        assert_eq!(operator("char_143_ghost"), "Specter");
+        assert_eq!(operator("char_1012_skadi2"), "Skadi the Corrupting Heart");
+        assert_eq!(operator("char_9999_newcomer"), "newcomer");
     }
 }

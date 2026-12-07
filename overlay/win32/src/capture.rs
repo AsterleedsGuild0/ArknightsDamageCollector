@@ -30,7 +30,8 @@ struct Damage {
 }
 
 pub struct Row {
-    pub name: String,
+    /// The operator's key, such as `char_143_ghost`.
+    pub key: String,
     pub total: f64,
     pub share: f64,
     pub dps: Option<f64>,
@@ -82,7 +83,7 @@ impl Board {
         let mut rows: Vec<Row> = totals
             .iter()
             .map(|(key, &total)| Row {
-                name: key.splitn(3, '_').nth(2).unwrap_or(key).to_owned(),
+                key: key.clone(),
                 total,
                 share: if sum > 0.0 { total / sum } else { 0.0 },
                 dps: (span >= 1.0).then(|| (total - base.get(key).copied().unwrap_or(0.0)) / span),
@@ -200,7 +201,7 @@ mod tests {
         observe(&mut board, &line(1, 1.0, 100.0));
         observe(&mut board, &line(1, 2.0, 300.0));
         assert_eq!(board.rows()[0].total, 300.0);
-        assert_eq!(board.rows()[0].name, "caledo");
+        assert_eq!(board.rows()[0].key, "char_4169_caledo");
 
         observe(&mut board, &line(3, 0.5, 50.0));
         assert_eq!(board.rows()[0].total, 50.0);
