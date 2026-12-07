@@ -511,12 +511,13 @@ mod proton {
             .collect())
     }
 
-    /// Wine sets a process's first argument to the Windows path it was started with.
+    /// Whether `program` is one of the arguments. A new Wine process first carries its parent's
+    /// arguments, then the loader's with the program second, and only then its own with the
+    /// program first; Stop must find it at every stage.
     fn runs_program(cmdline: &[u8], program: &str) -> bool {
         cmdline
             .split(|&b| b == 0)
-            .next()
-            .is_some_and(|first| first.eq_ignore_ascii_case(program.as_bytes()))
+            .any(|arg| arg.eq_ignore_ascii_case(program.as_bytes()))
     }
 
     /// The GUI process ID in a process's environment.
@@ -572,18 +573,27 @@ mod proton {
         }
 
         #[test]
-        fn finds_wine_processes_by_their_program_path() {
+        fn finds_wine_processes_by_their_program_at_every_start_stage() {
             let overlay = r"Z:\tmp\dist\arknights-damage-overlay.exe";
+            // Rewritten, then in the loader, then a fork of `start.exe` that has not run it yet.
             assert!(runs_program(
                 b"z:\\TMP\\dist\\arknights-damage-overlay.exe\0--scale\x001.5\0",
                 overlay
             ));
-            assert!(!runs_program(
+            assert!(runs_program(
+                b"/r/files/lib/wine/x86_64-unix/wine64\0Z:\\tmp\\dist\\arknights-damage-overlay.exe\0",
+                overlay
+            ));
+            assert!(runs_program(
                 b"start.exe\0/exec\0Z:\\tmp\\dist\\arknights-damage-overlay.exe\0",
                 overlay
             ));
             assert!(!runs_program(
                 b"C:\\windows\\system32\\services.exe\0",
+                overlay
+            ));
+            assert!(!runs_program(
+                b"x.exe\0Z:\\tmp\\dist\\arknights-damage-overlay.exe.log\0",
                 overlay
             ));
             assert!(!runs_program(b"", overlay));

@@ -1,5 +1,6 @@
-//! The collector child process. It lives in a kill-on-close job, so it ends with the overlay
-//! even if the overlay crashes; every capture line is already flushed when that happens.
+//! The collector child process. The overlay joins a kill-on-close job before starting it, so the
+//! collector belongs to that job from its creation and ends with the overlay even if the overlay
+//! crashes; every capture line is already flushed when that happens.
 use std::{
     io::{self, Read},
     os::windows::{
@@ -17,7 +18,7 @@ use windows_sys::Win32::System::{
         SetInformationJobObject,
     },
     Pipes::PeekNamedPipe,
-    Threading::CREATE_NO_WINDOW,
+    Threading::{CREATE_NO_WINDOW, GetCurrentProcess},
 };
 
 pub struct Collector {
@@ -32,6 +33,10 @@ pub struct Collector {
 impl Collector {
     pub fn spawn(exe: &Path, output: &Path, allow_uac: bool) -> io::Result<Self> {
         let job = kill_on_close_job()?;
+        // SAFETY: The job is owned above; the current-process pseudo handle needs no closing.
+        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), GetCurrentProcess()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
         let mut command = Command::new(exe);
         command
             .arg("--output-dir")
@@ -44,16 +49,6 @@ impl Collector {
             command.arg("--allow-uac");
         }
         let mut child = command.spawn()?;
-        // SAFETY: Both handles are open: the job is owned above, the process by `child`.
-        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
-            let error = io::Error::last_os_error();
-            // A collector that has already exited, for example on its single-instance lock,
-            // cannot join; `poll` then reports its own reason from stderr.
-            if child.try_wait()?.is_none() {
-                let _ = child.kill();
-                return Err(error);
-            }
-        }
         let stderr = child.stderr.take();
         Ok(Self {
             child,
