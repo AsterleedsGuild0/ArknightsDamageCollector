@@ -396,7 +396,12 @@ impl App {
         };
         match choice {
             MENU_TOGGLE => self.hidden = !self.hidden,
-            MENU_EXIT => self.quit = true,
+            MENU_EXIT => {
+                // A launcher (the GUI) shows the last stderr line as the exit reason, so every
+                // exit writes its own, past any earlier note such as an unreadable name table.
+                eprintln!("{}", text::closed_from_tray());
+                self.quit = true;
+            }
             _ => {}
         }
     }

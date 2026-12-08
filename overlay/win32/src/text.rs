@@ -290,6 +290,10 @@ pub fn hide_overlay() -> &'static str {
     text!("Hide overlay", "隐藏覆盖层")
 }
 
+pub fn closed_from_tray() -> &'static str {
+    text!("Closed from the tray menu.", "已从托盘菜单退出。")
+}
+
 pub fn exit() -> &'static str {
     text!("Exit", "退出")
 }
