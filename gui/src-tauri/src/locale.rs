@@ -88,6 +88,9 @@ mod tests {
         // A Japanese desktop with Simplified Chinese second.
         let vars = [("LANGUAGE", "ja:zh_CN"), ("LANG", "ja_JP.UTF-8")];
         assert_eq!(from_env(env(&vars)), ["ja", "zh_CN", "ja_JP"]);
+        // A Chinese desktop on an English locale, common on GNOME: LANGUAGE comes before it.
+        let vars = [("LANGUAGE", "zh_CN:en"), ("LANG", "en_US.UTF-8")];
+        assert_eq!(from_env(env(&vars)), ["zh_CN", "en", "en_US"]);
         // LC_ALL wins over LC_MESSAGES and LANG; codeset and modifier are dropped.
         let vars = [
             ("LC_ALL", "zh_CN.GB18030@pinyin"),
