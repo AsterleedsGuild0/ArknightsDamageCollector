@@ -1,24 +1,35 @@
 <script setup lang="ts">
 import { mdiPlay, mdiStop } from '@mdi/js';
+import { useI18n } from 'vue-i18n';
+import { errorText } from '../i18n';
+import { useOperatorsStore } from '../stores/operators';
 import { useOverlayStore } from '../stores/overlay';
 import { useSettingsStore } from '../stores/settings';
 
+const { t } = useI18n();
 const overlay = useOverlayStore();
 const settings = useSettingsStore();
+const operators = useOperatorsStore();
 </script>
 
 <template>
-  <v-card title="Damage overlay" :subtitle="`Status: ${overlay.label}`">
+  <v-card :title="t('control.title')" :subtitle="t('control.subtitle', { status: overlay.label })">
     <v-card-text>
-      <p class="mb-4">
-        Starts the overlay with the saved settings. The overlay runs the collector and draws
-        per-operator damage over the game window; stopping it also stops the collector.
-      </p>
+      <p class="mb-4">{{ t('control.description') }}</p>
       <v-alert v-if="settings.dirty" type="info" variant="tonal" class="mb-4">
-        Settings have unsaved changes; the overlay uses the saved settings.
+        {{ t('control.unsaved') }}
+      </v-alert>
+      <v-alert
+        v-for="item in operators.skipped"
+        :key="item.path"
+        type="warning"
+        variant="tonal"
+        class="mb-4"
+      >
+        {{ t('operators.skipped', { path: item.path, detail: errorText(item.error) }) }}
       </v-alert>
       <v-alert v-if="overlay.exitMessage" type="warning" variant="tonal" class="mb-4">
-        The overlay exited: {{ overlay.exitMessage }}
+        {{ t('control.exited', { message: overlay.exitMessage }) }}
       </v-alert>
       <v-alert v-if="overlay.error" type="error" variant="tonal">{{ overlay.error }}</v-alert>
     </v-card-text>
@@ -31,7 +42,7 @@ const settings = useSettingsStore();
         :loading="overlay.busy"
         @click="overlay.start"
       >
-        Start
+        {{ t('control.start') }}
       </v-btn>
       <v-btn
         :prepend-icon="mdiStop"
@@ -39,7 +50,7 @@ const settings = useSettingsStore();
         :disabled="!overlay.running || overlay.busy"
         @click="overlay.stop"
       >
-        Stop
+        {{ t('control.stop') }}
       </v-btn>
     </v-card-actions>
   </v-card>

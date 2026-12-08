@@ -1,6 +1,7 @@
 //! The collector child process. The overlay joins a kill-on-close job before starting it, so the
 //! collector belongs to that job from its creation and ends with the overlay even if the overlay
 //! crashes; every capture line is already flushed when that happens.
+use crate::text;
 use std::{
     io::{self, Read},
     os::windows::{
@@ -57,7 +58,7 @@ impl Collector {
             child,
             stderr,
             pending: Vec::new(),
-            status: "Starting the collector.".into(),
+            status: text::starting_collector().into(),
             exited: false,
         })
     }
@@ -83,10 +84,7 @@ impl Collector {
             // The collector is gone: drain the pipe so its last error line is not lost.
             while self.read_available() {}
             self.exited = true;
-            self.status = match exit.code() {
-                Some(code) => format!("Collector exited ({code}): {}", self.status),
-                None => format!("Collector exited: {}", self.status),
-            };
+            self.status = text::collector_exited(exit.code(), text::collector_line(&self.status));
         }
         self.exited
     }

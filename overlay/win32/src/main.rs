@@ -5,7 +5,9 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod capture;
+mod names;
 mod options;
+mod text;
 
 #[cfg(windows)]
 mod app;

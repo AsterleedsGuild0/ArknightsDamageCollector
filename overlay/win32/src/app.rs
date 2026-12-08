@@ -1,11 +1,14 @@
-//! Process lifetime, the message loop and the tray icon. Single-threaded: the loop wakes on
-//! window messages or every `FRAME` milliseconds to follow the game window.
+//! Process lifetime, the message loop and the tray icon. Single-threaded apart from the reader of
+//! language commands on stdin: the loop wakes on window messages or every `FRAME` milliseconds
+//! to follow the game window.
 use crate::{
     capture::{self, Board, Tail},
     collector::Collector,
     game::{self, Lookup},
+    names,
     options::{self, Options},
     panel::{self, Line, Panel, View},
+    text::{self, Lang},
     wide,
 };
 use std::{
@@ -14,6 +17,8 @@ use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::PathBuf,
     ptr::{null, null_mut},
+    sync::mpsc::{self, Receiver},
+    thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use windows_sys::Win32::{
@@ -61,6 +66,17 @@ pub fn main() {
         Ok(None) => return message(options::USAGE, MB_OK),
         Err(error) => fail(&format!("{error}\n\n{}", options::USAGE)),
     };
+    text::set_lang(options.lang.unwrap_or_else(text::system));
+    // Unusable tables are reported on stderr and passed over: the names are optional, capturing
+    // is not.
+    let bundled = env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name(names::FILE_NAME));
+    text::init_names(names::load(
+        options.operators.as_deref(),
+        bundled.as_deref(),
+        |line| eprintln!("{line}"),
+    ));
     // SAFETY: Called before any window exists; failure leaves the default awareness.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let _instance = single_instance();
@@ -68,7 +84,7 @@ pub fn main() {
         Some(path) => path.clone(),
         None => env::current_exe()
             .map(|exe| exe.with_file_name(COLLECTOR_EXE))
-            .unwrap_or_else(|error| fail(&format!("Cannot locate this program: {error}"))),
+            .unwrap_or_else(|error| fail(&text::cannot_locate_program(error))),
     };
     let output = options
         .output
@@ -80,14 +96,13 @@ pub fn main() {
                     .join("captures")
             })
         })
-        .unwrap_or_else(|| fail("LOCALAPPDATA is unavailable; pass --output-dir"));
-    panel::register().unwrap_or_else(|error| fail(&format!("Cannot register the panel: {error}")));
+        .unwrap_or_else(|| fail(text::no_local_app_data()));
+    panel::register().unwrap_or_else(|error| fail(&text::cannot_register_panel(error)));
     // No tray under Wine: on niri it is a separate X11 window, and the overlay exits with the
     // game there anyway.
     let wine = game::under_wine();
     let controller = (!wine).then(|| {
-        controller_window()
-            .unwrap_or_else(|error| fail(&format!("Cannot create the tray window: {error}")))
+        controller_window().unwrap_or_else(|error| fail(&text::cannot_create_tray(error)))
     });
     let _tray = controller.and_then(Tray::add);
 
@@ -95,15 +110,11 @@ pub fn main() {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos())
         .saturating_sub(1_000_000_000);
-    let collector =
-        Collector::spawn(&collector_exe, &output, options.allow_uac).unwrap_or_else(|error| {
-            fail(&format!(
-                "Cannot start {}: {error}",
-                collector_exe.display()
-            ))
-        });
+    let collector = Collector::spawn(&collector_exe, &output, options.allow_uac)
+        .unwrap_or_else(|error| fail(&text::cannot_start(&collector_exe, error)));
     let now = Instant::now();
     let mut app = App {
+        commands: commands(),
         options,
         wine,
         output,
@@ -125,7 +136,24 @@ pub fn main() {
     app.run(controller);
 }
 
+/// Language commands from stdin (`options::lang_command`), read on their own thread so the loop
+/// never blocks on them. The GUI sends one whenever its language changes.
+fn commands() -> Receiver<Lang> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        for line in io::stdin().lines().map_while(Result::ok) {
+            if let Some(lang) = options::lang_command(&line)
+                && sender.send(lang).is_err()
+            {
+                break;
+            }
+        }
+    });
+    receiver
+}
+
 struct App {
+    commands: Receiver<Lang>,
     options: Options,
     wine: bool,
     output: PathBuf,
@@ -174,6 +202,10 @@ impl App {
     }
 
     fn tick(&mut self, now: Instant) {
+        while let Ok(lang) = self.commands.try_recv() {
+            text::set_lang(lang);
+            self.rebuild = true;
+        }
         if now >= self.next_poll {
             self.next_poll = now + POLL;
             if self.collector.poll() {
@@ -190,19 +222,17 @@ impl App {
                                 self.tail = Some(tail);
                                 None
                             }
-                            Err(error) => Some(format!("Cannot open {}: {error}", path.display())),
+                            Err(error) => Some(text::cannot_open(&path, error)),
                         },
                         Ok(None) => None,
-                        Err(error) => {
-                            Some(format!("Cannot read {}: {error}", self.output.display()))
-                        }
+                        Err(error) => Some(text::cannot_read(&self.output, error)),
                     };
             }
             if let Some(tail) = &mut self.tail {
                 self.problem = tail
                     .poll(&mut self.board)
                     .err()
-                    .map(|error| format!("Cannot read the capture: {error}"));
+                    .map(text::cannot_read_capture);
             }
             self.rebuild = true;
         }
@@ -225,8 +255,8 @@ impl App {
         match game::find() {
             Lookup::One(hwnd) => {
                 self.missing_since = None;
-                let panel = Panel::create()
-                    .unwrap_or_else(|error| fail(&format!("Cannot create the panel: {error}")));
+                let panel =
+                    Panel::create().unwrap_or_else(|error| fail(&text::cannot_create_panel(error)));
                 self.game = Some((hwnd, panel));
                 self.seen_game = true;
                 self.rebuild = true;
@@ -240,9 +270,9 @@ impl App {
                     eprintln!(
                         "{}",
                         if self.seen_game {
-                            "The game window closed."
+                            text::game_closed()
                         } else {
-                            "No game window appeared within a minute."
+                            text::no_game_window()
                         }
                     );
                     self.quit = true;
@@ -293,30 +323,30 @@ impl App {
         let x = span(client.left, client.right, self.options.anchor.0, width);
         let y = span(client.top, client.bottom, self.options.anchor.1, height);
         if let Err(error) = panel.show(view, x, y) {
-            fail(&format!("Cannot draw the panel: {error}"));
+            fail(&text::cannot_draw_panel(error));
         }
     }
 
     fn view(&self, scale: f32) -> View {
         View {
-            title: self.board.seconds().map_or_else(
-                || "Damage".into(),
-                |seconds| format!("Damage   {seconds:.0} s"),
-            ),
+            title: self
+                .board
+                .seconds()
+                .map_or_else(|| text::damage().into(), text::damage_after),
             status: self
                 .problem
                 .clone()
-                .unwrap_or_else(|| self.collector.status().to_owned()),
+                .unwrap_or_else(|| text::collector_line(self.collector.status()).to_owned()),
             rows: self
                 .board
                 .rows()
                 .into_iter()
                 .map(|row| Line {
-                    name: row.name,
+                    name: text::operator(&row.key).to_owned(),
                     total: grouped(row.total),
                     dps: row
                         .dps
-                        .map_or_else(|| "-".into(), |dps| format!("{}/s", grouped(dps))),
+                        .map_or_else(|| "-".into(), |dps| text::per_second(&grouped(dps))),
                     share: row.share,
                 })
                 .collect(),
@@ -326,11 +356,11 @@ impl App {
 
     fn menu(&mut self, controller: HWND) {
         let toggle = wide(if self.hidden {
-            "Show overlay"
+            text::show_overlay()
         } else {
-            "Hide overlay"
+            text::hide_overlay()
         });
-        let exit = wide("Exit");
+        let exit = wide(text::exit());
         // SAFETY: The menu is created, used and destroyed here; the strings outlive AppendMenuW.
         let choice = unsafe {
             let menu = CreatePopupMenu();
@@ -348,7 +378,12 @@ impl App {
         };
         match choice {
             MENU_TOGGLE => self.hidden = !self.hidden,
-            MENU_EXIT => self.quit = true,
+            MENU_EXIT => {
+                // A launcher (the GUI) shows the last stderr line as the exit reason, so every
+                // exit writes its own, past any earlier note such as an unreadable name table.
+                eprintln!("{}", text::closed_from_tray());
+                self.quit = true;
+            }
             _ => {}
         }
     }
@@ -455,14 +490,13 @@ fn single_instance() -> OwnedHandle {
         let handle = CreateMutexW(null(), 0, name.as_ptr());
         let error = GetLastError();
         if handle.is_null() {
-            fail(&format!(
-                "Cannot create the instance mutex: {}",
-                io::Error::from_raw_os_error(error as i32)
-            ));
+            fail(&text::cannot_create_mutex(io::Error::from_raw_os_error(
+                error as i32,
+            )));
         }
         let handle = OwnedHandle::from_raw_handle(handle);
         if error == ERROR_ALREADY_EXISTS {
-            fail("The overlay is already running.");
+            fail(text::already_running());
         }
         handle
     }

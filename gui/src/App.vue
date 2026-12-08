@@ -1,14 +1,19 @@
 <script setup lang="ts">
-import { mdiChartBar, mdiCog, mdiMenu, mdiPlayCircleOutline } from '@mdi/js';
+import { mdiChartBar, mdiCog, mdiMenu, mdiPlayCircleOutline, mdiTranslate } from '@mdi/js';
 import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { useI18n } from 'vue-i18n';
+import type { Language } from './api';
 import ControlPage from './pages/ControlPage.vue';
 import SettingsPage from './pages/SettingsPage.vue';
+import { useOperatorsStore } from './stores/operators';
 import { useOverlayStore } from './stores/overlay';
 import { useSettingsStore } from './stores/settings';
 
+const { t } = useI18n();
+
 const pages = [
-  { id: 'control', title: 'Overlay', icon: mdiPlayCircleOutline, component: ControlPage },
-  { id: 'settings', title: 'Settings', icon: mdiCog, component: SettingsPage },
+  { id: 'control', title: 'pages.control', icon: mdiPlayCircleOutline, component: ControlPage },
+  { id: 'settings', title: 'pages.settings', icon: mdiCog, component: SettingsPage },
 ] as const;
 type PageId = (typeof pages)[number]['id'];
 
@@ -18,13 +23,28 @@ const page = computed(() => pages.find((item) => item.id === current.value) ?? p
 
 const overlay = useOverlayStore();
 const settings = useSettingsStore();
+const operators = useOperatorsStore();
+
+/** Languages are named in their own language; only "Follow system" is translated. */
+const languages: { value: Language; name?: string }[] = [
+  { value: 'system' },
+  { value: 'en', name: 'English' },
+  { value: 'zh-CN', name: '简体中文' },
+];
+const languageFailed = ref(false);
+
+async function changeLanguage(language: Language) {
+  languageFailed.value = !(await settings.setLanguage(language));
+}
 
 let timer: ReturnType<typeof setInterval> | undefined;
 onMounted(() => {
-  void settings.load();
   void overlay.refresh();
   // The overlay can exit on its own (game closed, collector failure); keep the status current.
   timer = setInterval(() => void overlay.refresh(), 1000);
+  void operators.load().then(() => {
+    if (settings.saved?.autoUpdateOperators) void operators.update();
+  });
 });
 onUnmounted(() => clearInterval(timer));
 </script>
@@ -35,8 +55,8 @@ onUnmounted(() => clearInterval(timer));
       <v-list nav>
         <v-list-item
           :prepend-icon="mdiChartBar"
-          title="Arknights Damage"
-          subtitle="Garrison protocol"
+          :title="t('app.title')"
+          :subtitle="t('app.subtitle')"
         />
       </v-list>
       <v-divider />
@@ -45,7 +65,7 @@ onUnmounted(() => clearInterval(timer));
           v-for="item in pages"
           :key="item.id"
           :prepend-icon="item.icon"
-          :title="item.title"
+          :title="t(item.title)"
           :active="item.id === current"
           color="primary"
           @click="current = item.id"
@@ -57,11 +77,32 @@ onUnmounted(() => clearInterval(timer));
       <template #prepend>
         <v-app-bar-nav-icon :icon="mdiMenu" @click="rail = !rail" />
       </template>
-      <v-app-bar-title>{{ page.title }}</v-app-bar-title>
+      <v-app-bar-title>{{ t(page.title) }}</v-app-bar-title>
       <template #append>
-        <v-chip :color="overlay.running ? 'primary' : undefined" class="mr-4">
+        <v-chip :color="overlay.running ? 'primary' : undefined" class="mr-2">
           {{ overlay.label }}
         </v-chip>
+        <v-menu location="bottom end">
+          <template #activator="{ props }">
+            <v-btn
+              v-bind="props"
+              :icon="mdiTranslate"
+              :title="t('app.language')"
+              :disabled="!settings.saved || settings.saving"
+              class="mr-2"
+            />
+          </template>
+          <v-list density="compact">
+            <v-list-item
+              v-for="item in languages"
+              :key="item.value"
+              :title="item.name ?? t('language.system')"
+              :active="settings.language === item.value"
+              color="primary"
+              @click="changeLanguage(item.value)"
+            />
+          </v-list>
+        </v-menu>
       </template>
     </v-app-bar>
 
@@ -70,5 +111,7 @@ onUnmounted(() => clearInterval(timer));
         <component :is="page.component" />
       </v-container>
     </v-main>
+
+    <v-snackbar v-model="languageFailed" color="error">{{ settings.error }}</v-snackbar>
   </v-app>
 </template>

@@ -1,6 +1,6 @@
 //! The click-through layered panel. No pixel is ever fully transparent, because Wine with
 //! xwayland-satellite draws alpha 0 as black: the window is sized to the panel instead.
-use crate::wide;
+use crate::{text, wide};
 use std::{
     ffi::c_void,
     io,
@@ -27,14 +27,16 @@ use windows_sys::Win32::{
 
 const CLASS: &str = "ArknightsDamageOverlayPanel";
 
-// Layout in pixels at scale 1, which corresponds to a 1080-pixel-high client area.
-const WIDTH: i32 = 320;
+// Layout in pixels at scale 1, which corresponds to a 1080-pixel-high client area. Microsoft
+// YaHei, the Chinese face, has wider digits than Segoe UI and a full-width 秒, so the total
+// column (90) fits `12,345,678` and the DPS column (104) fits `1,000,000/秒` in it.
+const WIDTH: i32 = 350;
 const PAD: i32 = 10;
 const TITLE: i32 = 24;
 const STATUS: i32 = 18;
 const ROW: i32 = 24;
 const NAME_END: i32 = 140;
-const TOTAL_END: i32 = 222;
+const TOTAL_END: i32 = 230;
 
 type Rgb = (u32, u32, u32);
 const BACKGROUND: Rgb = (16, 20, 24);
@@ -413,7 +415,7 @@ unsafe fn text(dc: HDC, value: &str, mut rect: RECT, color: Rgb, align: DRAW_TEX
 }
 
 fn font(height: i32, weight: u32) -> HFONT {
-    let face = wide("Segoe UI");
+    let face = wide(text::font_face());
     // SAFETY: The face name is NUL-terminated and outlives the call.
     unsafe {
         CreateFontW(

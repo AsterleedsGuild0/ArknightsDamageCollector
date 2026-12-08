@@ -11,5 +11,8 @@ export default defineConfig({
     strictPort: true,
     watch: { ignored: ['**/src-tauri/**'] },
   },
-  build: { target: 'es2022' },
+  // Tauri serves the bundle from the app itself, so one large chunk costs no download.
+  build: { target: 'es2022', chunkSizeWarningLimit: 1024 },
+  // vue-i18n: only the Composition API is used, without its built-in components.
+  define: { __VUE_I18N_LEGACY_API__: 'false', __VUE_I18N_FULL_INSTALL__: 'false' },
 });
