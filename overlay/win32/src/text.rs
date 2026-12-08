@@ -1,7 +1,14 @@
 //! What the overlay shows the user (the panel, the tray menu, and the messages it exits with) in
 //! English or Simplified Chinese. Command-line usage and option errors stay English.
 use crate::names::Names;
-use std::{fmt::Display, path::Path, sync::OnceLock};
+use std::{
+    fmt::Display,
+    path::Path,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU8, Ordering},
+    },
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Lang {
@@ -47,15 +54,21 @@ impl Lang {
     }
 }
 
-static LANG: OnceLock<Lang> = OnceLock::new();
+/// `Lang` as `u8`; English until `set_lang`.
+static LANG: AtomicU8 = AtomicU8::new(Lang::English as u8);
 
-/// Chooses the language once, at startup; anything shown before that is English.
-pub fn init(lang: Lang) {
-    let _ = LANG.set(lang);
+/// Sets the language at startup and whenever the GUI switches it (`lang` on stdin); text built
+/// afterwards uses it.
+pub fn set_lang(lang: Lang) {
+    LANG.store(lang as u8, Ordering::Relaxed);
 }
 
 fn lang() -> Lang {
-    LANG.get().copied().unwrap_or(Lang::English)
+    if LANG.load(Ordering::Relaxed) == Lang::SimplifiedChinese as u8 {
+        Lang::SimplifiedChinese
+    } else {
+        Lang::English
+    }
 }
 
 /// The user's Windows display languages, most preferred first; English if they are unavailable.

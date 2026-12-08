@@ -78,6 +78,7 @@ const zhCN: Messages = {
     stopOverlay: '无法停止覆盖层：{detail}',
     stopTimedOut: '覆盖层或采集器没有退出。',
     overlayStatus: '无法读取覆盖层状态：{detail}',
+    overlayLanguage: '无法切换覆盖层语言：{detail}',
     dataDir: '无法定位数据目录：{detail}',
     readOperators: '无法读取 {path}：{detail}',
     writeOperators: '无法写入 {path}：{detail}',

@@ -1,6 +1,12 @@
 import { defineStore } from 'pinia';
-import { computed, ref } from 'vue';
-import { type OverlayStatus, overlayStatus, startOverlay, stopOverlay } from '../api';
+import { computed, ref, watch } from 'vue';
+import {
+  type OverlayStatus,
+  overlayStatus,
+  setOverlayLanguage,
+  startOverlay,
+  stopOverlay,
+} from '../api';
 import { errorText, i18n } from '../i18n';
 
 export const useOverlayStore = defineStore('overlay', () => {
@@ -49,6 +55,14 @@ export const useOverlayStore = defineStore('overlay', () => {
     }
   }
 
+  // A running overlay shows the GUI's language: it switches as soon as the GUI does.
+  watch(
+    () => i18n.global.locale.value,
+    (locale) => {
+      if (running.value) void run(() => setOverlayLanguage(locale));
+    },
+  );
+
   return {
     status,
     error,
@@ -57,7 +71,7 @@ export const useOverlayStore = defineStore('overlay', () => {
     exitMessage,
     label,
     refresh,
-    // The overlay shows the same language as the GUI.
+    // The overlay starts in the GUI's language and follows it while running.
     start: () => run(() => startOverlay(i18n.global.locale.value)),
     stop: () => run(stopOverlay),
   };

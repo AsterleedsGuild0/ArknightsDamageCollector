@@ -44,6 +44,7 @@ export type CommandError =
         | 'startOverlay'
         | 'stopOverlay'
         | 'overlayStatus'
+        | 'overlayLanguage'
         | 'invalidOperators';
       detail: string;
     }
@@ -73,6 +74,11 @@ export const saveSettings = (settings: Settings) => invoke<void>('save_settings'
 export const startOverlay = (language: Language) => invoke<void>('start_overlay', { language });
 export const stopOverlay = () => invoke<void>('stop_overlay');
 export const overlayStatus = () => invoke<OverlayStatus>('overlay_status');
+/** Switches a running overlay to `language`, the one the GUI shows. */
+export const setOverlayLanguage = (language: Language) =>
+  invoke<void>('set_overlay_language', { language });
+/** The system's preferred UI languages, most preferred first. */
+export const systemLanguages = () => invoke<string[]>('system_languages');
 /** The table the overlay will use; `null` when there is none and operators show codenames. */
 export const operatorTable = () => invoke<OperatorTable | null>('operator_table');
 /** Saves downloaded data as the operator name table if it is one. */

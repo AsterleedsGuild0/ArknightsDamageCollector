@@ -1,5 +1,6 @@
-//! Process lifetime, the message loop and the tray icon. Single-threaded: the loop wakes on
-//! window messages or every `FRAME` milliseconds to follow the game window.
+//! Process lifetime, the message loop and the tray icon. Single-threaded apart from the reader of
+//! language commands on stdin: the loop wakes on window messages or every `FRAME` milliseconds
+//! to follow the game window.
 use crate::{
     capture::{self, Board, Tail},
     collector::Collector,
@@ -7,7 +8,8 @@ use crate::{
     names::{self, Names},
     options::{self, Options},
     panel::{self, Line, Panel, View},
-    text, wide,
+    text::{self, Lang},
+    wide,
 };
 use std::{
     cell::Cell,
@@ -15,6 +17,8 @@ use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::{Path, PathBuf},
     ptr::{null, null_mut},
+    sync::mpsc::{self, Receiver},
+    thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use windows_sys::Win32::{
@@ -62,7 +66,7 @@ pub fn main() {
         Ok(None) => return message(options::USAGE, MB_OK),
         Err(error) => fail(&format!("{error}\n\n{}", options::USAGE)),
     };
-    text::init(options.lang.unwrap_or_else(text::system));
+    text::set_lang(options.lang.unwrap_or_else(text::system));
     text::init_names(operator_names(options.operators.as_deref()));
     // SAFETY: Called before any window exists; failure leaves the default awareness.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
@@ -101,6 +105,7 @@ pub fn main() {
         .unwrap_or_else(|error| fail(&text::cannot_start(&collector_exe, error)));
     let now = Instant::now();
     let mut app = App {
+        commands: commands(),
         options,
         wine,
         output,
@@ -141,7 +146,24 @@ fn operator_names(path: Option<&Path>) -> Names {
     }
 }
 
+/// Language commands from stdin (`options::lang_command`), read on their own thread so the loop
+/// never blocks on them. The GUI sends one whenever its language changes.
+fn commands() -> Receiver<Lang> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        for line in io::stdin().lines().map_while(Result::ok) {
+            if let Some(lang) = options::lang_command(&line)
+                && sender.send(lang).is_err()
+            {
+                break;
+            }
+        }
+    });
+    receiver
+}
+
 struct App {
+    commands: Receiver<Lang>,
     options: Options,
     wine: bool,
     output: PathBuf,
@@ -190,6 +212,10 @@ impl App {
     }
 
     fn tick(&mut self, now: Instant) {
+        while let Ok(lang) = self.commands.try_recv() {
+            text::set_lang(lang);
+            self.rebuild = true;
+        }
         if now >= self.next_poll {
             self.next_poll = now + POLL;
             if self.collector.poll() {

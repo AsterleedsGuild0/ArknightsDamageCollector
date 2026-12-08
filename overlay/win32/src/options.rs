@@ -17,7 +17,8 @@ pub const USAGE: &str = "Usage: arknights-damage-overlay [--collector <exe>] [--
     --lang: language of the panel, tray menu and messages (default: the Windows display\n\
     language if it is Simplified Chinese, else English).\n\
     --operators: operator names, a copy of MAA's battle_data.json (default: operators.json\n\
-    next to this program; without it, operators show their codenames).";
+    next to this program; without it, operators show their codenames).\n\n\
+    Standard input takes commands, one per line: `lang <en|zh-CN>` switches the language.";
 
 #[derive(Debug)]
 pub struct Options {
@@ -87,4 +88,27 @@ fn anchor(text: &str) -> Option<(f32, f32)> {
     let (x, y) = text.split_once(',')?;
     let unit = |part: &str| part.trim().parse().ok().filter(|v| (0.0..=1.0).contains(v));
     Some((unit(x)?, unit(y)?))
+}
+
+/// The language a standard input line switches to: `lang <en|zh-CN>`. Other lines are ignored.
+pub fn lang_command(line: &str) -> Option<Lang> {
+    match line.trim().split_once(' ')? {
+        ("lang", code) => Lang::from_code(code.trim()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_language_commands_and_ignores_other_lines() {
+        assert_eq!(lang_command("lang zh-CN\n"), Some(Lang::SimplifiedChinese));
+        assert_eq!(lang_command("lang en"), Some(Lang::English));
+        assert_eq!(lang_command("lang fr"), None);
+        assert_eq!(lang_command("lang"), None);
+        assert_eq!(lang_command("scale 2"), None);
+        assert_eq!(lang_command(""), None);
+    }
 }

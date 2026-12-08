@@ -41,6 +41,17 @@ pub enum Language {
     SimplifiedChinese,
 }
 
+impl Language {
+    /// The overlay's `--lang` and `lang` command code; `None` for `System`.
+    pub fn code(self) -> Option<&'static str> {
+        match self {
+            Self::System => None,
+            Self::English => Some("en"),
+            Self::SimplifiedChinese => Some("zh-CN"),
+        }
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -97,12 +108,7 @@ impl Settings {
         if self.allow_uac {
             args.push("--allow-uac".into());
         }
-        let lang = match self.language {
-            Language::System => None,
-            Language::English => Some("en"),
-            Language::SimplifiedChinese => Some("zh-CN"),
-        };
-        if let Some(lang) = lang {
+        if let Some(lang) = self.language.code() {
             args.extend(["--lang".into(), lang.into()]);
         }
         if let Some(operators) = operators {

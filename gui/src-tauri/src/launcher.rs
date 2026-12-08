@@ -2,9 +2,9 @@
 //! the overlay runs directly; elsewhere it joins the running game's Wine/Proton session.
 use crate::{error::Error, settings::Settings};
 use std::{
-    io::{self, BufRead, BufReader},
+    io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex, PoisonError},
     thread,
 };
@@ -30,6 +30,8 @@ pub fn overlay_path() -> Result<PathBuf, Error> {
 
 pub struct Overlay {
     child: Child,
+    /// The overlay reads commands from it, such as `lang zh-CN`.
+    stdin: ChildStdin,
     last_line: Arc<Mutex<Option<String>>>,
     /// Kill-on-close job holding the overlay and the collector it starts. Stop ends the job; if
     /// this program dies first, Windows ends it when the handle closes.
@@ -46,7 +48,7 @@ impl Overlay {
     ) -> Result<Self, Error> {
         let mut command = command(overlay, settings, operators)?;
         command
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         #[cfg(windows)]
@@ -77,6 +79,7 @@ impl Overlay {
             });
         }
         Ok(Self {
+            stdin: child.stdin.take().expect("stdin is piped"),
             child,
             last_line,
             #[cfg(windows)]
@@ -95,6 +98,12 @@ impl Overlay {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Switches a running overlay's language; `code` is a `--lang` code.
+    pub fn set_language(&mut self, code: &str) -> io::Result<()> {
+        writeln!(self.stdin, "lang {code}")?;
+        self.stdin.flush()
     }
 
     /// Ends the overlay and the collector, also after the overlay has exited on its own, and

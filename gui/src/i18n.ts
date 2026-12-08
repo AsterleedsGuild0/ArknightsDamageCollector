@@ -1,6 +1,6 @@
 import { createI18n } from 'vue-i18n';
 import { en as vuetifyEn, zhHans as vuetifyZhHans } from 'vuetify/locale';
-import type { CommandError, Language } from './api';
+import { type CommandError, type Language, systemLanguages } from './api';
 import en from './locales/en';
 import zhCN from './locales/zh-CN';
 
@@ -38,9 +38,20 @@ export function detectLocale(preferred: readonly string[]): Locale {
   return 'en';
 }
 
-/** Shows the app in `language`; `system` takes the WebView's preferred languages. */
+/**
+ * The system's preferred UI languages, which "Follow system" detects from. They come from the
+ * backend because WebKitGTK's `navigator.languages` holds only the first one.
+ */
+let preferred: readonly string[] = [];
+
+/** Reads the system's preferred languages; call once before the first `applyLanguage`. */
+export async function loadSystemLanguages() {
+  preferred = await systemLanguages();
+}
+
+/** Shows the app in `language`; `system` takes the system's preferred languages. */
 export function applyLanguage(language: Language) {
-  const locale = language === 'system' ? detectLocale(navigator.languages) : language;
+  const locale = language === 'system' ? detectLocale(preferred) : language;
   i18n.global.locale.value = locale;
   document.documentElement.lang = locale;
 }

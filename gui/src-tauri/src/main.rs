@@ -1,9 +1,10 @@
 //! Configuration GUI and entry point: edits the settings, keeps the operator name table, and
-//! starts or stops the overlay, which runs the collector.
+//! starts or stops the overlay, which runs the collector. Only one GUI runs at a time.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod error;
 mod launcher;
+mod locale;
 mod operators;
 mod settings;
 
@@ -140,8 +141,49 @@ fn save_operators(app: AppHandle, data: String) -> Result<operators::Saved, Erro
     operators::save(&operators_path(&app)?, data.as_bytes())
 }
 
+/// Switches a running overlay to `language`, the one the GUI now shows. An overlay that has
+/// exited is left alone; the next start passes the language again.
+#[tauri::command]
+fn set_overlay_language(session: State<'_, Session>, language: Language) -> Result<(), Error> {
+    let mut current = session.lock();
+    let (Some(overlay), Some(code)) = (current.as_mut(), language.code()) else {
+        return Ok(());
+    };
+    let failed = |error: std::io::Error| Error::OverlayLanguage {
+        detail: error.to_string(),
+    };
+    if overlay.exit_status().map_err(failed)?.is_some() {
+        return Ok(());
+    }
+    overlay.set_language(code).map_err(failed)
+}
+
+/// The system's preferred UI languages, most preferred first, for "Follow system".
+#[tauri::command]
+fn system_languages() -> Vec<String> {
+    locale::preferred()
+}
+
+/// Brings the open window forward when the GUI is started again; the new start then exits.
+/// Wayland compositors may refuse it the focus, because the new start's activation token does
+/// not reach this process, so there the window also asks for attention.
+fn show_window(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+    #[cfg(target_os = "linux")]
+    let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+}
+
 fn main() {
     let app = tauri::Builder::default()
+        // Registered first, so a second start hands over and exits before anything else runs.
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            show_window(app)
+        }))
         .manage(Session::default())
         .invoke_handler(tauri::generate_handler![
             load_settings,
@@ -149,6 +191,8 @@ fn main() {
             start_overlay,
             stop_overlay,
             overlay_status,
+            set_overlay_language,
+            system_languages,
             operator_table,
             save_operators
         ])

@@ -48,6 +48,9 @@ pub enum Error {
     OverlayStatus {
         detail: String,
     },
+    OverlayLanguage {
+        detail: String,
+    },
     DataDir {
         detail: String,
     },

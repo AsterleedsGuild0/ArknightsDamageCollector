@@ -80,6 +80,7 @@ const en = {
     stopOverlay: 'Cannot stop the overlay: {detail}',
     stopTimedOut: 'The overlay or the collector did not exit.',
     overlayStatus: 'Cannot read the overlay status: {detail}',
+    overlayLanguage: 'Cannot switch the overlay language: {detail}',
     dataDir: 'Cannot locate the data directory: {detail}',
     readOperators: 'Cannot read {path}: {detail}',
     writeOperators: 'Cannot write {path}: {detail}',
