@@ -44,7 +44,8 @@ JSONL v1 rules (`src/record.rs`, `README.md`):
 - `src/`: all collector code. Unit tests live in `#[cfg(test)] mod tests` at the end of each file.
 - `gui/`: Tauri 2 configuration GUI (Bun, Vue 3, TypeScript, Vuetify `md3` blueprint, Pinia, vue-i18n). `gui/src-tauri` is the crate `arknights-damage-gui`: settings JSON in the app config directory, the operator name table in the app data directory, and the overlay launcher (directly on Windows; on Linux inside the running game's Wine/Proton session). The frontend lives in `gui/src`; its text is in `gui/src/locales/`.
 - `overlay/`: experimental overlays outside the collector build: `win32/` (crate `arknights-damage-overlay`: starts the collector as a child process in a kill-on-close job and exits with its exit summary if it exits, follows its JSONL capture, and draws a click-through layered panel over the game; its text is in `src/text.rs`, and `src/names.rs` reads operator names from `--operators` or `operators.json` next to it; `cargo test` runs its capture, name and language tests on any host), `quickshell/shell.qml` (niri layer-shell overlay that reads JSONL captures), `win32-probe/` (standalone crate testing layered windows, excluded from the workspace), and `proton-run.sh` (runs a Windows executable in the running game's Proton session). Usage is in each file's header.
-- Generated output (`target/`, `captures/`, `*.jsonl`) is gitignored. The repo has no `tests/`, `scripts/`, `docs/`, CI, toolchain pin, or rustfmt/clippy config.
+- `scripts/dist-linux.sh [dir]`: builds the Linux distribution (Linux GUI, Windows overlay and collector cross-built with a pinned, checksummed llvm-mingw it caches in `~/.cache/adc-toolchain`, `libunwind.dll`, a fresh `operators.json`) into `dist/` or `dir`, replacing files by rename only after every step succeeded.
+- Generated output (`target/`, `dist/`, `captures/`, `*.jsonl`) is gitignored. The repo has no `tests/`, `docs/`, CI, toolchain pin, or rustfmt/clippy config.
 
 ## Development Commands
 
@@ -72,9 +73,10 @@ cd gui && bun install --frozen-lockfile && bun run typecheck && bun run lint && 
 cd gui && bun run tauri dev                  # GUI with the Vite dev server
 cd gui && bun run tauri build --no-bundle    # release GUI for this host
 curl -fsSLo target/release/operators.json https://raw.githubusercontent.com/MaaAssistantArknights/MaaResource/main/resource/battle_data.json   # name table shipped next to the programs
+scripts/dist-linux.sh ~/adc-dist             # Linux GUI + Windows overlay and collector in one folder (default dist/)
 ```
 
-From Linux, `cargo build --locked --release --target x86_64-pc-windows-gnullvm -p arknights-damage-collector -p arknights-damage-overlay -p arknights-damage-gui` cross-builds all three with an llvm-mingw toolchain (set `CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER` to its `x86_64-w64-mingw32-clang` and put its `bin` on `PATH`; build `gui/dist` first). These builds load `libunwind.dll`, and the GUI also `WebView2Loader.dll`, from next to the executable; release builds use the MSVC toolchain.
+From Linux, `cargo build --locked --release --target x86_64-pc-windows-gnullvm -p arknights-damage-collector -p arknights-damage-overlay -p arknights-damage-gui` cross-builds all three with an llvm-mingw toolchain (set `CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER` to its `x86_64-w64-mingw32-clang` and put its `bin` on `PATH`; build `gui/dist` first); `scripts/dist-linux.sh` does this for the overlay and collector. These builds load `libunwind.dll`, and the GUI also `WebView2Loader.dll`, from next to the executable; release builds use the MSVC toolchain.
 
 ## Code Conventions & Common Patterns
 

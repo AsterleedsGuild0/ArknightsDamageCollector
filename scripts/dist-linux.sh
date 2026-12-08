@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# Builds the Linux distribution into one folder: the Linux GUI, the overlay and the collector
+# cross-compiled for Windows with llvm-mingw, libunwind.dll (which those two load), and
+# operators.json, the bundled operator name table (MAA's battle_data.json).
+#
+# Usage: scripts/dist-linux.sh [output-dir]   (default: dist/ in the repository)
+#
+# Needs rustup with cargo, Bun, curl, tar with xz, and the Tauri WebKitGTK prerequisites. Unless
+# LLVM_MINGW names a toolchain, a pinned llvm-mingw is downloaded once, checked against its
+# SHA-256, into ${XDG_CACHE_HOME:-~/.cache}/adc-toolchain. Everything is built and downloaded
+# before the output folder changes; then each file replaces its old copy by rename, so a GUI or
+# overlay running from that folder keeps running, and other files there are left alone.
+set -euo pipefail
+
+usage() { sed -n '2,12s/^# \{0,1\}//p' "$0"; }
+case "${1:-}" in
+-h | --help)
+  usage
+  exit 0
+  ;;
+esac
+if [[ $# -gt 1 ]]; then
+  usage >&2
+  exit 2
+fi
+fail() {
+  echo "dist-linux.sh: $*" >&2
+  exit 1
+}
+[[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || fail "builds on Linux x86_64 only"
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+out=$(realpath -m "${1:-$root/dist}")
+target=x86_64-pc-windows-gnullvm
+llvm_version=20261202
+llvm_name=llvm-mingw-$llvm_version-ucrt-ubuntu-22.04-x86_64
+llvm_sha256=a6e2251b0e80035795726afe6b8f5be7c095826ff28434188ce18c4b82f0802b
+operators_urls=(
+  https://raw.githubusercontent.com/MaaAssistantArknights/MaaResource/main/resource/battle_data.json
+  https://cdn.jsdelivr.net/gh/MaaAssistantArknights/MaaResource@main/resource/battle_data.json
+)
+
+for tool in rustup cargo bun curl tar xz sha256sum; do
+  command -v "$tool" >/dev/null || fail "missing $tool"
+done
+
+# llvm-mingw links the Windows builds and provides libunwind.dll.
+if [[ -z ${LLVM_MINGW:-} ]]; then
+  cache=${XDG_CACHE_HOME:-$HOME/.cache}/adc-toolchain
+  LLVM_MINGW=$cache/$llvm_name
+  if [[ ! -x $LLVM_MINGW/bin/x86_64-w64-mingw32-clang ]]; then
+    mkdir -p "$cache"
+    archive=$cache/$llvm_name.tar.xz.part
+    echo "Downloading $llvm_name"
+    curl -fL --retry 3 -o "$archive" \
+      "https://github.com/mstorsjo/llvm-mingw/releases/download/$llvm_version/$llvm_name.tar.xz"
+    echo "$llvm_sha256  $archive" | sha256sum -c --quiet || fail "checksum mismatch: $archive"
+    tar -xJf "$archive" -C "$cache"
+    rm "$archive"
+  fi
+fi
+linker=$LLVM_MINGW/bin/x86_64-w64-mingw32-clang
+unwind=$LLVM_MINGW/x86_64-w64-mingw32/bin/libunwind.dll
+[[ -x $linker && -f $unwind ]] || fail "not an llvm-mingw toolchain: $LLVM_MINGW"
+
+grep -qx "$target" < <(rustup target list --installed) || rustup target add "$target"
+
+cd "$root"
+echo "Building the overlay and the collector for Windows"
+PATH=$LLVM_MINGW/bin:$PATH CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER=$linker \
+  cargo build --locked --release --target "$target" \
+  -p arknights-damage-collector -p arknights-damage-overlay
+echo "Building the GUI"
+(cd gui && bun install --frozen-lockfile && bun run tauri build --no-bundle -- --locked)
+
+# Staged inside the output folder, so the renames below stay on one file system.
+mkdir -p "$out"
+stage=$(mktemp -d "$out/.dist-linux.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+cp "target/$target/release/arknights-damage-overlay.exe" \
+  "target/$target/release/arknights-damage-collector.exe" \
+  target/release/arknights-damage-gui "$unwind" "$stage/"
+
+echo "Downloading operators.json"
+for url in "${operators_urls[@]}"; do
+  curl -fsSL --retry 2 --max-time 120 -o "$stage/operators.json" "$url" && break
+  rm -f "$stage/operators.json"
+done
+[[ -f $stage/operators.json ]] || fail "cannot download operators.json"
+# The same rule as the GUI and the overlay: at least one char_ entry with a name.
+# shellcheck disable=SC2016 # JavaScript, not shell, expands the template literal.
+bun -e '
+  const data = JSON.parse(await Bun.file(Bun.argv.at(-1)).text());
+  const named = Object.entries(data.chars ?? {}).filter(
+    ([key, entry]) => key.startsWith("char_") && typeof entry?.name === "string" && entry.name !== "",
+  );
+  if (named.length === 0) throw new Error("operators.json names no operator");
+  console.log(`operators.json: ${named.length} operators`);
+' "$stage/operators.json"
+
+for file in "$stage"/*; do
+  mv -f "$file" "$out/"
+done
+echo "Done: $out"
+ls -l "$out"

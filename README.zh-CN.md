@@ -45,6 +45,8 @@ bun run tauri build --no-bundle -- --locked
 
 在 Linux 上用 Proton 运行游戏时，把 Linux 版 GUI 与 Windows 版覆盖层和采集器放在一起。先启动游戏：GUI 会把覆盖层启动到游戏所在的 Wine/Proton 会话中，覆盖层和采集器因此能看到游戏。此时面板要等鼠标移到游戏上才出现；记录目录若填写 Linux 绝对路径，会以 `Z:` 路径传给采集器。
 
+在 Linux x86-64 上，`scripts/dist-linux.sh` 会生成这样一个目录：默认是 `dist/`，也可以指定目录，例如 `scripts/dist-linux.sh ~/adc-dist`。它构建 Linux 版 GUI，用 llvm-mingw 交叉编译 Windows 版覆盖层和采集器（除非 `LLVM_MINGW` 指向现成的工具链，否则会下载一次固定版本并校验 SHA-256），再放入这两个程序要加载的 `libunwind.dll` 和最新的 `operators.json`。需要 rustup、Bun、curl 和 Tauri 的 WebKitGTK 依赖。所有内容都构建完成后才会改动目标目录，并且逐个文件替换，因此从该目录启动的 GUI 可以继续运行，目录里的其他文件也会保留。
+
 ## JSONL v1
 
 一行是一份累计快照，不是伤害事件。以 `capture_id`、`stream_id`、`round_marker` 识别同一轮：重连分配新的流编号，`round_marker` 是采集器内部分组标记，不是游戏 HUD 回合号。

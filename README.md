@@ -52,6 +52,8 @@ bun run tauri build --no-bundle -- --locked
 
 On Linux with Proton, run the Linux build of the GUI next to the Windows builds of the overlay and collector. Start the game first: the GUI starts the overlay inside the game's Wine/Proton session, so the overlay and collector see the game. There the panel appears once the pointer is over the game, and an absolute Linux capture directory is passed to the collector as a `Z:` path.
 
+`scripts/dist-linux.sh` builds that folder on Linux x86-64: into `dist/`, or into the folder it is given, such as `scripts/dist-linux.sh ~/adc-dist`. It builds the Linux GUI and cross-compiles the overlay and collector for Windows with llvm-mingw, which it downloads once (a pinned, checksummed release) unless `LLVM_MINGW` points to one. It adds `libunwind.dll`, which those two programs load, and a fresh `operators.json`. It needs rustup, Bun, curl and the Tauri WebKitGTK prerequisites. The folder only changes once everything is built, file by file, so a GUI started from it keeps running and other files there stay.
+
 ## JSONL v1
 
 Each line is a cumulative snapshot, not a damage event. A round is identified by `capture_id`, `stream_id`, and `round_marker`. A reconnect gets a new stream ID. `round_marker` is a grouping marker internal to the collector, not the round number shown in the game HUD.
