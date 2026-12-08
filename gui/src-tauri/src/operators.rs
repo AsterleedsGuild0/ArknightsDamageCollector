@@ -5,6 +5,7 @@
 //! programs, under the same file name.
 use crate::{error::Error, settings};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     collections::HashMap,
     fs, io,
@@ -16,13 +17,9 @@ pub const FILE_NAME: &str = "operators.json";
 
 #[derive(Deserialize)]
 struct BattleData {
-    chars: HashMap<String, Entry>,
-}
-
-#[derive(Deserialize)]
-struct Entry {
-    #[serde(default)]
-    name: Option<String>,
+    /// Read entry by entry, as the overlay's `names.rs` reads them, so that every table saved here
+    /// loads there.
+    chars: HashMap<String, Value>,
 }
 
 /// The table the overlay uses.
@@ -70,7 +67,11 @@ pub fn count(bytes: &[u8]) -> Result<usize, Error> {
         .chars
         .iter()
         .filter(|(key, entry)| {
-            key.starts_with("char_") && entry.name.as_ref().is_some_and(|name| !name.is_empty())
+            key.starts_with("char_")
+                && entry
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| !name.is_empty())
         })
         .count();
     if count == 0 {
@@ -159,6 +160,10 @@ mod tests {
             count(br#"{"chars":{"token_1":{"name":"x"},"char_1":{"name":""}}}"#),
             Err(Error::NoOperators)
         ));
+        // Entries of an unexpected shape are skipped, as the overlay skips them.
+        let odd =
+            r#"{"chars":{"char_1":{"name":"甲","name_en":7},"char_2":null,"char_3":{"name":5}}}"#;
+        assert_eq!(count(odd.as_bytes()).unwrap(), 1);
     }
 
     #[test]

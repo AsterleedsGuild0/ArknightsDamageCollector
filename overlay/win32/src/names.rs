@@ -1,8 +1,9 @@
 //! Operator names from a copy of MAA's `battle_data.json` (MaaAssistantArknights/MaaResource,
 //! `resource/battle_data.json`), which the GUI keeps up to date. Only `chars` entries with a
-//! `char_` key are used: `name` (Simplified Chinese), `name_en` (English; MAA repeats the Chinese
-//! name for operators not yet on the global server) and `profession`.
+//! `char_` key and a `name` are used: `name` (Simplified Chinese), `name_en` (English; MAA repeats
+//! the Chinese name for operators not yet on the global server) and `profession`.
 use serde::Deserialize;
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 /// The name table's file name, both next to the programs and in the GUI's data directory.
@@ -14,17 +15,15 @@ pub struct Names(HashMap<String, (String, String)>);
 
 #[derive(Deserialize)]
 struct BattleData {
-    chars: HashMap<String, Entry>,
+    /// Read entry by entry, so an entry of an unexpected shape is skipped rather than failing the
+    /// file. The GUI's check (`gui/src-tauri/src/operators.rs`) reads entries the same way, so
+    /// every table it saves loads here.
+    chars: HashMap<String, Value>,
 }
 
-#[derive(Deserialize)]
-struct Entry {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    name_en: Option<String>,
-    #[serde(default)]
-    profession: Option<String>,
+/// A field of an entry, if it is a non-empty string.
+fn text<'a>(entry: &'a Value, field: &str) -> Option<&'a str> {
+    entry.get(field)?.as_str().filter(|text| !text.is_empty())
 }
 
 /// A class's name (Simplified Chinese, English) by its `profession` code.
@@ -49,38 +48,38 @@ impl Names {
         let data: BattleData = serde_json::from_slice(bytes)?;
         let operators: Vec<_> = data
             .chars
-            .into_iter()
+            .iter()
             .filter(|(key, _)| key.starts_with("char_"))
             .filter_map(|(key, entry)| {
-                let chinese = entry.name.filter(|name| !name.is_empty())?;
-                let english = entry.name_en.filter(|name| !name.is_empty());
-                Some((key, chinese, english, entry.profession))
+                Some((
+                    key.as_str(),
+                    text(entry, "name")?,
+                    text(entry, "name_en"),
+                    text(entry, "profession"),
+                ))
             })
             .collect();
         let mut classes: HashMap<&str, HashSet<Option<&str>>> = HashMap::new();
-        for (_, chinese, _, profession) in &operators {
-            classes
-                .entry(chinese)
-                .or_default()
-                .insert(profession.as_deref());
+        for &(_, chinese, _, profession) in &operators {
+            classes.entry(chinese).or_default().insert(profession);
         }
-        let shared: HashSet<String> = classes
+        let shared: HashSet<&str> = classes
             .into_iter()
             .filter(|(_, professions)| professions.len() > 1)
-            .map(|(chinese, _)| chinese.to_owned())
+            .map(|(chinese, _)| chinese)
             .collect();
         Ok(Self(
             operators
                 .into_iter()
                 .map(|(key, chinese, english, profession)| {
-                    let english = english.unwrap_or_else(|| chinese.clone());
-                    let names = match profession.as_deref().and_then(class) {
-                        Some((zh, en)) if shared.contains(&chinese) => {
+                    let english = english.unwrap_or(chinese);
+                    let names = match profession.and_then(class) {
+                        Some((zh, en)) if shared.contains(chinese) => {
                             (format!("{chinese}（{zh}）"), format!("{english} ({en})"))
                         }
-                        _ => (chinese, english),
+                        _ => (chinese.to_owned(), english.to_owned()),
                     };
-                    (key, names)
+                    (key.to_owned(), names)
                 })
                 .collect(),
         ))
@@ -132,6 +131,23 @@ mod tests {
         assert_eq!(names.get("char_609_acguad"), Some(("Sharp", "Sharp")));
         assert_eq!(names.get("char_9998_unnamed"), None);
         assert_eq!(names.get("token_10000_silent_healrb"), None);
+    }
+
+    #[test]
+    fn skips_entries_of_an_unexpected_shape_instead_of_the_file() {
+        let names = Names::parse(
+            r#"{"chars":{
+                "char_1_odd":{"name":"甲","name_en":7,"profession":null},
+                "char_2_null":null,
+                "char_3_list":{"name":["乙"]},
+                "trap_1":{"name":{"zh":"丙"},"name_en":false}
+            }}"#
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(names.get("char_1_odd"), Some(("甲", "甲")));
+        assert_eq!(names.get("char_2_null"), None);
+        assert_eq!(names.get("char_3_list"), None);
     }
 
     #[test]
