@@ -5,7 +5,7 @@ use crate::{
     capture::{self, Board, Tail},
     collector::Collector,
     game::{self, Lookup},
-    names::{self, Names},
+    names,
     options::{self, Options},
     panel::{self, Line, Panel, View},
     text::{self, Lang},
@@ -13,9 +13,9 @@ use crate::{
 };
 use std::{
     cell::Cell,
-    env, fs, io,
+    env, io,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    path::{Path, PathBuf},
+    path::PathBuf,
     ptr::{null, null_mut},
     sync::mpsc::{self, Receiver},
     thread,
@@ -67,7 +67,16 @@ pub fn main() {
         Err(error) => fail(&format!("{error}\n\n{}", options::USAGE)),
     };
     text::set_lang(options.lang.unwrap_or_else(text::system));
-    text::init_names(operator_names(options.operators.as_deref()));
+    // Unusable tables are reported on stderr and passed over: the names are optional, capturing
+    // is not.
+    let bundled = env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name(names::FILE_NAME));
+    text::init_names(names::load(
+        options.operators.as_deref(),
+        bundled.as_deref(),
+        |line| eprintln!("{line}"),
+    ));
     // SAFETY: Called before any window exists; failure leaves the default awareness.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let _instance = single_instance();
@@ -125,33 +134,6 @@ pub fn main() {
         quit: false,
     };
     app.run(controller);
-}
-
-/// The operator name table: from `--operators`, else from `operators.json` next to this program,
-/// whichever loads first; without one, operators show their codenames. A table that cannot be
-/// read is reported on stderr and passed over: the names are optional, capturing is not.
-fn operator_names(explicit: Option<&Path>) -> Names {
-    let bundled = env::current_exe()
-        .ok()
-        .map(|exe| exe.with_file_name(names::FILE_NAME))
-        .filter(|bundled| Some(bundled.as_path()) != explicit);
-    // A missing bundled table is expected; a missing `--operators` file is reported.
-    let candidates = explicit
-        .map(|path| (path.to_owned(), true))
-        .into_iter()
-        .chain(bundled.map(|path| (path, false)));
-    for (path, required) in candidates {
-        let error = match fs::read(&path) {
-            Ok(bytes) => match Names::parse(&bytes) {
-                Ok(names) => return names,
-                Err(error) => error.to_string(),
-            },
-            Err(error) if !required && error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => error.to_string(),
-        };
-        eprintln!("{}", text::cannot_read(&path, error));
-    }
-    Names::default()
 }
 
 /// Language commands from stdin (`options::lang_command`), read on their own thread so the loop

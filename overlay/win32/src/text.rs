@@ -290,6 +290,11 @@ pub fn hide_overlay() -> &'static str {
     text!("Hide overlay", "隐藏覆盖层")
 }
 
+/// Why a name table is passed over, after `cannot_read`'s path.
+pub fn no_operators() -> &'static str {
+    text!("it names no operator", "其中没有任何干员")
+}
+
 pub fn closed_from_tray() -> &'static str {
     text!("Closed from the tray menu.", "已从托盘菜单退出。")
 }

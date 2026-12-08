@@ -2,9 +2,14 @@
 //! `resource/battle_data.json`), which the GUI keeps up to date. Only `chars` entries with a
 //! `char_` key and a `name` are used: `name` (Simplified Chinese), `name_en` (English; MAA repeats
 //! the Chinese name for operators not yet on the global server) and `profession`.
+use crate::text;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    fs, io,
+    path::Path,
+};
 
 /// The name table's file name, both next to the programs and in the GUI's data directory.
 pub const FILE_NAME: &str = "operators.json";
@@ -12,6 +17,15 @@ pub const FILE_NAME: &str = "operators.json";
 /// (Simplified Chinese, English) by operator key.
 #[derive(Debug, Default)]
 pub struct Names(HashMap<String, (String, String)>);
+
+/// Why a file is not a usable name table.
+#[derive(Debug)]
+pub enum Invalid {
+    /// Not JSON with a `chars` object.
+    Json(serde_json::Error),
+    /// No `char_` entry with a name: the GUI's check refuses such a table too.
+    NoOperators,
+}
 
 #[derive(Deserialize)]
 struct BattleData {
@@ -44,8 +58,8 @@ fn class(profession: &str) -> Option<(&'static str, &'static str)> {
 impl Names {
     /// Operators that share a name across classes, such as Amiya's three forms, get their class
     /// appended (`阿米娅（近卫）`, `Amiya (Guard)`) so the panel tells them apart.
-    pub fn parse(bytes: &[u8]) -> serde_json::Result<Self> {
-        let data: BattleData = serde_json::from_slice(bytes)?;
+    pub fn parse(bytes: &[u8]) -> Result<Self, Invalid> {
+        let data: BattleData = serde_json::from_slice(bytes).map_err(Invalid::Json)?;
         let operators: Vec<_> = data
             .chars
             .iter()
@@ -59,6 +73,9 @@ impl Names {
                 ))
             })
             .collect();
+        if operators.is_empty() {
+            return Err(Invalid::NoOperators);
+        }
         let mut classes: HashMap<&str, HashSet<Option<&str>>> = HashMap::new();
         for &(_, chinese, _, profession) in &operators {
             classes.entry(chinese).or_default().insert(profession);
@@ -91,6 +108,35 @@ impl Names {
             .get(key)
             .map(|(chinese, english)| (chinese.as_str(), english.as_str()))
     }
+}
+
+/// The first usable table: `explicit` (`--operators`), else `bundled` (next to this program).
+/// One that cannot be read or names no operator is passed over and `report`ed, so the names never
+/// stop the overlay; only a missing bundled file is expected and goes unreported. Without a usable
+/// table, operators show their codenames.
+pub fn load(
+    explicit: Option<&Path>,
+    bundled: Option<&Path>,
+    mut report: impl FnMut(String),
+) -> Names {
+    let bundled = bundled.filter(|bundled| Some(*bundled) != explicit);
+    let candidates = explicit
+        .map(|path| (path, true))
+        .into_iter()
+        .chain(bundled.map(|path| (path, false)));
+    for (path, required) in candidates {
+        let reason = match fs::read(path) {
+            Ok(bytes) => match Names::parse(&bytes) {
+                Ok(names) => return names,
+                Err(Invalid::Json(error)) => error.to_string(),
+                Err(Invalid::NoOperators) => text::no_operators().to_owned(),
+            },
+            Err(error) if !required && error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => error.to_string(),
+        };
+        report(text::cannot_read(path, reason));
+    }
+    Names::default()
 }
 
 #[cfg(test)]
@@ -151,8 +197,50 @@ mod tests {
     }
 
     #[test]
-    fn rejects_files_that_are_not_battle_data() {
-        assert!(Names::parse(b"<!DOCTYPE html>").is_err());
-        assert!(Names::parse(br#"{"operators":{}}"#).is_err());
+    fn rejects_files_that_are_not_battle_data_or_name_no_operator() {
+        assert!(matches!(
+            Names::parse(b"<!DOCTYPE html>"),
+            Err(Invalid::Json(_))
+        ));
+        assert!(matches!(
+            Names::parse(br#"{"operators":{}}"#),
+            Err(Invalid::Json(_))
+        ));
+        assert!(matches!(
+            Names::parse(br#"{"chars":{}}"#),
+            Err(Invalid::NoOperators)
+        ));
+        assert!(matches!(
+            Names::parse(br#"{"chars":{"token_1":{"name":"x"},"char_1":{"name":""}}}"#),
+            Err(Invalid::NoOperators)
+        ));
+    }
+
+    #[test]
+    fn passes_over_unusable_tables_to_the_next_one() {
+        let dir = std::env::temp_dir().join(format!("adc-overlay-{}-names", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let explicit = dir.join("empty.json");
+        let bundled = dir.join(FILE_NAME);
+        fs::write(&explicit, r#"{"chars":{}}"#).unwrap();
+        fs::write(
+            &bundled,
+            r#"{"chars":{"char_143_ghost":{"name":"幽灵鲨","name_en":"Specter"}}}"#,
+        )
+        .unwrap();
+        let mut reports = Vec::new();
+        let names = load(Some(&explicit), Some(&bundled), |line| reports.push(line));
+        assert_eq!(names.get("char_143_ghost"), Some(("幽灵鲨", "Specter")));
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].contains("empty.json"));
+
+        // Without a usable table, codenames; a missing bundled file goes unreported.
+        fs::remove_file(&bundled).unwrap();
+        let mut reports = Vec::new();
+        let names = load(Some(&explicit), Some(&bundled), |line| reports.push(line));
+        assert_eq!(names.get("char_143_ghost"), None);
+        assert_eq!(reports.len(), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 }
