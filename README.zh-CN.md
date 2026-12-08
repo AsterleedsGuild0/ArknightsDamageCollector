@@ -27,14 +27,17 @@ cargo run --release --locked -- --allow-uac
 
 ## GUI 与覆盖层（实验性）
 
-`arknights-damage-gui` 是设置窗口兼启动器。在“覆盖层”页按保存的设置启动 `arknights-damage-overlay.exe`；覆盖层再启动采集器，并在游戏窗口上用点击穿透的面板显示每名干员的总伤害和 5 秒 DPS。采集器退出时（例如已有另一个采集器在运行，或取消了 UAC 提示），覆盖层也会退出，GUI 显示原因，再点“启动”即可重试。点“停止”或关闭 GUI 会结束覆盖层和采集器，并等两者都退出后才返回。GUI 异常退出时，Windows 会把它们一起结束；在 Proton 下它们会在游戏关闭时停止，下次点“启动”时也会先被结束。不是由 GUI 启动的覆盖层和采集器永远不会被停止。面板只在游戏窗口处于活动状态时显示。“设置”页有两个标签页：覆盖层（面板缩放和位置）与记录（记录目录的绝对路径和 `--allow-uac`）。设置保存在应用配置目录下的 `settings.json` 中。
+`arknights-damage-gui` 是设置窗口兼启动器。在“覆盖层”页按保存的设置启动 `arknights-damage-overlay.exe`；覆盖层再启动采集器，并在游戏窗口上用点击穿透的面板显示每名干员的总伤害和 5 秒 DPS。采集器退出时（例如已有另一个采集器在运行，或取消了 UAC 提示），覆盖层也会退出，GUI 显示原因，再点“启动”即可重试。点“停止”或关闭 GUI 会结束覆盖层和采集器，并等两者都退出后才返回。GUI 异常退出时，Windows 会把它们一起结束；在 Proton 下它们会在游戏关闭时停止，下次点“启动”时也会先被结束。不是由 GUI 启动的覆盖层和采集器永远不会被停止。面板只在游戏窗口处于活动状态时显示。“设置”页有三个标签页：覆盖层（面板缩放和位置）、记录（记录目录的绝对路径和 `--allow-uac`）与干员名称（见下文）。设置保存在应用配置目录下的 `settings.json` 中。
 
-GUI 和覆盖层提供英文和简体中文界面。默认跟随系统语言：系统为简体中文时显示简体中文，其他情况显示英文。标题栏的语言按钮可在 English、简体中文和跟随系统之间切换，立即生效，选择保存在 `settings.json` 中。GUI 启动覆盖层时会用 `--lang` 传入自己当前显示的语言，两者因此始终一致；单独运行的覆盖层则跟随 Windows 显示语言。面板上的干员名称和采集器状态也使用同一种语言；比覆盖层内置名称表更新的干员会显示为代号；采集器的错误信息除“已有另一个采集器在运行”外，按采集器原文显示。
+GUI 和覆盖层提供英文和简体中文界面。默认跟随系统语言：系统为简体中文时显示简体中文，其他情况显示英文。标题栏的语言按钮可在 English、简体中文和跟随系统之间切换，立即生效，选择保存在 `settings.json` 中。GUI 启动覆盖层时会用 `--lang` 传入自己当前显示的语言，两者因此始终一致；单独运行的覆盖层则跟随 Windows 显示语言。面板上的干员名称和采集器状态也使用同一种语言；采集器的错误信息除“已有另一个采集器在运行”外，按采集器原文显示。
 
-`arknights-damage-gui`、`arknights-damage-overlay.exe`、`arknights-damage-collector.exe` 需用同一份代码构建，并放在同一目录。构建需要 Rust 1.90+ 和 [Bun](https://bun.sh)；Linux 上还需要 Tauri 的 WebKitGTK 依赖。Windows 上的 GUI 需要 Microsoft Edge WebView2 Runtime：Windows 11 自带；Windows 10 若没有，请从 Microsoft 安装 Evergreen Runtime。在 Windows 上，以下命令会把三个程序都生成到 `target\release`：
+干员名称来自 MAA 的 `battle_data.json`（[MaaAssistantArknights/MaaResource](https://github.com/MaaAssistantArknights/MaaResource)，AGPL-3.0），MAA 会随每次国服更新同步它。其中每名国服干员都有简体中文名；干员上线国际服后才有英文名，在此之前英文面板显示中文名。同名但职业不同的干员（如阿米娅的几种形态）会带上职业：阿米娅（近卫）、Amiya (Guard)。GUI 启动时会下载这个文件：先从 GitHub，失败则经 jsDelivr，再失败则从设置的自定义 HTTPS 地址（如有）。“干员名称”标签页显示当前使用的名称表，可立即更新、关闭启动时的自动更新、设置自定义地址。下载内容只有确实是这种名称表时，才会替换 GUI 保存的副本，即应用数据目录下的 `operators.json`；正在运行的覆盖层要在下次启动后才显示新名称。GUI 用 `--operators` 把自己的副本传给覆盖层；没有副本时，覆盖层读取同目录下的 `operators.json`；连这个文件也没有时，干员显示为代号，例如 `ghost`。
+
+`arknights-damage-gui`、`arknights-damage-overlay.exe`、`arknights-damage-collector.exe` 需用同一份代码构建，并与 `operators.json`（MAA `battle_data.json` 的副本）放在同一目录。构建需要 Rust 1.90+ 和 [Bun](https://bun.sh)；Linux 上还需要 Tauri 的 WebKitGTK 依赖。Windows 上的 GUI 需要 Microsoft Edge WebView2 Runtime：Windows 11 自带；Windows 10 若没有，请从 Microsoft 安装 Evergreen Runtime。在 Windows 上，以下命令会把这四个文件都生成到 `target\release`：
 
 ```powershell
 cargo build --locked --release -p arknights-damage-collector -p arknights-damage-overlay
+curl.exe -fsSLo target\release\operators.json https://raw.githubusercontent.com/MaaAssistantArknights/MaaResource/main/resource/battle_data.json
 cd gui
 bun install --frozen-lockfile
 bun run tauri build --no-bundle -- --locked

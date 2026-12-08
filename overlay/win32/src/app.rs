@@ -4,15 +4,16 @@ use crate::{
     capture::{self, Board, Tail},
     collector::Collector,
     game::{self, Lookup},
+    names::{self, Names},
     options::{self, Options},
     panel::{self, Line, Panel, View},
     text, wide,
 };
 use std::{
     cell::Cell,
-    env, io,
+    env, fs, io,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    path::PathBuf,
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -62,6 +63,7 @@ pub fn main() {
         Err(error) => fail(&format!("{error}\n\n{}", options::USAGE)),
     };
     text::init(options.lang.unwrap_or_else(text::system));
+    text::init_names(operator_names(options.operators.as_deref()));
     // SAFETY: Called before any window exists; failure leaves the default awareness.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let _instance = single_instance();
@@ -118,6 +120,25 @@ pub fn main() {
         quit: false,
     };
     app.run(controller);
+}
+
+/// The operator name table from `--operators`, else from `operators.json` next to this program;
+/// without that file, operators show their codenames.
+fn operator_names(path: Option<&Path>) -> Names {
+    let (path, required) = match path {
+        Some(path) => (path.to_owned(), true),
+        None => match env::current_exe() {
+            Ok(exe) => (exe.with_file_name(names::FILE_NAME), false),
+            Err(error) => fail(&text::cannot_locate_program(error)),
+        },
+    };
+    match fs::read(&path) {
+        Ok(bytes) => {
+            Names::parse(&bytes).unwrap_or_else(|error| fail(&text::cannot_read(&path, error)))
+        }
+        Err(error) if !required && error.kind() == io::ErrorKind::NotFound => Names::default(),
+        Err(error) => fail(&text::cannot_read(&path, error)),
+    }
 }
 
 struct App {

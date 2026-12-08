@@ -32,6 +32,7 @@ const zhCN: Messages = {
   settings: {
     overlayTab: '覆盖层',
     captureTab: '记录',
+    operatorsTab: '干员名称',
     scale: '面板缩放',
     scaleHint: '在按游戏窗口高度算出的尺寸上再乘以此倍数',
     horizontal: '水平位置',
@@ -46,6 +47,20 @@ const zhCN: Messages = {
     save: '保存',
     saved: '设置已保存',
   },
+  operators: {
+    downloaded: '已下载的名称表：{count} 名干员，内容更新于 {time}。',
+    bundled: '程序自带的名称表：{count} 名干员。',
+    none: '没有名称表：干员显示为代号，例如 ghost。',
+    update: '立即更新',
+    updated: '已从 {source} 更新。',
+    restart: '重新启动覆盖层后显示新名称。',
+    upToDate: '已是最新（{source}）。',
+    failed: '所有数据源都无法更新名称：',
+    failure: '{source}：{detail}',
+    auto: 'GUI 启动时自动更新',
+    url: '自定义数据源地址',
+    urlHint: 'MAA battle_data.json 的 HTTPS 副本，在 GitHub 和 jsDelivr 之后尝试；保存后生效。',
+  },
   errors: {
     configDir: '无法定位配置目录：{detail}',
     readSettings: '无法读取 {path}：{detail}',
@@ -53,6 +68,7 @@ const zhCN: Messages = {
     scaleRange: '缩放必须在 0.25 到 4 之间。',
     anchorRange: '面板位置必须在 0 到 1 之间。',
     relativeCaptureDir: '记录目录必须是绝对路径。',
+    operatorsUrl: '自定义数据源地址必须以 https:// 开头。',
     alreadyRunning: '覆盖层已在运行。',
     overlayMissing: '无法启动覆盖层：找不到 {path}。',
     gameNotRunning: '无法启动覆盖层：Arknights.exe 未运行，请先启动游戏。',
@@ -62,6 +78,11 @@ const zhCN: Messages = {
     stopOverlay: '无法停止覆盖层：{detail}',
     stopTimedOut: '覆盖层或采集器没有退出。',
     overlayStatus: '无法读取覆盖层状态：{detail}',
+    dataDir: '无法定位数据目录：{detail}',
+    readOperators: '无法读取 {path}：{detail}',
+    writeOperators: '无法写入 {path}：{detail}',
+    invalidOperators: '不是有效的干员名称表：{detail}',
+    noOperators: '干员名称表中没有任何干员。',
   },
 };
 

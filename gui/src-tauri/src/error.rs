@@ -24,6 +24,7 @@ pub enum Error {
     ScaleRange,
     AnchorRange,
     RelativeCaptureDir,
+    OperatorsUrl,
     AlreadyRunning,
     OverlayMissing {
         path: String,
@@ -47,6 +48,22 @@ pub enum Error {
     OverlayStatus {
         detail: String,
     },
+    DataDir {
+        detail: String,
+    },
+    ReadOperators {
+        path: String,
+        detail: String,
+    },
+    WriteOperators {
+        path: String,
+        detail: String,
+    },
+    /// A download that is not an operator name table, such as an error page.
+    InvalidOperators {
+        detail: String,
+    },
+    NoOperators,
 }
 
 impl Error {
@@ -59,6 +76,20 @@ impl Error {
 
     pub fn write_settings(path: &Path, error: io::Error) -> Self {
         Self::WriteSettings {
+            path: path.display().to_string(),
+            detail: error.to_string(),
+        }
+    }
+
+    pub fn read_operators(path: &Path, error: io::Error) -> Self {
+        Self::ReadOperators {
+            path: path.display().to_string(),
+            detail: error.to_string(),
+        }
+    }
+
+    pub fn write_operators(path: &Path, error: io::Error) -> Self {
+        Self::WriteOperators {
             path: path.display().to_string(),
             detail: error.to_string(),
         }

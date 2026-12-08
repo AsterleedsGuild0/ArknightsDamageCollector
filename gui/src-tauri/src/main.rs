@@ -1,9 +1,10 @@
-//! Configuration GUI and entry point: edits the settings and starts or stops the overlay, which
-//! runs the collector.
+//! Configuration GUI and entry point: edits the settings, keeps the operator name table, and
+//! starts or stops the overlay, which runs the collector.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod error;
 mod launcher;
+mod operators;
 mod settings;
 
 use error::Error;
@@ -45,6 +46,16 @@ fn settings_path(app: &AppHandle) -> Result<PathBuf, Error> {
         })
 }
 
+/// The downloaded operator name table, in the app data directory.
+fn operators_path(app: &AppHandle) -> Result<PathBuf, Error> {
+    app.path()
+        .app_data_dir()
+        .map(|dir| dir.join(operators::FILE_NAME))
+        .map_err(|error| Error::DataDir {
+            detail: error.to_string(),
+        })
+}
+
 #[tauri::command]
 fn load_settings(app: AppHandle) -> Result<Settings, Error> {
     let path = settings_path(&app)?;
@@ -76,12 +87,15 @@ async fn start_overlay(
     if let Some(previous) = current.take() {
         previous.stop()?;
     }
+    // The downloaded name table; without one the overlay reads the bundled table next to it.
+    let names = operators_path(&app)?;
+    let names = names.is_file().then_some(names);
     let settings = Settings {
         language,
         ..load_settings(app)?
     };
     settings.validate()?;
-    let overlay = Overlay::start(&launcher::overlay_path()?, &settings)?;
+    let overlay = Overlay::start(&launcher::overlay_path()?, &settings, names.as_deref())?;
     *current = Some(overlay);
     Ok(())
 }
@@ -115,6 +129,17 @@ fn overlay_status(session: State<'_, Session>) -> Result<OverlayStatus, Error> {
     })
 }
 
+#[tauri::command]
+fn operator_table(app: AppHandle) -> Result<Option<operators::Table>, Error> {
+    operators::current(&operators_path(&app)?, operators::bundled().as_deref())
+}
+
+/// Saves a downloaded operator name table; a running overlay keeps its names until it restarts.
+#[tauri::command]
+fn save_operators(app: AppHandle, data: String) -> Result<operators::Saved, Error> {
+    operators::save(&operators_path(&app)?, data.as_bytes())
+}
+
 fn main() {
     let app = tauri::Builder::default()
         .manage(Session::default())
@@ -123,7 +148,9 @@ fn main() {
             save_settings,
             start_overlay,
             stop_overlay,
-            overlay_status
+            overlay_status,
+            operator_table,
+            save_operators
         ])
         .build(tauri::generate_context!())
         .unwrap_or_else(|error| {

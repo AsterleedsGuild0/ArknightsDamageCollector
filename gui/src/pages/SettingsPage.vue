@@ -1,15 +1,51 @@
 <script setup lang="ts">
-import { mdiChartBoxOutline, mdiFolderOutline } from '@mdi/js';
-import { ref } from 'vue';
+import { mdiAccountGroupOutline, mdiChartBoxOutline, mdiFolderOutline, mdiRefresh } from '@mdi/js';
+import { computed, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { errorText } from '../i18n';
+import { useOperatorsStore } from '../stores/operators';
+import { useOverlayStore } from '../stores/overlay';
 import { useSettingsStore } from '../stores/settings';
 
-const { t } = useI18n();
+const { t, locale } = useI18n();
 const settings = useSettingsStore();
-const tab = ref<'overlay' | 'capture'>('overlay');
+const operators = useOperatorsStore();
+const overlay = useOverlayStore();
+const tab = ref<'overlay' | 'capture' | 'operators'>('overlay');
 const saved = ref(false);
 
 const percent = (value: number) => `${Math.round(value * 100)}%`;
+
+/** A source by its host, which is enough to tell GitHub, jsDelivr, and a mirror apart. */
+function source(url: string) {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
+}
+
+const tableText = computed(() => {
+  const table = operators.table;
+  if (!table) return t('operators.none');
+  if (table.origin === 'bundled') return t('operators.bundled', { count: table.count });
+  const time = new Intl.DateTimeFormat(locale.value, {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  }).format(table.modified);
+  return t('operators.downloaded', { count: table.count, time });
+});
+
+/** What the last update did, unless it failed. */
+const outcomeText = computed(() => {
+  const outcome = operators.outcome;
+  if (outcome?.kind === 'updated') {
+    const text = t('operators.updated', { source: source(outcome.url) });
+    return overlay.running ? text + t('operators.restart') : text;
+  }
+  if (outcome?.kind === 'upToDate') return t('operators.upToDate', { source: source(outcome.url) });
+  return null;
+});
 
 async function save() {
   saved.value = await settings.save();
@@ -23,6 +59,9 @@ async function save() {
         t('settings.overlayTab')
       }}</v-tab>
       <v-tab value="capture" :prepend-icon="mdiFolderOutline">{{ t('settings.captureTab') }}</v-tab>
+      <v-tab value="operators" :prepend-icon="mdiAccountGroupOutline">{{
+        t('settings.operatorsTab')
+      }}</v-tab>
     </v-tabs>
     <v-divider />
 
@@ -78,6 +117,55 @@ async function save() {
             v-model="settings.draft.allowUac"
             :label="t('settings.allowUac')"
             color="primary"
+          />
+        </v-tabs-window-item>
+
+        <v-tabs-window-item value="operators">
+          <p class="mb-4">{{ tableText }}</p>
+          <v-alert v-if="operators.failure" type="error" variant="tonal" class="mb-4">
+            {{ errorText(operators.failure) }}
+          </v-alert>
+          <v-alert
+            v-if="operators.outcome?.kind === 'failed'"
+            type="error"
+            variant="tonal"
+            class="mb-4"
+          >
+            {{ t('operators.failed') }}
+            <div v-for="item in operators.outcome.failures" :key="item.url">
+              {{
+                t('operators.failure', { source: source(item.url), detail: errorText(item.cause) })
+              }}
+            </div>
+          </v-alert>
+          <v-alert
+            v-else-if="outcomeText"
+            :type="operators.outcome?.kind === 'updated' ? 'success' : 'info'"
+            variant="tonal"
+            class="mb-4"
+          >
+            {{ outcomeText }}
+          </v-alert>
+          <v-btn
+            :prepend-icon="mdiRefresh"
+            variant="tonal"
+            :loading="operators.updating"
+            class="mb-4"
+            @click="operators.update"
+          >
+            {{ t('operators.update') }}
+          </v-btn>
+          <v-switch
+            v-model="settings.draft.autoUpdateOperators"
+            :label="t('operators.auto')"
+            color="primary"
+          />
+          <v-text-field
+            v-model="settings.draft.operatorsUrl"
+            :label="t('operators.url')"
+            placeholder="https://"
+            :hint="t('operators.urlHint')"
+            persistent-hint
           />
         </v-tabs-window-item>
       </v-tabs-window>

@@ -1,0 +1,201 @@
+//! The operator name table the overlay shows: a copy of MAA's `battle_data.json`
+//! (MaaAssistantArknights/MaaResource). The frontend downloads it; a download replaces the saved
+//! copy in the app data directory only if it is such a table, and the overlay gets that copy
+//! through `--operators`. Without one, the overlay reads the copy a release ships next to the
+//! programs, under the same file name.
+use crate::{error::Error, settings};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fs, io,
+    path::{Path, PathBuf},
+    time::UNIX_EPOCH,
+};
+
+pub const FILE_NAME: &str = "operators.json";
+
+#[derive(Deserialize)]
+struct BattleData {
+    chars: HashMap<String, Entry>,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// The table the overlay uses.
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Table {
+    pub origin: Origin,
+    /// Operators it names.
+    pub count: usize,
+    /// When its content last changed, in milliseconds since the Unix epoch.
+    pub modified: u64,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Origin {
+    /// Saved by this GUI in its app data directory.
+    Downloaded,
+    /// Shipped next to the programs.
+    Bundled,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Saved {
+    /// Whether the download differed from the saved table.
+    pub changed: bool,
+    pub table: Table,
+}
+
+/// The table shipped next to this program, which is also next to the overlay.
+pub fn bundled() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name(FILE_NAME))
+}
+
+/// Operators in `bytes`: `chars` entries with a `char_` key and a name. A table naming none, or
+/// anything else (an error page, a truncated download), is refused.
+pub fn count(bytes: &[u8]) -> Result<usize, Error> {
+    let data: BattleData =
+        serde_json::from_slice(bytes).map_err(|error| Error::InvalidOperators {
+            detail: error.to_string(),
+        })?;
+    let count = data
+        .chars
+        .iter()
+        .filter(|(key, entry)| {
+            key.starts_with("char_") && entry.name.as_ref().is_some_and(|name| !name.is_empty())
+        })
+        .count();
+    if count == 0 {
+        return Err(Error::NoOperators);
+    }
+    Ok(count)
+}
+
+/// The table the overlay will use: `downloaded` if it exists, else `bundled`; `None` without
+/// either, in which case operators show their codenames.
+pub fn current(downloaded: &Path, bundled: Option<&Path>) -> Result<Option<Table>, Error> {
+    let candidates = [
+        (Some(downloaded), Origin::Downloaded),
+        (bundled, Origin::Bundled),
+    ];
+    for (path, origin) in candidates {
+        let Some(path) = path else { continue };
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(Error::read_operators(path, error)),
+        };
+        return Ok(Some(Table {
+            origin,
+            count: count(&bytes)?,
+            modified: modified(path).map_err(|error| Error::read_operators(path, error))?,
+        }));
+    }
+    Ok(None)
+}
+
+/// Saves `bytes` as the downloaded table if they are a table, writing only when they differ from
+/// it, so its modification time is when the names last changed.
+pub fn save(path: &Path, bytes: &[u8]) -> Result<Saved, Error> {
+    let count = count(bytes)?;
+    let changed = match fs::read(path) {
+        Ok(saved) => saved != bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+        Err(error) => return Err(Error::read_operators(path, error)),
+    };
+    if changed {
+        settings::write(path, bytes).map_err(|error| Error::write_operators(path, error))?;
+    }
+    Ok(Saved {
+        changed,
+        table: Table {
+            origin: Origin::Downloaded,
+            count,
+            modified: modified(path).map_err(|error| Error::read_operators(path, error))?,
+        },
+    })
+}
+
+fn modified(path: &Path) -> io::Result<u64> {
+    let since = fs::metadata(path)?
+        .modified()?
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    Ok(u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TABLE: &str = r#"{"chars":{"char_002_amiya":{"name":"阿米娅","name_en":"Amiya"},"char_143_ghost":{"name":"幽灵鲨"},"token_1":{"name":"无人机"}},"ranges":{}}"#;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("adc-gui-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn counts_operators_and_refuses_anything_else() {
+        assert_eq!(count(TABLE.as_bytes()).unwrap(), 2);
+        assert!(matches!(
+            count(b"<!DOCTYPE html><html>"),
+            Err(Error::InvalidOperators { .. })
+        ));
+        assert!(matches!(
+            count(&TABLE.as_bytes()[..40]),
+            Err(Error::InvalidOperators { .. })
+        ));
+        assert!(matches!(
+            count(br#"{"chars":{"token_1":{"name":"x"},"char_1":{"name":""}}}"#),
+            Err(Error::NoOperators)
+        ));
+    }
+
+    #[test]
+    fn saves_a_table_only_when_it_changed_and_keeps_it_on_a_bad_download() {
+        let dir = scratch("operators");
+        let path = dir.join("nested").join(FILE_NAME);
+        let first = save(&path, TABLE.as_bytes()).unwrap();
+        assert!(first.changed);
+        assert_eq!(first.table.origin, Origin::Downloaded);
+        assert_eq!(first.table.count, 2);
+        assert!(!save(&path, TABLE.as_bytes()).unwrap().changed);
+
+        assert!(save(&path, b"Service Unavailable").is_err());
+        assert_eq!(fs::read(&path).unwrap(), TABLE.as_bytes());
+        assert!(!path.with_extension("json.tmp").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn prefers_the_downloaded_table_over_the_bundled_one() {
+        let dir = scratch("current");
+        let downloaded = dir.join("data").join(FILE_NAME);
+        let bundled = dir.join(FILE_NAME);
+        assert_eq!(current(&downloaded, Some(&bundled)).unwrap(), None);
+
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &bundled,
+            r#"{"chars":{"char_002_amiya":{"name":"阿米娅"}}}"#,
+        )
+        .unwrap();
+        let table = current(&downloaded, Some(&bundled)).unwrap().unwrap();
+        assert_eq!((table.origin, table.count), (Origin::Bundled, 1));
+
+        save(&downloaded, TABLE.as_bytes()).unwrap();
+        let table = current(&downloaded, Some(&bundled)).unwrap().unwrap();
+        assert_eq!((table.origin, table.count), (Origin::Downloaded, 2));
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

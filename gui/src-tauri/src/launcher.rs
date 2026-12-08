@@ -38,8 +38,13 @@ pub struct Overlay {
 }
 
 impl Overlay {
-    pub fn start(overlay: &Path, settings: &Settings) -> Result<Self, Error> {
-        let mut command = command(overlay, settings)?;
+    /// `operators` is the name table to pass with `--operators`, as a local path.
+    pub fn start(
+        overlay: &Path,
+        settings: &Settings,
+        operators: Option<&Path>,
+    ) -> Result<Self, Error> {
+        let mut command = command(overlay, settings, operators)?;
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -107,9 +112,16 @@ impl Overlay {
 }
 
 #[cfg(windows)]
-fn command(overlay: &Path, settings: &Settings) -> Result<Command, Error> {
+fn command(
+    overlay: &Path,
+    settings: &Settings,
+    operators: Option<&Path>,
+) -> Result<Command, Error> {
     let mut command = Command::new(overlay);
-    command.args(settings.overlay_args(settings.output_dir().map(Into::into)));
+    command.args(settings.overlay_args(
+        settings.output_dir().map(Into::into),
+        operators.map(Into::into),
+    ));
     Ok(command)
 }
 
@@ -304,15 +316,20 @@ mod job {
 }
 
 #[cfg(unix)]
-fn command(overlay: &Path, settings: &Settings) -> Result<Command, Error> {
+fn command(
+    overlay: &Path,
+    settings: &Settings,
+    operators: Option<&Path>,
+) -> Result<Command, Error> {
     let session = proton::Session::find()?;
     let output = settings
         .output_dir()
         .map(|dir| proton::windows_path(&dir).into());
+    let operators = operators.map(|path| proton::windows_path(path).into());
     let mut command = session.command();
     command
         .arg(proton::windows_path(overlay))
-        .args(settings.overlay_args(output))
+        .args(settings.overlay_args(output, operators))
         .env(proton::STARTER_VAR, std::process::id().to_string());
     Ok(command)
 }

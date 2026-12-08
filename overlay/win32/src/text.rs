@@ -1,6 +1,6 @@
 //! What the overlay shows the user (the panel, the tray menu, and the messages it exits with) in
 //! English or Simplified Chinese. Command-line usage and option errors stay English.
-use crate::operators::OPERATORS;
+use crate::names::Names;
 use std::{fmt::Display, path::Path, sync::OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -148,15 +148,19 @@ pub fn collector_line(line: &str) -> &str {
     }
 }
 
-/// An operator's name in the current language. One missing from `OPERATORS`, such as an operator
-/// newer than the table, shows its codename (`char_143_ghost` → `ghost`).
+static NAMES: OnceLock<Names> = OnceLock::new();
+
+/// Sets the operator name table once, at startup; until then every operator shows its codename.
+pub fn init_names(names: Names) {
+    let _ = NAMES.set(names);
+}
+
+/// An operator's name in the current language. One missing from the name table, such as an
+/// operator newer than the table, shows its codename (`char_143_ghost` → `ghost`).
 pub fn operator(key: &str) -> &str {
-    match OPERATORS.binary_search_by_key(&key, |&(known, _, _)| known) {
-        Ok(index) => {
-            let (_, chinese, english) = OPERATORS[index];
-            text!(english, chinese)
-        }
-        Err(_) => key.splitn(3, '_').nth(2).unwrap_or(key),
+    match NAMES.get().and_then(|names| names.get(key)) {
+        Some((chinese, english)) => text!(english, chinese),
+        None => key.splitn(3, '_').nth(2).unwrap_or(key),
     }
 }
 
@@ -306,13 +310,10 @@ mod tests {
     }
 
     #[test]
-    fn names_operators_from_the_sorted_table_or_by_their_codename() {
-        assert!(OPERATORS.windows(2).all(|pair| pair[0].0 < pair[1].0));
-        // Tests never choose a language, so the text is English.
-        assert_eq!(operator("char_143_ghost"), "Specter");
-        assert_eq!(operator("char_1012_skadi2"), "Skadi the Corrupting Heart");
-        // Alternate forms carry their class, so all three Amiyas stay apart.
-        assert_eq!(operator("char_1001_amiya2"), "Amiya (Guard)");
-        assert_eq!(operator("char_9999_newcomer"), "newcomer");
+    fn operators_missing_from_the_name_table_show_their_codename() {
+        // Tests never set the name table, so every operator falls back to its codename.
+        assert_eq!(operator("char_143_ghost"), "ghost");
+        assert_eq!(operator("char_1001_amiya2"), "amiya2");
+        assert_eq!(operator("odd"), "odd");
     }
 }

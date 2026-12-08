@@ -5,7 +5,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod capture;
-mod operators;
+mod names;
 mod options;
 mod text;
 

@@ -33,6 +33,7 @@ const en = {
   settings: {
     overlayTab: 'Overlay',
     captureTab: 'Capture',
+    operatorsTab: 'Operator names',
     scale: 'Panel scale',
     scaleHint: 'Multiplier on top of the size derived from the game height',
     horizontal: 'Horizontal position',
@@ -47,6 +48,21 @@ const en = {
     save: 'Save',
     saved: 'Settings saved',
   },
+  operators: {
+    downloaded: 'Downloaded table: {count} operators, last changed {time}.',
+    bundled: 'Table bundled with the program: {count} operators.',
+    none: 'No name table: operators show their codenames, such as ghost.',
+    update: 'Update now',
+    updated: 'Updated from {source}.',
+    restart: ' Restart the overlay to show the new names.',
+    upToDate: 'Already up to date ({source}).',
+    failed: 'No source could update the names:',
+    failure: '{source}: {detail}',
+    auto: 'Update when the GUI starts',
+    url: 'Custom source URL',
+    urlHint:
+      "An HTTPS copy of MAA's battle_data.json, tried after GitHub and jsDelivr. Applies once saved.",
+  },
   errors: {
     configDir: 'Cannot locate the config directory: {detail}',
     readSettings: 'Cannot read {path}: {detail}',
@@ -54,6 +70,7 @@ const en = {
     scaleRange: 'Scale must be between 0.25 and 4.',
     anchorRange: 'Panel position must be between 0 and 1.',
     relativeCaptureDir: 'The capture directory must be an absolute path.',
+    operatorsUrl: 'The custom source URL must start with https://.',
     alreadyRunning: 'The overlay is already running.',
     overlayMissing: 'Cannot start the overlay: {path} was not found.',
     gameNotRunning: 'Cannot start the overlay: Arknights.exe is not running. Start the game first.',
@@ -63,6 +80,11 @@ const en = {
     stopOverlay: 'Cannot stop the overlay: {detail}',
     stopTimedOut: 'The overlay or the collector did not exit.',
     overlayStatus: 'Cannot read the overlay status: {detail}',
+    dataDir: 'Cannot locate the data directory: {detail}',
+    readOperators: 'Cannot read {path}: {detail}',
+    writeOperators: 'Cannot write {path}: {detail}',
+    invalidOperators: 'Not an operator name table: {detail}',
+    noOperators: 'The operator name table names no operators.',
   } satisfies Record<CommandError['kind'], string>,
 };
 

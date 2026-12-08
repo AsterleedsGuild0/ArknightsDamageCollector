@@ -5,6 +5,7 @@ import { useI18n } from 'vue-i18n';
 import type { Language } from './api';
 import ControlPage from './pages/ControlPage.vue';
 import SettingsPage from './pages/SettingsPage.vue';
+import { useOperatorsStore } from './stores/operators';
 import { useOverlayStore } from './stores/overlay';
 import { useSettingsStore } from './stores/settings';
 
@@ -22,6 +23,7 @@ const page = computed(() => pages.find((item) => item.id === current.value) ?? p
 
 const overlay = useOverlayStore();
 const settings = useSettingsStore();
+const operators = useOperatorsStore();
 
 /** Languages are named in their own language; only "Follow system" is translated. */
 const languages: { value: Language; name?: string }[] = [
@@ -40,6 +42,9 @@ onMounted(() => {
   void overlay.refresh();
   // The overlay can exit on its own (game closed, collector failure); keep the status current.
   timer = setInterval(() => void overlay.refresh(), 1000);
+  void operators.load().then(() => {
+    if (settings.saved?.autoUpdateOperators) void operators.update();
+  });
 });
 onUnmounted(() => clearInterval(timer));
 </script>

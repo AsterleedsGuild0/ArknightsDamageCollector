@@ -11,6 +11,8 @@ export interface Settings {
   outputDir: string;
   allowUac: boolean;
   language: Language;
+  autoUpdateOperators: boolean;
+  operatorsUrl: string;
 }
 
 /** Mirrors `OverlayStatus` in `src-tauri/src/main.rs`. */
@@ -19,10 +21,37 @@ export type OverlayStatus =
   | { state: 'running' }
   | { state: 'exited'; code: number | null; message: string | null };
 
+/** Mirrors `Table` in `src-tauri/src/operators.rs`: the operator name table the overlay uses. */
+export interface OperatorTable {
+  origin: 'downloaded' | 'bundled';
+  count: number;
+  /** When its content last changed, in milliseconds since the Unix epoch. */
+  modified: number;
+}
+
+/** Mirrors `Saved` in `src-tauri/src/operators.rs`. */
+export interface SavedOperators {
+  changed: boolean;
+  table: OperatorTable;
+}
+
 /** Mirrors `Error` in `src-tauri/src/error.rs`; commands reject with it. */
 export type CommandError =
-  | { kind: 'configDir' | 'startOverlay' | 'stopOverlay' | 'overlayStatus'; detail: string }
-  | { kind: 'readSettings' | 'writeSettings'; path: string; detail: string }
+  | {
+      kind:
+        | 'configDir'
+        | 'dataDir'
+        | 'startOverlay'
+        | 'stopOverlay'
+        | 'overlayStatus'
+        | 'invalidOperators';
+      detail: string;
+    }
+  | {
+      kind: 'readSettings' | 'writeSettings' | 'readOperators' | 'writeOperators';
+      path: string;
+      detail: string;
+    }
   | { kind: 'overlayMissing'; path: string }
   | { kind: 'gameEnvironment'; variable: string }
   | {
@@ -30,10 +59,12 @@ export type CommandError =
         | 'scaleRange'
         | 'anchorRange'
         | 'relativeCaptureDir'
+        | 'operatorsUrl'
         | 'alreadyRunning'
         | 'gameNotRunning'
         | 'multipleGames'
-        | 'stopTimedOut';
+        | 'stopTimedOut'
+        | 'noOperators';
     };
 
 export const loadSettings = () => invoke<Settings>('load_settings');
@@ -42,3 +73,7 @@ export const saveSettings = (settings: Settings) => invoke<void>('save_settings'
 export const startOverlay = (language: Language) => invoke<void>('start_overlay', { language });
 export const stopOverlay = () => invoke<void>('stop_overlay');
 export const overlayStatus = () => invoke<OverlayStatus>('overlay_status');
+/** The table the overlay will use; `null` when there is none and operators show codenames. */
+export const operatorTable = () => invoke<OperatorTable | null>('operator_table');
+/** Saves downloaded data as the operator name table if it is one. */
+export const saveOperators = (data: string) => invoke<SavedOperators>('save_operators', { data });
