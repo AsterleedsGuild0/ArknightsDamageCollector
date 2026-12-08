@@ -122,6 +122,15 @@ async function save() {
 
         <v-tabs-window-item value="operators">
           <p class="mb-4">{{ tableText }}</p>
+          <v-alert
+            v-for="item in operators.skipped"
+            :key="item.path"
+            type="warning"
+            variant="tonal"
+            class="mb-4"
+          >
+            {{ t('operators.skipped', { path: item.path, detail: errorText(item.error) }) }}
+          </v-alert>
           <v-alert v-if="operators.failure" type="error" variant="tonal" class="mb-4">
             {{ errorText(operators.failure) }}
           </v-alert>

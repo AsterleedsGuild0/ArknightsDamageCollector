@@ -31,9 +31,12 @@ pub struct Table {
     pub count: usize,
     /// When its content last changed, in milliseconds since the Unix epoch.
     pub modified: u64,
+    /// Where it is, for `--operators`.
+    #[serde(skip)]
+    pub path: PathBuf,
 }
 
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Origin {
     /// Saved by this GUI in its app data directory.
@@ -47,6 +50,21 @@ pub struct Saved {
     /// Whether the download differed from the saved table.
     pub changed: bool,
     pub table: Table,
+}
+
+/// The table the overlay gets, and the ones passed over on the way to it.
+#[derive(Debug, Serialize)]
+pub struct Current {
+    /// The first usable table, `None` if there is none and operators show their codenames.
+    pub table: Option<Table>,
+    /// Tables that exist but cannot be read or are not name tables.
+    pub skipped: Vec<Skipped>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Skipped {
+    pub path: String,
+    pub error: Error,
 }
 
 /// The table shipped next to this program, which is also next to the overlay.
@@ -80,27 +98,50 @@ pub fn count(bytes: &[u8]) -> Result<usize, Error> {
     Ok(count)
 }
 
-/// The table the overlay will use: `downloaded` if it exists, else `bundled`; `None` without
-/// either, in which case operators show their codenames.
-pub fn current(downloaded: &Path, bundled: Option<&Path>) -> Result<Option<Table>, Error> {
+/// The table the overlay will use: `downloaded`, else `bundled`, whichever is first usable. One
+/// that is damaged, such as a truncated file, is passed over and reported, never used: the names
+/// are optional, so they must not keep the overlay from capturing.
+pub fn current(downloaded: &Path, bundled: Option<&Path>) -> Current {
     let candidates = [
         (Some(downloaded), Origin::Downloaded),
         (bundled, Origin::Bundled),
     ];
+    let mut skipped = Vec::new();
     for (path, origin) in candidates {
         let Some(path) = path else { continue };
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(Error::read_operators(path, error)),
-        };
-        return Ok(Some(Table {
-            origin,
-            count: count(&bytes)?,
-            modified: modified(path).map_err(|error| Error::read_operators(path, error))?,
-        }));
+        match table(path, origin) {
+            Ok(Some(table)) => {
+                return Current {
+                    table: Some(table),
+                    skipped,
+                };
+            }
+            Ok(None) => {}
+            Err(error) => skipped.push(Skipped {
+                path: path.display().to_string(),
+                error,
+            }),
+        }
     }
-    Ok(None)
+    Current {
+        table: None,
+        skipped,
+    }
+}
+
+/// The table at `path`; `None` if there is no file.
+fn table(path: &Path, origin: Origin) -> Result<Option<Table>, Error> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(Error::read_operators(path, error)),
+    };
+    Ok(Some(Table {
+        origin,
+        count: count(&bytes)?,
+        modified: modified(path).map_err(|error| Error::read_operators(path, error))?,
+        path: path.to_owned(),
+    }))
 }
 
 /// Saves `bytes` as the downloaded table if they are a table, writing only when they differ from
@@ -121,6 +162,7 @@ pub fn save(path: &Path, bytes: &[u8]) -> Result<Saved, Error> {
             origin: Origin::Downloaded,
             count,
             modified: modified(path).map_err(|error| Error::read_operators(path, error))?,
+            path: path.to_owned(),
         },
     })
 }
@@ -183,11 +225,14 @@ mod tests {
     }
 
     #[test]
-    fn prefers_the_downloaded_table_over_the_bundled_one() {
+    fn prefers_the_downloaded_table_and_passes_over_damaged_ones() {
         let dir = scratch("current");
         let downloaded = dir.join("data").join(FILE_NAME);
         let bundled = dir.join(FILE_NAME);
-        assert_eq!(current(&downloaded, Some(&bundled)).unwrap(), None);
+        let origin = |current: &Current| current.table.as_ref().map(|table| table.origin);
+        let found = current(&downloaded, Some(&bundled));
+        assert_eq!(origin(&found), None);
+        assert!(found.skipped.is_empty());
 
         fs::create_dir_all(&dir).unwrap();
         fs::write(
@@ -195,12 +240,30 @@ mod tests {
             r#"{"chars":{"char_002_amiya":{"name":"阿米娅"}}}"#,
         )
         .unwrap();
-        let table = current(&downloaded, Some(&bundled)).unwrap().unwrap();
-        assert_eq!((table.origin, table.count), (Origin::Bundled, 1));
+        let found = current(&downloaded, Some(&bundled));
+        assert_eq!(origin(&found), Some(Origin::Bundled));
+        assert_eq!(found.table.unwrap().path, bundled);
 
         save(&downloaded, TABLE.as_bytes()).unwrap();
-        let table = current(&downloaded, Some(&bundled)).unwrap().unwrap();
-        assert_eq!((table.origin, table.count), (Origin::Downloaded, 2));
+        let found = current(&downloaded, Some(&bundled));
+        assert_eq!(origin(&found), Some(Origin::Downloaded));
+        assert_eq!(found.table.unwrap().count, 2);
+
+        // A truncated copy is reported and passed over for the next usable table.
+        fs::write(&downloaded, &TABLE.as_bytes()[..40]).unwrap();
+        let found = current(&downloaded, Some(&bundled));
+        assert_eq!(origin(&found), Some(Origin::Bundled));
+        assert_eq!(found.skipped.len(), 1);
+        assert_eq!(found.skipped[0].path, downloaded.display().to_string());
+        assert!(matches!(
+            found.skipped[0].error,
+            Error::InvalidOperators { .. }
+        ));
+        // With both damaged there is no table, and the overlay shows codenames.
+        fs::write(&bundled, "{}").unwrap();
+        let found = current(&downloaded, Some(&bundled));
+        assert_eq!(origin(&found), None);
+        assert_eq!(found.skipped.len(), 2);
         fs::remove_dir_all(dir).unwrap();
     }
 }

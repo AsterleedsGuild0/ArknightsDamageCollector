@@ -1,12 +1,15 @@
 <script setup lang="ts">
 import { mdiPlay, mdiStop } from '@mdi/js';
 import { useI18n } from 'vue-i18n';
+import { errorText } from '../i18n';
+import { useOperatorsStore } from '../stores/operators';
 import { useOverlayStore } from '../stores/overlay';
 import { useSettingsStore } from '../stores/settings';
 
 const { t } = useI18n();
 const overlay = useOverlayStore();
 const settings = useSettingsStore();
+const operators = useOperatorsStore();
 </script>
 
 <template>
@@ -15,6 +18,15 @@ const settings = useSettingsStore();
       <p class="mb-4">{{ t('control.description') }}</p>
       <v-alert v-if="settings.dirty" type="info" variant="tonal" class="mb-4">
         {{ t('control.unsaved') }}
+      </v-alert>
+      <v-alert
+        v-for="item in operators.skipped"
+        :key="item.path"
+        type="warning"
+        variant="tonal"
+        class="mb-4"
+      >
+        {{ t('operators.skipped', { path: item.path, detail: errorText(item.error) }) }}
       </v-alert>
       <v-alert v-if="overlay.exitMessage" type="warning" variant="tonal" class="mb-4">
         {{ t('control.exited', { message: overlay.exitMessage }) }}

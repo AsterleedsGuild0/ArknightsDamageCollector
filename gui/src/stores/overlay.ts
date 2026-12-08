@@ -55,11 +55,14 @@ export const useOverlayStore = defineStore('overlay', () => {
     }
   }
 
-  // A running overlay shows the GUI's language: it switches as soon as the GUI does.
+  // The overlay shows the GUI's language. Every switch goes to the backend, which passes it on to
+  // a running overlay, also one still starting; it stays out of `busy`, which Start and Stop own.
   watch(
     () => i18n.global.locale.value,
     (locale) => {
-      if (running.value) void run(() => setOverlayLanguage(locale));
+      setOverlayLanguage(locale).catch((cause: unknown) => {
+        failure.value = cause;
+      });
     },
   );
 

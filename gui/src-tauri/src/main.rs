@@ -18,13 +18,22 @@ use std::{
 };
 use tauri::{AppHandle, Manager, RunEvent, State};
 
+/// The overlay this GUI started. Start, stop and language switches hold `lifecycle` throughout, so
+/// they run one at a time: a start never overlaps the end of the previous stop, which on Linux
+/// ends every process this GUI started. `overlay` is locked only briefly, so `overlay_status` on
+/// the main thread never waits for a slow start or stop.
 #[derive(Default)]
-struct Session(Mutex<Option<Overlay>>);
+struct Session {
+    lifecycle: Mutex<()>,
+    overlay: Mutex<Option<Overlay>>,
+    /// The language the GUI shows, updated at once on every switch. Whoever holds `lifecycle`
+    /// applies this latest value, not the one it was called with, so the last switch wins even
+    /// when switches wait behind a slow start in any order.
+    language: Mutex<Language>,
+}
 
-impl Session {
-    fn lock(&self) -> MutexGuard<'_, Option<Overlay>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[derive(Serialize)]
@@ -70,40 +79,49 @@ fn save_settings(app: AppHandle, settings: Settings) -> Result<(), Error> {
     settings::save(&path, &settings).map_err(|error| Error::write_settings(&path, error))
 }
 
-/// Starts the overlay with the saved settings, in `language`: the one the GUI shows, so that the
-/// overlay never detects a different system language (under Proton it sees the game's locale).
+/// Starts the overlay with the saved settings, in the language the GUI shows, so that the overlay
+/// never detects a different system language (under Proton it sees the game's locale). A switch
+/// made while this start waits for or holds `lifecycle` takes effect instead of `language`.
 #[tauri::command]
 async fn start_overlay(
     app: AppHandle,
     session: State<'_, Session>,
     language: Language,
 ) -> Result<(), Error> {
-    let mut current = session.lock();
-    if let Some(overlay) = current.as_mut()
-        && overlay.exit_status().map_err(Error::start)?.is_none()
-    {
-        return Err(Error::AlreadyRunning);
-    }
+    *lock(&session.language) = language;
+    let _lifecycle = lock(&session.lifecycle);
+    let previous = {
+        let mut current = lock(&session.overlay);
+        if let Some(overlay) = current.as_mut()
+            && overlay.exit_status().map_err(Error::start)?.is_none()
+        {
+            return Err(Error::AlreadyRunning);
+        }
+        current.take()
+    };
     // It has exited; end anything it left, such as a collector still holding its lock.
-    if let Some(previous) = current.take() {
+    if let Some(previous) = previous {
         previous.stop()?;
     }
-    // The downloaded name table; without one the overlay reads the bundled table next to it.
-    let names = operators_path(&app)?;
-    let names = names.is_file().then_some(names);
+    // The first usable name table; the GUI shows the damaged ones it passed over.
+    let names = operators::current(&operators_path(&app)?, operators::bundled().as_deref())
+        .table
+        .map(|table| table.path);
     let settings = Settings {
-        language,
+        language: *lock(&session.language),
         ..load_settings(app)?
     };
     settings.validate()?;
     let overlay = Overlay::start(&launcher::overlay_path()?, &settings, names.as_deref())?;
-    *current = Some(overlay);
+    *lock(&session.overlay) = Some(overlay);
     Ok(())
 }
 
+/// Returns once the overlay and the collector are gone; a start waits for that.
 #[tauri::command]
 async fn stop_overlay(session: State<'_, Session>) -> Result<(), Error> {
-    let overlay = session.lock().take();
+    let _lifecycle = lock(&session.lifecycle);
+    let overlay = lock(&session.overlay).take();
     match overlay {
         Some(overlay) => overlay.stop(),
         None => Ok(()),
@@ -112,7 +130,7 @@ async fn stop_overlay(session: State<'_, Session>) -> Result<(), Error> {
 
 #[tauri::command]
 fn overlay_status(session: State<'_, Session>) -> Result<OverlayStatus, Error> {
-    let mut current = session.lock();
+    let mut current = lock(&session.overlay);
     let Some(overlay) = current.as_mut() else {
         return Ok(OverlayStatus::Stopped);
     };
@@ -131,8 +149,11 @@ fn overlay_status(session: State<'_, Session>) -> Result<OverlayStatus, Error> {
 }
 
 #[tauri::command]
-fn operator_table(app: AppHandle) -> Result<Option<operators::Table>, Error> {
-    operators::current(&operators_path(&app)?, operators::bundled().as_deref())
+fn operator_table(app: AppHandle) -> Result<operators::Current, Error> {
+    Ok(operators::current(
+        &operators_path(&app)?,
+        operators::bundled().as_deref(),
+    ))
 }
 
 /// Saves a downloaded operator name table; a running overlay keeps its names until it restarts.
@@ -141,17 +162,27 @@ fn save_operators(app: AppHandle, data: String) -> Result<operators::Saved, Erro
     operators::save(&operators_path(&app)?, data.as_bytes())
 }
 
-/// Switches a running overlay to `language`, the one the GUI now shows. An overlay that has
-/// exited is left alone; the next start passes the language again.
+/// Switches the overlay to `language`, the one the GUI now shows. A switch during a start waits
+/// for it and then reaches the new overlay; without a running overlay it only records the
+/// language, which the next start takes.
 #[tauri::command]
-fn set_overlay_language(session: State<'_, Session>, language: Language) -> Result<(), Error> {
-    let mut current = session.lock();
-    let (Some(overlay), Some(code)) = (current.as_mut(), language.code()) else {
+async fn set_overlay_language(
+    session: State<'_, Session>,
+    language: Language,
+) -> Result<(), Error> {
+    *lock(&session.language) = language;
+    let _lifecycle = lock(&session.lifecycle);
+    let Some(code) = lock(&session.language).code() else {
+        return Ok(());
+    };
+    let mut current = lock(&session.overlay);
+    let Some(overlay) = current.as_mut() else {
         return Ok(());
     };
     let failed = |error: std::io::Error| Error::OverlayLanguage {
         detail: error.to_string(),
     };
+    // One that has exited reads nothing; the next start passes the language again.
     if overlay.exit_status().map_err(failed)?.is_some() {
         return Ok(());
     }
@@ -202,12 +233,17 @@ fn main() {
             std::process::exit(1);
         });
     app.run(|app, event| {
-        // The overlay belongs to this window; closing the app ends it and the collector.
-        if let RunEvent::Exit = event
-            && let Some(overlay) = app.state::<Session>().lock().take()
-            && let Err(error) = overlay.stop()
-        {
-            eprintln!("Cannot stop the overlay: {error:?}");
+        // The overlay belongs to this window; closing the app ends it and the collector, once a
+        // start or stop in progress has finished.
+        if let RunEvent::Exit = event {
+            let session = app.state::<Session>();
+            let _lifecycle = lock(&session.lifecycle);
+            let overlay = lock(&session.overlay).take();
+            if let Some(overlay) = overlay
+                && let Err(error) = overlay.stop()
+            {
+                eprintln!("Cannot stop the overlay: {error:?}");
+            }
         }
     });
 }

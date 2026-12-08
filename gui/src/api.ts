@@ -29,6 +29,14 @@ export interface OperatorTable {
   modified: number;
 }
 
+/** Mirrors `Current` in `src-tauri/src/operators.rs`. */
+export interface CurrentOperatorTable {
+  /** The table the overlay gets; `null` when operators show their codenames. */
+  table: OperatorTable | null;
+  /** Tables passed over because they cannot be read or are not name tables. */
+  skipped: { path: string; error: CommandError }[];
+}
+
 /** Mirrors `Saved` in `src-tauri/src/operators.rs`. */
 export interface SavedOperators {
   changed: boolean;
@@ -79,7 +87,7 @@ export const setOverlayLanguage = (language: Language) =>
   invoke<void>('set_overlay_language', { language });
 /** The system's preferred UI languages, most preferred first. */
 export const systemLanguages = () => invoke<string[]>('system_languages');
-/** The table the overlay will use; `null` when there is none and operators show codenames. */
-export const operatorTable = () => invoke<OperatorTable | null>('operator_table');
+/** The table the overlay will use, and damaged ones it passes over. */
+export const operatorTable = () => invoke<CurrentOperatorTable>('operator_table');
 /** Saves downloaded data as the operator name table if it is one. */
 export const saveOperators = (data: string) => invoke<SavedOperators>('save_operators', { data });

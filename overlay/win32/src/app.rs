@@ -127,23 +127,31 @@ pub fn main() {
     app.run(controller);
 }
 
-/// The operator name table from `--operators`, else from `operators.json` next to this program;
-/// without that file, operators show their codenames.
-fn operator_names(path: Option<&Path>) -> Names {
-    let (path, required) = match path {
-        Some(path) => (path.to_owned(), true),
-        None => match env::current_exe() {
-            Ok(exe) => (exe.with_file_name(names::FILE_NAME), false),
-            Err(error) => fail(&text::cannot_locate_program(error)),
-        },
-    };
-    match fs::read(&path) {
-        Ok(bytes) => {
-            Names::parse(&bytes).unwrap_or_else(|error| fail(&text::cannot_read(&path, error)))
-        }
-        Err(error) if !required && error.kind() == io::ErrorKind::NotFound => Names::default(),
-        Err(error) => fail(&text::cannot_read(&path, error)),
+/// The operator name table: from `--operators`, else from `operators.json` next to this program,
+/// whichever loads first; without one, operators show their codenames. A table that cannot be
+/// read is reported on stderr and passed over: the names are optional, capturing is not.
+fn operator_names(explicit: Option<&Path>) -> Names {
+    let bundled = env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name(names::FILE_NAME))
+        .filter(|bundled| Some(bundled.as_path()) != explicit);
+    // A missing bundled table is expected; a missing `--operators` file is reported.
+    let candidates = explicit
+        .map(|path| (path.to_owned(), true))
+        .into_iter()
+        .chain(bundled.map(|path| (path, false)));
+    for (path, required) in candidates {
+        let error = match fs::read(&path) {
+            Ok(bytes) => match Names::parse(&bytes) {
+                Ok(names) => return names,
+                Err(error) => error.to_string(),
+            },
+            Err(error) if !required && error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => error.to_string(),
+        };
+        eprintln!("{}", text::cannot_read(&path, error));
     }
+    Names::default()
 }
 
 /// Language commands from stdin (`options::lang_command`), read on their own thread so the loop

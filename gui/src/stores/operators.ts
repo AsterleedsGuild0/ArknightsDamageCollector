@@ -1,6 +1,11 @@
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
-import { type OperatorTable, operatorTable, saveOperators } from '../api';
+import {
+  type CurrentOperatorTable,
+  type OperatorTable,
+  operatorTable,
+  saveOperators,
+} from '../api';
 import { useSettingsStore } from './settings';
 
 /** MAA's `battle_data.json` from GitHub, then the same file through jsDelivr. */
@@ -32,6 +37,8 @@ async function download(url: string): Promise<string> {
 export const useOperatorsStore = defineStore('operators', () => {
   const settings = useSettingsStore();
   const table = ref<OperatorTable | null>(null);
+  /** Damaged tables the overlay passes over. */
+  const skipped = ref<CurrentOperatorTable['skipped']>([]);
   /** Why the current table could not be read. */
   const failure = ref<unknown>(null);
   const outcome = ref<UpdateOutcome | null>(null);
@@ -39,7 +46,7 @@ export const useOperatorsStore = defineStore('operators', () => {
 
   async function load() {
     try {
-      table.value = await operatorTable();
+      ({ table: table.value, skipped: skipped.value } = await operatorTable());
       failure.value = null;
     } catch (cause) {
       failure.value = cause;
@@ -55,9 +62,9 @@ export const useOperatorsStore = defineStore('operators', () => {
       for (const url of custom ? [...SOURCES, custom] : SOURCES) {
         try {
           const saved = await saveOperators(await download(url));
-          table.value = saved.table;
-          failure.value = null;
           outcome.value = { kind: saved.changed ? 'updated' : 'upToDate', url };
+          // The new copy may replace a damaged one, or a bundled table the overlay used.
+          await load();
           return;
         } catch (cause) {
           failures.push({ url, cause });
@@ -69,5 +76,5 @@ export const useOperatorsStore = defineStore('operators', () => {
     }
   }
 
-  return { table, failure, outcome, updating, load, update };
+  return { table, skipped, failure, outcome, updating, load, update };
 });

@@ -16,8 +16,8 @@ pub const USAGE: &str = "Usage: arknights-damage-overlay [--collector <exe>] [--
     --anchor: panel top-left corner as fractions of the game client area (default 0.01,0.2).\n\
     --lang: language of the panel, tray menu and messages (default: the Windows display\n\
     language if it is Simplified Chinese, else English).\n\
-    --operators: operator names, a copy of MAA's battle_data.json (default: operators.json\n\
-    next to this program; without it, operators show their codenames).\n\n\
+    --operators: operator names, a copy of MAA's battle_data.json. Without it, or if it cannot\n\
+    be read, operators.json next to this program; without that, operators show their codenames.\n\n\
     Standard input takes commands, one per line: `lang <en|zh-CN>` switches the language.";
 
 #[derive(Debug)]

@@ -62,6 +62,8 @@ const en = {
     url: 'Custom source URL',
     urlHint:
       "An HTTPS copy of MAA's battle_data.json, tried after GitHub and jsDelivr. Applies once saved.",
+    skipped:
+      'Ignored the damaged name table {path}: {detail}. The overlay uses the next usable table, or codenames.',
   },
   errors: {
     configDir: 'Cannot locate the config directory: {detail}',

@@ -60,6 +60,8 @@ const zhCN: Messages = {
     auto: 'GUI 启动时自动更新',
     url: '自定义数据源地址',
     urlHint: 'MAA battle_data.json 的 HTTPS 副本，在 GitHub 和 jsDelivr 之后尝试；保存后生效。',
+    skipped:
+      '已忽略损坏的名称表 {path}：{detail}。覆盖层会改用下一份可用的名称表，没有则显示代号。',
   },
   errors: {
     configDir: '无法定位配置目录：{detail}',
