@@ -290,6 +290,8 @@ impl Monitor {
                     );
                     let session = uac::Session::launch(pid).map_err(|error| {
                         if error.raw_os_error() == Some(1223) {
+                            // The overlay rewords this message by its text
+                            // (`overlay/win32/src/text.rs`).
                             io::Error::new(
                                 io::ErrorKind::Interrupted,
                                 "uac_launch: consent cancelled (os error 1223)",

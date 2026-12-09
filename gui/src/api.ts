@@ -9,7 +9,6 @@ export interface Settings {
   anchorX: number;
   anchorY: number;
   outputDir: string;
-  allowUac: boolean;
   language: Language;
   autoUpdateOperators: boolean;
   operatorsUrl: string;

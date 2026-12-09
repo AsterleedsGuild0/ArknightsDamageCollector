@@ -111,12 +111,6 @@ async function save() {
             :placeholder="t('settings.captureDirPlaceholder')"
             :hint="t('settings.captureDirHint')"
             persistent-hint
-            class="mb-6"
-          />
-          <v-switch
-            v-model="settings.draft.allowUac"
-            :label="t('settings.allowUac')"
-            color="primary"
           />
         </v-tabs-window-item>
 

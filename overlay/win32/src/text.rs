@@ -135,10 +135,17 @@ pub fn starting_collector() -> &'static str {
     text!("Starting the collector.", "正在启动采集器。")
 }
 
-/// A line the collector printed, in the current language. Its fixed messages (`Status::message`
-/// and the single-instance error in `src/main.rs`) are matched by their text, so change both
-/// together; anything else, such as an error with the system's description, is shown as is.
+/// A line the collector printed, in the current language. Its fixed messages (`Status::message`,
+/// and the single-instance and UAC-cancel errors in `src/main.rs`) are matched by their text, so
+/// change both together; anything else, such as an error with the system's description, is shown
+/// as is. The UAC-cancel error reaches users of the GUI, so it is reworded in English too.
 pub fn collector_line(line: &str) -> &str {
+    if line == "uac_launch: consent cancelled (os error 1223)" {
+        return text!(
+            "Administrator approval was cancelled; capture did not start.",
+            "已取消管理员授权，采集未启动。",
+        );
+    }
     if lang() == Lang::English {
         return line;
     }

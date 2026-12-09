@@ -42,7 +42,6 @@ const zhCN: Messages = {
     captureDirPlaceholder: '采集器默认目录',
     captureDirHint:
       '填写绝对路径；留空则使用采集器默认目录。在 Proton 下，Linux 路径会以 Z: 路径传给采集器。',
-    allowUac: 'Windows 拒绝读取时，允许弹出一次 UAC 提示',
     revert: '还原',
     save: '保存',
     saved: '设置已保存',
