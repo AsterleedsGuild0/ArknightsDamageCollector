@@ -76,7 +76,7 @@ curl -fsSLo target/release/operators.json https://raw.githubusercontent.com/MaaA
 scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版覆盖层、采集器放进同一目录（默认 dist/）
 ```
 
-在 Linux 上，用 `cargo build --locked --release --target x86_64-pc-windows-gnullvm -p arknights-damage-collector -p arknights-damage-overlay -p arknights-damage-gui` 配合 llvm-mingw 工具链可交叉构建这三个程序（把 `CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER` 设为其中的 `x86_64-w64-mingw32-clang`，并把它的 `bin` 加入 `PATH`；需先构建 `gui/dist`）；`scripts/dist-linux.sh` 会为覆盖层和采集器完成这一步。这样构建的程序运行时要从同目录加载 `libunwind.dll`，GUI 还要加载 `WebView2Loader.dll`；正式发布版使用 MSVC 工具链。
+在 Linux 上，用 `cargo build --locked --release --target x86_64-pc-windows-gnullvm -p arknights-damage-collector -p arknights-damage-overlay -p arknights-damage-gui --features tauri/custom-protocol` 配合 llvm-mingw 工具链可交叉构建这三个程序（把 `CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER` 设为其中的 `x86_64-w64-mingw32-clang`，并把它的 `bin` 加入 `PATH`；需先构建 `gui/dist`；不加 `tauri/custom-protocol` 时 GUI 是 dev 构建，会加载 `http://localhost:5173` 而不是内嵌 `gui/dist`）；`scripts/dist-linux.sh` 会为覆盖层和采集器完成这一步。这样构建的程序运行时要从同目录加载 `libunwind.dll`，GUI 还要加载 `WebView2Loader.dll`；正式发布版使用 MSVC 工具链。
 
 ## 代码约定与常用模式
 

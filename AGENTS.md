@@ -76,7 +76,7 @@ curl -fsSLo target/release/operators.json https://raw.githubusercontent.com/MaaA
 scripts/dist-linux.sh ~/adc-dist             # Linux GUI + Windows overlay and collector in one folder (default dist/)
 ```
 
-From Linux, `cargo build --locked --release --target x86_64-pc-windows-gnullvm -p arknights-damage-collector -p arknights-damage-overlay -p arknights-damage-gui` cross-builds all three with an llvm-mingw toolchain (set `CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER` to its `x86_64-w64-mingw32-clang` and put its `bin` on `PATH`; build `gui/dist` first); `scripts/dist-linux.sh` does this for the overlay and collector. These builds load `libunwind.dll`, and the GUI also `WebView2Loader.dll`, from next to the executable; release builds use the MSVC toolchain.
+From Linux, `cargo build --locked --release --target x86_64-pc-windows-gnullvm -p arknights-damage-collector -p arknights-damage-overlay -p arknights-damage-gui --features tauri/custom-protocol` cross-builds all three with an llvm-mingw toolchain (set `CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER` to its `x86_64-w64-mingw32-clang` and put its `bin` on `PATH`; build `gui/dist` first; without `tauri/custom-protocol` the GUI is a dev build that loads `http://localhost:5173` instead of embedding `gui/dist`); `scripts/dist-linux.sh` does this for the overlay and collector. These builds load `libunwind.dll`, and the GUI also `WebView2Loader.dll`, from next to the executable; release builds use the MSVC toolchain.
 
 ## Code Conventions & Common Patterns
 
