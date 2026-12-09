@@ -43,7 +43,6 @@ const en = {
     captureDirPlaceholder: 'Collector default',
     captureDirHint:
       'An absolute path; leave empty for the collector default. Under Proton, Linux paths are passed as Z: paths.',
-    allowUac: 'Allow one UAC prompt when Windows denies read access',
     revert: 'Revert',
     save: 'Save',
     saved: 'Settings saved',

@@ -20,7 +20,6 @@ pub struct Settings {
     pub anchor_y: f32,
     /// Capture directory for the collector; empty keeps the collector default.
     pub output_dir: String,
-    pub allow_uac: bool,
     pub language: Language,
     /// Downloads the operator name table when the GUI starts.
     pub auto_update_operators: bool,
@@ -59,7 +58,6 @@ impl Default for Settings {
             anchor_x: 0.01,
             anchor_y: 0.2,
             output_dir: String::new(),
-            allow_uac: false,
             language: Language::System,
             auto_update_operators: true,
             operators_url: String::new(),
@@ -90,7 +88,9 @@ impl Settings {
     }
 
     /// Overlay options. `output_dir` is the capture directory and `operators` the name table, as
-    /// the overlay process sees them, which differs from local paths under Wine.
+    /// the overlay process sees them, which differs from local paths under Wine. The collector
+    /// always gets `--allow-uac`: it asks for UAC only when Windows denies the read handle to the
+    /// verified client, and pressing Start is the user's opt-in to that one prompt.
     pub fn overlay_args(
         &self,
         output_dir: Option<OsString>,
@@ -105,9 +105,7 @@ impl Settings {
         if let Some(dir) = output_dir {
             args.extend(["--output-dir".into(), dir]);
         }
-        if self.allow_uac {
-            args.push("--allow-uac".into());
-        }
+        args.push("--allow-uac".into());
         if let Some(lang) = self.language.code() {
             args.extend(["--lang".into(), lang.into()]);
         }
@@ -190,7 +188,6 @@ mod tests {
             anchor_x: 0.5,
             anchor_y: 0.75,
             output_dir: "/tmp/captures".into(),
-            allow_uac: true,
             language: Language::SimplifiedChinese,
             auto_update_operators: false,
             operators_url: "https://mirror.example/battle_data.json".into(),
@@ -253,7 +250,6 @@ mod tests {
             anchor_x: 0.25,
             anchor_y: 0.5,
             output_dir: "ignored".into(),
-            allow_uac: true,
             language: Language::SimplifiedChinese,
             auto_update_operators: true,
             operators_url: String::new(),
@@ -277,6 +273,6 @@ mod tests {
         ];
         assert_eq!(args, expected.map(OsString::from));
         // Without a language, the overlay gets no `--lang` and detects the system language.
-        assert_eq!(Settings::default().overlay_args(None, None).len(), 4);
+        assert_eq!(Settings::default().overlay_args(None, None).len(), 5);
     }
 }

@@ -42,7 +42,7 @@ JSONL v1 rules (`src/record.rs`, `README.md`):
 ## Key Directories
 
 - `src/`: all collector code. Unit tests live in `#[cfg(test)] mod tests` at the end of each file.
-- `gui/`: Tauri 2 configuration GUI (Bun, Vue 3, TypeScript, Vuetify `md3` blueprint, Pinia, vue-i18n). `gui/src-tauri` is the crate `arknights-damage-gui`: settings JSON in the app config directory, the operator name table in the app data directory, and the overlay launcher (directly on Windows; on Linux inside the running game's Wine/Proton session). The frontend lives in `gui/src`; its text is in `gui/src/locales/`.
+- `gui/`: Tauri 2 configuration GUI (Bun, Vue 3, TypeScript, Vuetify `md3` blueprint, Pinia, vue-i18n). `gui/src-tauri` is the crate `arknights-damage-gui`: settings JSON in the app config directory, the operator name table in the app data directory, and the overlay launcher (directly on Windows; on Linux inside the running game's Wine/Proton session), which always passes `--allow-uac`. The frontend lives in `gui/src`; its text is in `gui/src/locales/`.
 - `overlay/`: experimental overlays outside the collector build: `win32/` (crate `arknights-damage-overlay`: starts the collector as a child process in a kill-on-close job and exits with its exit summary if it exits, follows its JSONL capture, and draws a click-through layered panel over the game; its text is in `src/text.rs`, and `src/names.rs` reads operator names from `--operators` or `operators.json` next to it; `cargo test` runs its capture, name and language tests on any host), `quickshell/shell.qml` (niri layer-shell overlay that reads JSONL captures), `win32-probe/` (standalone crate testing layered windows, excluded from the workspace), and `proton-run.sh` (runs a Windows executable in the running game's Proton session). Usage is in each file's header.
 - `scripts/dist-linux.sh [dir]`: builds the Linux distribution (Linux GUI, Windows overlay and collector cross-built with a pinned, checksummed llvm-mingw it caches in `~/.cache/adc-toolchain`, `libunwind.dll`, a fresh `operators.json`) into `dist/` or `dir`, replacing files by rename only after every step succeeded.
 - Generated output (`target/`, `dist/`, `captures/`, `*.jsonl`) is gitignored. The repo has no `tests/`, `docs/`, CI, toolchain pin, or rustfmt/clippy config.
@@ -104,7 +104,7 @@ Hard invariants:
 - **Read-only**: request no process access beyond `PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ`. No `WriteProcessMemory`, injection, or protection bypass.
 - **Identity checks**: run the publisher, PE, and handle-identity checks before opening the read handle. Never pick one of several `Arknights.exe` processes.
 - **UAC**:
-  - Opt-in only, through `--allow-uac`.
+  - Opt-in only, through `--allow-uac`. The GUI passes it on every Start, so pressing Start is the opt-in.
   - At most once per run, because `Consent` is consumed before launch.
   - Triggered only as described in the table above.
   - No silent elevation and no retry after cancel.
