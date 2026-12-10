@@ -9,7 +9,6 @@ use std::{
     thread,
 };
 
-#[cfg(unix)]
 const COLLECTOR_EXE: &str = "arknights-damage-collector.exe";
 
 pub const OVERLAY_EXE: &str = "arknights-damage-overlay.exe";
@@ -33,6 +32,11 @@ pub struct Overlay {
     /// The overlay reads commands from it, such as `lang zh-CN`.
     stdin: ChildStdin,
     last_line: Arc<Mutex<Option<String>>>,
+    /// The collector the overlay runs, next to it.
+    collector: PathBuf,
+    /// The program and arguments the overlay was started with: under Wine, the runner's `wine`
+    /// with the overlay's Windows path first.
+    command_line: Vec<String>,
     /// Kill-on-close job holding the overlay and the collector it starts. Stop ends the job; if
     /// this program dies first, Windows ends it when the handle closes.
     #[cfg(windows)]
@@ -47,6 +51,10 @@ impl Overlay {
         operators: Option<&Path>,
     ) -> Result<Self, Error> {
         let mut command = command(overlay, settings, operators)?;
+        let command_line = std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -82,6 +90,8 @@ impl Overlay {
             stdin: child.stdin.take().expect("stdin is piped"),
             child,
             last_line,
+            collector: overlay.with_file_name(COLLECTOR_EXE),
+            command_line,
             #[cfg(windows)]
             job,
         })
@@ -98,6 +108,14 @@ impl Overlay {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    pub fn collector(&self) -> &Path {
+        &self.collector
+    }
+
+    pub fn command_line(&self) -> &[String] {
+        &self.command_line
     }
 
     /// Switches a running overlay's language; `code` is a `--lang` code.

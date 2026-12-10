@@ -47,6 +47,19 @@ enum OverlayStatus {
     },
 }
 
+/// What the Overlay page copies to troubleshoot an overlay that exited: where the collector is,
+/// how the overlay was started, and why it exited.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Report {
+    version: &'static str,
+    os: &'static str,
+    collector: String,
+    command_line: Vec<String>,
+    code: Option<i32>,
+    message: Option<String>,
+}
+
 fn settings_path(app: &AppHandle) -> Result<PathBuf, Error> {
     app.path()
         .app_config_dir()
@@ -148,6 +161,28 @@ fn overlay_status(session: State<'_, Session>) -> Result<OverlayStatus, Error> {
     })
 }
 
+/// The troubleshooting report for the overlay this GUI started, once it has exited.
+#[tauri::command]
+fn overlay_report(session: State<'_, Session>) -> Result<Option<Report>, Error> {
+    let mut current = lock(&session.overlay);
+    let Some(overlay) = current.as_mut() else {
+        return Ok(None);
+    };
+    let status = overlay
+        .exit_status()
+        .map_err(|error| Error::OverlayStatus {
+            detail: error.to_string(),
+        })?;
+    Ok(status.map(|status| Report {
+        version: env!("CARGO_PKG_VERSION"),
+        os: std::env::consts::OS,
+        collector: overlay.collector().display().to_string(),
+        command_line: overlay.command_line().to_vec(),
+        code: status.code(),
+        message: overlay.last_message(),
+    }))
+}
+
 #[tauri::command]
 fn operator_table(app: AppHandle) -> Result<operators::Current, Error> {
     Ok(operators::current(
@@ -222,6 +257,7 @@ fn main() {
             start_overlay,
             stop_overlay,
             overlay_status,
+            overlay_report,
             set_overlay_language,
             system_languages,
             operator_table,

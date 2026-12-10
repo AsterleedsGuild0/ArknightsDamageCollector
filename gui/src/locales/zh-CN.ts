@@ -66,6 +66,29 @@ const zhCN: Messages = {
     skipped:
       '已忽略损坏的名称表 {path}：{detail}。覆盖层会改用下一份可用的名称表，没有则显示代号。',
   },
+  report: {
+    copy: '复制排查信息',
+    copied: '已复制，可粘贴给本地 AI Agent 排查。',
+    copyFailed: '无法复制：{detail}',
+    title: '明日方舟伤害覆盖层：问题排查',
+    ask: '请帮我查明下面这次覆盖层为什么退出。只做只读检查：不要提权，不要修改文件或文件夹的完整性标签，不要关闭沙箱，也不要改动程序文件。需要执行会改变系统的操作时，先说明原因和要执行的命令，由我决定。',
+    facts: '本次启动',
+    version: '程序版本：{version}',
+    windows: '系统：Windows',
+    linux: '系统：Linux，覆盖层和采集器运行在游戏的 Proton（Wine）会话中',
+    launch: '启动方式：在 GUI 中点“启动”，GUI 启动覆盖层，覆盖层再启动同目录下的采集器',
+    collector: '采集器：{path}',
+    code: '退出码：{code}',
+    unknown: '未知',
+    message: '错误原文：{message}',
+    commandLine: '覆盖层的启动命令：',
+    next: '请这样做',
+    check:
+      '分别检查采集器的程序文件、所在文件夹和启动它的环境，例如 icacls 列出的完整性标签，以及启动 GUI 的进程。无法确认的标为不确定。',
+    found: '如果找到原因，请给出证据和修复步骤。',
+    issue:
+      '如果证据指向别的原因，或仍无法定位，请为 {url} 整理一份 issue 草稿：Windows 和程序版本、启动方式、错误原文，以及对程序文件、文件夹和启动环境分别确认了什么，不确定的标为不确定。隐去路径中的用户名和个人目录，不要附带采集文件（*.jsonl）。',
+  },
   errors: {
     configDir: '无法定位配置目录：{detail}',
     readSettings: '无法读取 {path}：{detail}',

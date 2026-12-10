@@ -18,6 +18,8 @@ export const useOverlayStore = defineStore('overlay', () => {
   const exitMessage = computed(() =>
     status.value.state === 'exited' ? status.value.message : null,
   );
+  /** The overlay exited with an error, which its troubleshooting report helps with. */
+  const failed = computed(() => status.value.state === 'exited' && status.value.code !== 0);
   /** The last failure, in the current language. */
   const error = computed(() => (failure.value === null ? null : errorText(failure.value)));
   const label = computed(() => {
@@ -72,6 +74,7 @@ export const useOverlayStore = defineStore('overlay', () => {
     busy,
     running,
     exitMessage,
+    failed,
     label,
     refresh,
     // The overlay starts in the GUI's language and follows it while running.

@@ -22,6 +22,20 @@ export type OverlayStatus =
   | { state: 'running' }
   | { state: 'exited'; code: number | null; message: string | null };
 
+/** Mirrors `Report` in `src-tauri/src/main.rs`. */
+export interface OverlayReport {
+  /** The programs' version. */
+  version: string;
+  /** Rust's `std::env::consts::OS`: `windows`, or `linux` with the overlay under Proton. */
+  os: string;
+  /** The collector the overlay runs, as a local path. */
+  collector: string;
+  /** The program and arguments the overlay was started with. */
+  commandLine: string[];
+  code: number | null;
+  message: string | null;
+}
+
 /** Mirrors `Table` in `src-tauri/src/operators.rs`: the operator name table the overlay uses. */
 export interface OperatorTable {
   origin: 'downloaded' | 'bundled';
@@ -84,6 +98,8 @@ export const saveSettings = (settings: Settings) => invoke<void>('save_settings'
 export const startOverlay = (language: Language) => invoke<void>('start_overlay', { language });
 export const stopOverlay = () => invoke<void>('stop_overlay');
 export const overlayStatus = () => invoke<OverlayStatus>('overlay_status');
+/** What to troubleshoot an overlay with once it has exited; `null` while it runs. */
+export const overlayReport = () => invoke<OverlayReport | null>('overlay_report');
 /** Switches a running overlay to `language`, the one the GUI shows. */
 export const setOverlayLanguage = (language: Language) =>
   invoke<void>('set_overlay_language', { language });
