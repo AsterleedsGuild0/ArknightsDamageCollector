@@ -7,7 +7,7 @@ mod uac;
 mod windows;
 mod worker;
 
-use battle::Decoder;
+use battle::{Decoder, Phase};
 use record::{Recorder, RoundHistory};
 use std::{
     env,
@@ -213,20 +213,25 @@ enum Status {
     Ambiguous,
     Locked,
     Loading,
+    Preparing,
+    Starting,
     ElevatedConnecting,
     Rechecking,
     Capturing,
 }
 
 impl Status {
-    /// The overlay translates these lines by their text (`overlay/win32/src/text.rs`); change
-    /// both together.
+    /// The overlay translates these lines by their text, and follows battles by the
+    /// `Preparing`, `Starting` and `Capturing` lines (`overlay/win32/src/text.rs`, `capture.rs`);
+    /// change them together.
     fn message(self) -> &'static str {
         match self {
             Self::NoGame => "Waiting for the official Windows client.",
             Self::Ambiguous => "Multiple game clients detected; not selecting one.",
             Self::Locked => "Client or data layout unsupported; waiting for a different process.",
             Self::Loading => "Waiting for a battle with operator counters.",
+            Self::Preparing => "Waiting for the next battle to start.",
+            Self::Starting => "Battle started; waiting for operator counters.",
             Self::ElevatedConnecting => "Waiting for the authorized read-only worker.",
             Self::Rechecking => "No validated frame at this tick; nothing was written.",
             Self::Capturing => "Capturing validated damage frames.",
@@ -368,17 +373,21 @@ impl Monitor {
             session.status = match message {
                 Message::Waiting => Status::Loading,
                 Message::InvalidFrame => Status::Rechecking,
-                Message::Frame(frame) => {
+                Message::Frame(frame, phase) => {
                     let empty = frame.operators.is_empty();
-                    if let Some(observation) = session.history.observe(frame) {
-                        recorder
-                            .append(session.stream_id, observation)
-                            .map_err(|error| stage("write_capture", error))?;
-                        Status::Capturing
-                    } else if empty {
-                        Status::Loading
-                    } else {
-                        Status::Capturing
+                    let recorded = match session.history.observe(frame) {
+                        Some(observation) => {
+                            recorder
+                                .append(session.stream_id, observation)
+                                .map_err(|error| stage("write_capture", error))?;
+                            true
+                        }
+                        None => false,
+                    };
+                    match phase {
+                        Phase::Preparation => Status::Preparing,
+                        Phase::Battle if empty && !recorded => Status::Starting,
+                        Phase::Battle => Status::Capturing,
                     }
                 }
                 Message::Stopped => {

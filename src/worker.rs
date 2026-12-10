@@ -3,7 +3,7 @@ use std::{io, thread, time::Duration};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    battle::{Decoder, Snapshot},
+    battle::{Decoder, Phase, Snapshot},
     record::Frame,
     windows::{self, Game, Target},
 };
@@ -12,7 +12,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Message {
-    Frame(Frame),
+    Frame(Frame, Phase),
     Waiting,
     InvalidFrame,
     Stopped,
@@ -71,7 +71,7 @@ pub(crate) fn sample(game: &Game, decoder: &mut Decoder) -> io::Result<Message> 
 fn classify(snapshot: io::Result<Snapshot>) -> io::Result<Message> {
     match snapshot {
         Ok(Snapshot::Waiting) => Ok(Message::Waiting),
-        Ok(Snapshot::Live(frame)) => Ok(Message::Frame(frame)),
+        Ok(Snapshot::Live(frame, phase)) => Ok(Message::Frame(frame, phase)),
         Err(error)
             if matches!(
                 error.kind(),

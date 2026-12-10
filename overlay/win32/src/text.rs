@@ -158,6 +158,8 @@ pub fn collector_line(line: &str) -> &str {
             "客户端或数据布局不受支持，正在等待其他进程。"
         }
         "Waiting for a battle with operator counters." => "正在等待带有干员伤害统计的战斗。",
+        "Waiting for the next battle to start." => "正在等待下一场战斗开始。",
+        "Battle started; waiting for operator counters." => "战斗已开始，正在等待干员伤害统计。",
         "Waiting for the authorized read-only worker." => "正在等待已授权的只读工作进程。",
         "No validated frame at this tick; nothing was written." => {
             "本次读取未通过校验，没有写入记录。"
