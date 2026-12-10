@@ -52,6 +52,9 @@ pub enum Error {
     OverlayLanguage {
         detail: String,
     },
+    Clipboard {
+        detail: String,
+    },
     DataDir {
         detail: String,
     },

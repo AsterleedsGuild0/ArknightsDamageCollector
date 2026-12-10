@@ -2,7 +2,7 @@
 import { mdiContentCopy, mdiPlay, mdiStop } from '@mdi/js';
 import { ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { overlayReport } from '../api';
+import { copyText, overlayReport } from '../api';
 import { errorText } from '../i18n';
 import { reportText } from '../report';
 import { useOperatorsStore } from '../stores/operators';
@@ -27,10 +27,10 @@ async function copyReport() {
   try {
     const report = await overlayReport();
     if (report === null) return;
-    await navigator.clipboard.writeText(reportText(report));
+    await copyText(reportText(report));
     copyNote.value = t('report.copied');
   } catch (cause) {
-    copyNote.value = t('report.copyFailed', { detail: errorText(cause) });
+    copyNote.value = errorText(cause);
   }
 }
 </script>

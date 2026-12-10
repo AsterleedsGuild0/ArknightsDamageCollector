@@ -69,7 +69,6 @@ const zhCN: Messages = {
   report: {
     copy: '复制排查信息',
     copied: '已复制，可粘贴给本地 AI Agent 排查。',
-    copyFailed: '无法复制：{detail}',
     title: '明日方舟伤害覆盖层：问题排查',
     ask: '请帮我查明下面这次覆盖层为什么退出。只做只读检查：不要提权，不要修改文件或文件夹的完整性标签，不要关闭沙箱，也不要改动程序文件。需要执行会改变系统的操作时，先说明原因和要执行的命令，由我决定。',
     facts: '本次启动',
@@ -108,6 +107,7 @@ const zhCN: Messages = {
     stopTimedOut: '覆盖层或采集器没有退出。',
     overlayStatus: '无法读取覆盖层状态：{detail}',
     overlayLanguage: '无法切换覆盖层语言：{detail}',
+    clipboard: '无法写入剪贴板：{detail}',
     dataDir: '无法定位数据目录：{detail}',
     readOperators: '无法读取 {path}：{detail}',
     writeOperators: '无法写入 {path}：{detail}',

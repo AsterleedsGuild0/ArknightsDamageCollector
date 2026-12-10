@@ -72,7 +72,6 @@ const en = {
   report: {
     copy: 'Copy troubleshooting info',
     copied: 'Copied. Paste it to a local AI agent to investigate.',
-    copyFailed: 'Cannot copy: {detail}',
     title: 'Arknights damage overlay: troubleshooting',
     ask: 'Please find out why the overlay below exited. Only read: do not elevate privileges, change the integrity labels of files or folders, turn off a sandbox, or change the programs. Before running anything that changes the system, tell me why and what you would run, and let me decide.',
     facts: 'This start',
@@ -112,6 +111,7 @@ const en = {
     stopTimedOut: 'The overlay or the collector did not exit.',
     overlayStatus: 'Cannot read the overlay status: {detail}',
     overlayLanguage: 'Cannot switch the overlay language: {detail}',
+    clipboard: 'Cannot copy to the clipboard: {detail}',
     dataDir: 'Cannot locate the data directory: {detail}',
     readOperators: 'Cannot read {path}: {detail}',
     writeOperators: 'Cannot write {path}: {detail}',

@@ -68,6 +68,7 @@ export type CommandError =
         | 'stopOverlay'
         | 'overlayStatus'
         | 'overlayLanguage'
+        | 'clipboard'
         | 'invalidOperators';
       detail: string;
     }
@@ -100,6 +101,8 @@ export const stopOverlay = () => invoke<void>('stop_overlay');
 export const overlayStatus = () => invoke<OverlayStatus>('overlay_status');
 /** What to troubleshoot an overlay with once it has exited; `null` while it runs. */
 export const overlayReport = () => invoke<OverlayReport | null>('overlay_report');
+/** Puts `text` on the system clipboard. */
+export const copyText = (text: string) => invoke<void>('copy_text', { text });
 /** Switches a running overlay to `language`, the one the GUI shows. */
 export const setOverlayLanguage = (language: Language) =>
   invoke<void>('set_overlay_language', { language });
