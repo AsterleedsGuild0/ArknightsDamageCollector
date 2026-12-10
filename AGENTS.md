@@ -144,7 +144,7 @@ Hard invariants:
 
 ## Testing & QA
 
-- Collector: 17 built-in `#[cfg(test)]` unit tests, run with `cargo test --locked <module>::tests`. Overlay: capture, name, option and language tests (`capture::tests`, `names::tests`, `options::tests`, `text::tests`); GUI: settings, system language, name table and Proton session tests (`settings::tests`, `locale::tests`, `operators::tests`, `launcher::proton::tests`); both run on Linux. Test names are behavior sentences, e.g. `rejects_clock_or_object_changes_during_counter_read`.
+- Collector: list the built-in unit tests with `cargo test --locked -p arknights-damage-collector -- --list`; pass a test name or module as a filter to run only matching tests. Overlay: capture, name, option and language tests (`capture::tests`, `names::tests`, `options::tests`, `text::tests`); GUI: settings, system language, name table and Proton session tests (`settings::tests`, `locale::tests`, `operators::tests`, `launcher::proton::tests`); both run on Linux. Test names are behavior sentences, e.g. `rejects_clock_or_object_changes_during_counter_read`.
 - Fixtures:
   - `battle::tests::Scene`: a sparse byte-map `Memory` where missing bytes are errors, not zeros. `Racing` mutates reads after fetching damage; `Denied` always returns `PermissionDenied`.
   - `record::tests`: uses a pid/time-named temp directory and removes it at the end.

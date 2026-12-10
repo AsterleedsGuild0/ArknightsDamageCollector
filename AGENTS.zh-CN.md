@@ -144,7 +144,7 @@ scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版
 
 ## 测试与质量检查
 
-- 采集器有 17 个 Rust 内置的 `#[cfg(test)]` 单元测试，用 `cargo test --locked <module>::tests` 按模块运行。覆盖层有记录解析、名称、参数和语言测试（`capture::tests`、`names::tests`、`options::tests`、`text::tests`），GUI 有设置、系统语言、名称表和 Proton 会话测试（`settings::tests`、`locale::tests`、`operators::tests`、`launcher::proton::tests`），两者都能在 Linux 上运行。测试名是描述行为的短句，例如 `rejects_clock_or_object_changes_during_counter_read`。
+- 采集器：用 `cargo test --locked -p arknights-damage-collector -- --list` 列出内置单元测试；传入测试名或模块名作为筛选条件，可只运行匹配的测试。覆盖层有记录解析、名称、参数和语言测试（`capture::tests`、`names::tests`、`options::tests`、`text::tests`），GUI 有设置、系统语言、名称表和 Proton 会话测试（`settings::tests`、`locale::tests`、`operators::tests`、`launcher::proton::tests`），两者都能在 Linux 上运行。测试名是描述行为的短句，例如 `rejects_clock_or_object_changes_during_counter_read`。
 - 测试夹具：
   - `battle::tests::Scene`：基于稀疏字节表的 `Memory` 实现，读取缺失字节会返回错误，而不是零。`Racing` 在读取伤害后修改后续读取结果；`Denied` 总是返回 `PermissionDenied`。
   - `record::tests`：使用以 PID 和时间命名的临时目录，测试结束时删除。

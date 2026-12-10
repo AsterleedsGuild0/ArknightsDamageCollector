@@ -15,7 +15,7 @@ cargo run --release --locked
 cargo run --release --locked -- --output-dir ./captures
 ```
 
-By default, the collector can ask for UAC consent only when its standard input, output, and error are all attached to a terminal. If any of them is redirected or unavailable, it reports access denial and exits with a nonzero status instead of prompting. Use `--no-uac` to prevent a prompt even in a terminal, including for unattended jobs that inherit terminal handles. Use `--allow-uac` to allow a prompt even without a terminal. The two options cannot be combined.
+By default, the collector can ask for UAC consent only when its standard input, output, and error are all attached to a terminal. If any of those streams is not attached to a terminal, access denial produces an error and a nonzero exit status instead of a prompt. Redirecting one stream to another does not necessarily detach it from the terminal: for example, `2>&1` in `cmd.exe` can leave standard error attached. Use `--no-uac` to prevent a prompt even in a terminal, including for unattended jobs that inherit terminal handles. Use `--allow-uac` to allow a prompt even without a terminal. The two options cannot be combined.
 
 The collector always tries with its current privileges first. It can ask Windows for consent only if it is not already elevated and opening a read-only handle to the verified official client fails at `open_read_handle` with `os error 5`. It asks at most once per run. If you cancel, the collector reports an error and exits without retrying. If you approve, only the read-only worker runs elevated; the main process still writes the JSONL.
 
