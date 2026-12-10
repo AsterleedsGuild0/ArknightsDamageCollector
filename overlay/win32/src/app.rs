@@ -7,7 +7,7 @@ use crate::{
     game::{self, Lookup},
     names,
     options::{self, Options},
-    panel::{self, Line, Panel, View},
+    panel::{self, Layer, Line, Panel, View},
     text::{self, Lang},
     wide,
 };
@@ -295,14 +295,22 @@ impl App {
         else {
             return;
         };
-        // The panel is topmost, so it only shows while the game is the active window. Under Wine,
-        // xwayland-satellite attaches a newly mapped popup to the X11 window the pointer last
-        // entered (else the last focused one), so the panel is mapped only with the pointer on
-        // the game; once mapped it stays attached until it is hidden again.
-        let client = (!self.hidden && game::is_foreground(hwnd))
+        // While the game is the active window, the panel is topmost. On Windows it also shows
+        // while another window is active and the game is still on screen, directly above the game
+        // in the Z order. Under Wine it shows only while the game is active: xwayland-satellite
+        // attaches a newly mapped popup to the X11 window the pointer last entered (else the last
+        // focused one), so the panel is mapped only with the pointer on the game; once mapped it
+        // stays attached until it is hidden again.
+        let foreground = game::is_foreground(hwnd);
+        let client = (!self.hidden && (foreground || (!self.wine && game::is_on_screen(hwnd))))
             .then(|| game::client_rect(hwnd))
             .flatten()
             .filter(|client| shown || !self.wine || game::cursor_in(client));
+        let layer = if foreground {
+            Layer::Topmost
+        } else {
+            Layer::Above(hwnd)
+        };
         let view = client.and_then(|client| {
             let scale = ((client.bottom - client.top) as f32 / 1080.0).clamp(0.75, 3.0)
                 * self.options.scale;
@@ -327,7 +335,7 @@ impl App {
         };
         let x = span(client.left, client.right, self.options.anchor.0, width);
         let y = span(client.top, client.bottom, self.options.anchor.1, height);
-        if let Err(error) = panel.show(view, x, y) {
+        if let Err(error) = panel.show(view, x, y, layer) {
             fail(&text::cannot_draw_panel(error));
         }
     }

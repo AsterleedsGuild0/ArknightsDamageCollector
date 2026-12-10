@@ -18,7 +18,8 @@ use windows_sys::Win32::{
     },
     System::LibraryLoader::GetModuleHandleW,
     UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, RegisterClassExW, SW_HIDE,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GW_HWNDPREV, GWL_EXSTYLE, GetWindow,
+        GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, RegisterClassExW, SW_HIDE,
         SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
         ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -96,12 +97,23 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     unsafe { DefWindowProcW(hwnd, msg, w, l) }
 }
 
+/// Where the panel sits in the Z order.
+#[derive(Clone, Copy)]
+pub enum Layer {
+    /// Above every normal window, while the game is the active window.
+    Topmost,
+    /// Directly above this game window, so windows in front of the game cover the panel too. An
+    /// owned window would follow the game by itself, but it would share the game's input queue.
+    Above(HWND),
+}
+
 pub struct Panel {
     hwnd: HWND,
     view: Option<View>,
     size: (i32, i32),
     at: (i32, i32),
     shown: bool,
+    topmost: bool,
 }
 
 impl Panel {
@@ -135,6 +147,7 @@ impl Panel {
             size: (0, 0),
             at: (0, 0),
             shown: false,
+            topmost: true,
         })
     }
 
@@ -147,8 +160,9 @@ impl Panel {
         self.shown
     }
 
-    /// Repaints when `view` differs from the painted one, moves the panel to `(x, y)` and shows it.
-    pub fn show(&mut self, view: Option<View>, x: i32, y: i32) -> io::Result<()> {
+    /// Repaints when `view` differs from the painted one, moves the panel to `(x, y)`, shows it
+    /// and keeps it in `layer`.
+    pub fn show(&mut self, view: Option<View>, x: i32, y: i32, layer: Layer) -> io::Result<()> {
         match view {
             Some(view) if self.view.as_ref() != Some(&view) => {
                 self.paint(&view, x, y)?;
@@ -174,23 +188,53 @@ impl Panel {
             }
             _ => {}
         }
-        if !self.shown {
+        let raise = !self.shown;
+        if raise {
             // SAFETY: `hwnd` is owned by this panel.
-            unsafe {
-                ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                SetWindowPos(
-                    self.hwnd,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            }
+            unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
             self.shown = true;
         }
+        match layer {
+            Layer::Topmost if raise || !self.topmost => {
+                self.stack(HWND_TOPMOST);
+                self.topmost = true;
+            }
+            Layer::Topmost => {}
+            Layer::Above(game) => {
+                if self.topmost {
+                    self.stack(HWND_NOTOPMOST);
+                    self.topmost = false;
+                }
+                // SAFETY: GetWindow and GetWindowLongPtrW accept any handle and only read.
+                let above = unsafe { GetWindow(game, GW_HWNDPREV) };
+                if above != self.hwnd {
+                    // Below a topmost window, or at the very top, the game is the highest normal
+                    // window, and so is the panel once at the top of the normal windows.
+                    let topmost = above.is_null()
+                        || unsafe { GetWindowLongPtrW(above, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST
+                            != 0;
+                    self.stack(if topmost { HWND_TOP } else { above });
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Moves the panel below `after` in the Z order, or to `HWND_TOP`, `HWND_TOPMOST` or
+    /// `HWND_NOTOPMOST`.
+    fn stack(&self, after: HWND) {
+        // SAFETY: `hwnd` is owned by this panel; `after` is only a position in the Z order.
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        };
     }
 
     pub fn hide(&mut self) {

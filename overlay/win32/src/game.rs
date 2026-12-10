@@ -2,8 +2,11 @@
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use windows_sys::{
     Win32::{
-        Foundation::{HWND, LPARAM, POINT, RECT},
-        Graphics::Gdi::ClientToScreen,
+        Foundation::{HWND, LPARAM, POINT, RECT, S_OK},
+        Graphics::{
+            Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+            Gdi::ClientToScreen,
+        },
         System::{
             LibraryLoader::{GetModuleHandleW, GetProcAddress},
             Threading::{
@@ -95,6 +98,23 @@ pub fn is_alive(hwnd: HWND) -> bool {
 pub fn is_foreground(hwnd: HWND) -> bool {
     // SAFETY: No arguments.
     unsafe { GetForegroundWindow() == hwnd }
+}
+
+/// Whether the window shows on the current desktop: visible and not cloaked, as a window on
+/// another virtual desktop is. Windows in front of it do not count.
+pub fn is_on_screen(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: Both calls accept any handle; `cloaked` is a valid out buffer of the size passed.
+    unsafe {
+        IsWindowVisible(hwnd) != 0
+            && (DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED as u32,
+                (&raw mut cloaked).cast(),
+                size_of::<u32>() as u32,
+            ) != S_OK
+                || cloaked == 0)
+    }
 }
 
 pub fn cursor_in(rect: &RECT) -> bool {
