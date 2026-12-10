@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 A standalone Windows x64 Rust console program. It reads only the all-target cumulative damage of the Garrison Protocol (卫戍协议) mode from the official Arknights PC client. It does not capture network traffic or produce per-hit logs. The first supported target is the battle layout of PC client `2.8.01`. Other game versions, and readings that fail validation, are not supported.
 
-**Read-only does not mean risk-free.** Reading the game process may violate the game's terms of service or trigger its protection mechanisms. The program does not modify or inject into the game, does not try to bypass protection, and does not elevate privileges by default. The collector only prevents a second instance of itself; do not run other tools that read the same game process at the same time.
+**Read-only does not mean risk-free.** Reading the game process may violate the game's terms of service or trigger its protection mechanisms. The program does not modify or inject into the game, does not try to bypass protection, and never elevates the collector itself. The collector only prevents a second instance of itself; do not run other tools that read the same game process at the same time.
 
 ## Running
 
@@ -15,24 +15,17 @@ cargo run --release --locked
 cargo run --release --locked -- --output-dir ./captures
 ```
 
-If a run with normal privileges shows `open_read_handle` and `os error 5` in the console, start a new run with `--allow-uac`:
+By default, the collector can ask for UAC consent only when its standard input, output, and error are all attached to a terminal. If any of those streams is not attached to a terminal, access denial produces an error and a nonzero exit status instead of a prompt. Redirecting one stream to another does not necessarily detach it from the terminal: for example, `2>&1` in `cmd.exe` can leave standard error attached. Use `--no-uac` to prevent a prompt even in a terminal, including for unattended jobs that inherit terminal handles. Use `--allow-uac` to allow a prompt even without a terminal. The two options cannot be combined.
 
-```powershell
-cargo run --release --locked -- --allow-uac
-```
-
-The collector still tries with the current privileges first. It asks Windows for UAC consent once, and only when opening a read-only handle to the verified official client returns error `5`. After approval, only the child process that reads damage is elevated; the main process still writes the JSONL. It does not request elevation again in any of these cases:
-
-- consent is cancelled;
-- the child's read is still denied;
-- signature verification fails;
-- writing to disk fails.
+The collector always tries with its current privileges first. It can ask Windows for consent only if it is not already elevated and opening a read-only handle to the verified official client fails at `open_read_handle` with `os error 5`. It asks at most once per run. If you cancel, the collector reports an error and exits without retrying. If you approve, only the read-only worker runs elevated; the main process still writes the JSONL.
 
 Exiting the main process disconnects the child's data channel.
 
 Records are saved to `%LOCALAPPDATA%\ArknightsDamageCollector\captures` by default. A file is created only after a valid frame with operator counters is received. Each record is flushed as soon as it is written, so readers can open a file that is still being written. If the last line is incomplete, wait for it or ignore it; never treat it as zero.
 
 ## GUI and overlay (experimental)
+
+When you start the overlay on its own, its collector runs in the background with no terminal input or output, even if you launched the overlay from a terminal. Pass `--allow-uac` to the overlay if you want the collector to be able to ask for consent.
 
 `arknights-damage-gui` is a settings window and launcher. Its Overlay page starts `arknights-damage-overlay.exe` with the saved settings; the overlay starts the collector and shows per-operator total damage and 5-second DPS in a click-through panel over the game window. The GUI always starts the collector with `--allow-uac`, so when Windows denies the read handle, for example because the game runs as administrator, the collector asks once for UAC consent to start its read-only worker. If the collector exits, for example because another collector is already running or the UAC prompt was cancelled, the overlay exits too and the GUI shows why; Start tries again. Stop, or closing the GUI, ends the overlay and the collector and returns once both are gone. If the GUI ends abnormally, Windows ends them with it; under Proton they stop when the game closes, and the next Start ends them first. Overlays and collectors started outside the GUI are never stopped. The panel shows only while the game window is active. The Settings page has three tabs: Overlay (panel scale and position), Capture (an absolute capture directory), and Operator names (below). Settings are saved as `settings.json` in the app config directory. Only one GUI runs at a time: starting it again brings the open window forward instead. Wayland compositors may refuse it the focus; the window then only asks for attention.
 

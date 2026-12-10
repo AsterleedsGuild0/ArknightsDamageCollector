@@ -29,7 +29,7 @@ Error outcomes are decided by `io::ErrorKind` and raw Win32 codes:
 |`Unsupported` from attach or sampling|`Monitor::reject()`: the PID stays `Status::Locked` until the client is gone or a different PID appears|
 |`InvalidData`, `UnexpectedEof`, Win32 `299`/`487`/`998` while sampling|`Message::InvalidFrame`, then `Status::Rechecking`; nothing is written|
 |`Snapshot::Waiting` or attach `Ok(None)`|`Status::Loading`; retry on the next tick|
-|Stage `open_read_handle` with raw Win32 `5`|The only UAC trigger, and only with `--allow-uac` when not already elevated|
+|Stage `open_read_handle` with raw Win32 `5`|The only UAC trigger: the process must not already be elevated, and the UAC policy must allow it; otherwise fatal|
 |Anything else, including UAC cancel `1223`|Fatal: `run()` returns the error and the process exits with code 1|
 
 JSONL v1 rules (`src/record.rs`, `README.md`):
@@ -59,7 +59,7 @@ cargo test --locked
 cargo test --locked battle::tests            # one module: main|battle|record|uac|windows|worker
 cargo run --locked -- --help                 # offline smoke check, does not touch the game
 cargo run --release --locked -- --output-dir ./captures   # live capture: needs explicit authorization; Ctrl+C stops
-cargo run --release --locked -- --allow-uac  # only after a plain run printed open_read_handle + os error 5
+cargo run --release --locked -- --allow-uac  # explicitly permits UAC without a terminal; same live authorization
 ```
 
 `src/main.rs` starts with `compile_error!` for every target except Windows x86-64, so even `cargo check` fails on Linux or macOS hosts; workspace commands there must name packages with `-p`.
@@ -104,7 +104,7 @@ Hard invariants:
 - **Read-only**: request no process access beyond `PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ`. No `WriteProcessMemory`, injection, or protection bypass.
 - **Identity checks**: run the publisher, PE, and handle-identity checks before opening the read handle. Never pick one of several `Arknights.exe` processes.
 - **UAC**:
-  - Opt-in only, through `--allow-uac`. The GUI passes it on every Start, so pressing Start is the opt-in.
+  - Allow by default only when stdin, stdout, and stderr are all terminals. `--allow-uac` and `--no-uac` override the default and conflict with each other. The background overlay forwards `--allow-uac` only when passed; the GUI passes it on every Start.
   - At most once per run, because `Consent` is consumed before launch.
   - Triggered only as described in the table above.
   - No silent elevation and no retry after cancel.
@@ -144,7 +144,7 @@ Hard invariants:
 
 ## Testing & QA
 
-- Collector: 17 built-in `#[cfg(test)]` unit tests, run with `cargo test --locked <module>::tests`. Overlay: capture, name, option and language tests (`capture::tests`, `names::tests`, `options::tests`, `text::tests`); GUI: settings, system language, name table and Proton session tests (`settings::tests`, `locale::tests`, `operators::tests`, `launcher::proton::tests`); both run on Linux. Test names are behavior sentences, e.g. `rejects_clock_or_object_changes_during_counter_read`.
+- Collector: list the built-in unit tests with `cargo test --locked -p arknights-damage-collector -- --list`; pass a test name or module as a filter to run only matching tests. Overlay: capture, name, option and language tests (`capture::tests`, `names::tests`, `options::tests`, `text::tests`); GUI: settings, system language, name table and Proton session tests (`settings::tests`, `locale::tests`, `operators::tests`, `launcher::proton::tests`); both run on Linux. Test names are behavior sentences, e.g. `rejects_clock_or_object_changes_during_counter_read`.
 - Fixtures:
   - `battle::tests::Scene`: a sparse byte-map `Memory` where missing bytes are errors, not zeros. `Racing` mutates reads after fetching damage; `Denied` always returns `PermissionDenied`.
   - `record::tests`: uses a pid/time-named temp directory and removes it at the end.

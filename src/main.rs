@@ -12,7 +12,7 @@ use record::{Recorder, RoundHistory};
 use std::{
     env,
     ffi::OsString,
-    io,
+    io::{self, IsTerminal},
     os::windows::io::{FromRawHandle, OwnedHandle},
     path::PathBuf,
     ptr::null,
@@ -46,9 +46,29 @@ enum Invocation {
     Help,
     Collect {
         output: Option<PathBuf>,
-        allow_uac: bool,
+        uac_policy: UacPolicy,
     },
     Worker(Vec<OsString>),
+}
+
+enum UacPolicy {
+    Terminal,
+    Allow,
+    Deny,
+}
+
+impl UacPolicy {
+    fn allows(&self, is_terminal: impl FnOnce() -> bool) -> bool {
+        match self {
+            Self::Terminal => is_terminal(),
+            Self::Allow => true,
+            Self::Deny => false,
+        }
+    }
+}
+
+fn interactive_terminal() -> bool {
+    io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal()
 }
 
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Invocation> {
@@ -68,10 +88,17 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Invocation
         return Err(invalid_argument("--help does not take other options"));
     }
     let mut output = None;
-    let mut allow_uac = false;
+    let mut uac_policy = None;
     while let Some(arg) = args.next() {
-        if arg == "--allow-uac" && !allow_uac {
-            allow_uac = true;
+        if arg == "--allow-uac" || arg == "--no-uac" {
+            if uac_policy.is_some() {
+                return Err(invalid_argument("use only one of --allow-uac and --no-uac"));
+            }
+            uac_policy = Some(if arg == "--allow-uac" {
+                UacPolicy::Allow
+            } else {
+                UacPolicy::Deny
+            });
         } else if arg == "--output-dir" && output.is_none() {
             let value = args
                 .next()
@@ -82,7 +109,10 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Invocation
             return Err(invalid_argument("unknown or repeated option; see --help"));
         }
     }
-    Ok(Invocation::Collect { output, allow_uac })
+    Ok(Invocation::Collect {
+        output,
+        uac_policy: uac_policy.unwrap_or(UacPolicy::Terminal),
+    })
 }
 
 fn invalid_argument(message: &'static str) -> io::Error {
@@ -93,10 +123,13 @@ fn run() -> io::Result<()> {
     match parse_args(env::args_os().skip(1))? {
         Invocation::Help => {
             println!(
-                "Usage: arknights-damage-collector [--output-dir <directory>] [--allow-uac]\n\n\
+                "Usage: arknights-damage-collector [--output-dir <directory>] [--allow-uac | --no-uac]\n\n\
                  Records validated {} damage frames locally. Ctrl+C stops.\n\
                  Default output: %LOCALAPPDATA%\\ArknightsDamageCollector\\captures\n\
-                 --allow-uac: ask once for an elevated read-only worker if Windows denies the game read handle.",
+                 UAC may be requested once for a read-only worker if Windows denies the verified game's read handle.\n\
+                 By default, this is allowed only when stdin, stdout and stderr are all terminals.\n\
+                 --allow-uac: allow the request even without a terminal.\n\
+                 --no-uac: never request UAC.",
                 record::LAYOUT
             );
             Ok(())
@@ -106,7 +139,7 @@ fn run() -> io::Result<()> {
                 uac::Writer::connect(&args).map_err(|error| stage("worker_connect", error))?;
             worker::serve(game_pid, |message| pipe.send(message))
         }
-        Invocation::Collect { output, allow_uac } => {
+        Invocation::Collect { output, uac_policy } => {
             let output = match output {
                 Some(output) => output,
                 None => PathBuf::from(env::var_os("LOCALAPPDATA").ok_or_else(|| {
@@ -115,7 +148,7 @@ fn run() -> io::Result<()> {
                 .join("ArknightsDamageCollector")
                 .join("captures"),
             };
-            collect(output, allow_uac)
+            collect(output, uac_policy.allows(interactive_terminal))
         }
     }
 }
@@ -386,21 +419,46 @@ mod tests {
     }
 
     #[test]
-    fn elevation_is_explicit_and_cannot_be_mistaken_for_an_output_path() {
-        assert!(matches!(
-            parse(&[]).unwrap(),
-            Invocation::Collect {
-                allow_uac: false,
-                ..
+    fn uac_defaults_to_terminal_only_and_explicit_options_override_it() {
+        for (args, non_interactive, interactive) in [
+            (&[][..], false, true),
+            (&["--allow-uac"][..], true, true),
+            (&["--no-uac"][..], false, false),
+        ] {
+            let Invocation::Collect { uac_policy, .. } = parse(args).unwrap() else {
+                panic!("expected collection for {args:?}");
+            };
+            for (is_terminal, allowed) in [(false, non_interactive), (true, interactive)] {
+                assert_eq!(uac_policy.allows(|| is_terminal), allowed, "{args:?}");
             }
-        ));
+        }
+    }
+
+    #[test]
+    fn uac_options_cannot_be_combined_repeated_or_consumed_as_paths() {
         assert!(matches!(
             parse(&["--output-dir", "captures", "--allow-uac"]).unwrap(),
-            Invocation::Collect { output: Some(path), allow_uac: true } if path == PathBuf::from("captures")
+            Invocation::Collect { output: Some(path), uac_policy: UacPolicy::Allow } if path == PathBuf::from("captures")
         ));
-        assert!(parse(&["--output-dir", "--allow-uac"]).is_err());
-        assert!(parse(&["--allow-uac", "--allow-uac"]).is_err());
-        assert!(parse(&["--help", "--allow-uac"]).is_err());
+        assert!(matches!(
+            parse(&["--no-uac", "--output-dir", "captures"]).unwrap(),
+            Invocation::Collect { output: Some(path), uac_policy: UacPolicy::Deny } if path == PathBuf::from("captures")
+        ));
+        for flag in ["--allow-uac", "--no-uac"] {
+            assert!(parse(&["--output-dir", flag]).is_err());
+            assert!(parse(&[flag, flag]).is_err());
+            assert!(parse(&["--help", flag]).is_err());
+        }
+        for args in [["--allow-uac", "--no-uac"], ["--no-uac", "--allow-uac"]] {
+            let Err(error) = parse(&args) else {
+                panic!("accepted conflicting UAC options: {args:?}");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                error.to_string(),
+                "use only one of --allow-uac and --no-uac"
+            );
+        }
     }
 
     #[test]
