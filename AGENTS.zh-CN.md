@@ -138,7 +138,7 @@ scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版
 ## 运行环境与工具
 
 - Rust 1.90+（`rust-version`）、2024 edition、Windows x64 MSVC 工具链、PowerShell 7。Cargo 命令一律加 `--locked`。
-- 采集器的依赖只有 `windows-sys` 0.61（仅在 `cfg(windows)` 下引入）、`serde`（启用 derive）、`serde_json` 和 `ctrlc`，没有开发依赖。需要新的 Win32 API 时，优先在 `Cargo.toml` 中启用 `windows-sys` 的对应特性，不要新增 crate。Tauri 及其依赖树只属于 `gui/src-tauri`；插件有 `tauri-plugin-single-instance` 2.x（在 Linux 上使用会话 D-Bus）和 `tauri-plugin-clipboard-manager` 2.x。后者只从 Rust 调用（`copy_text`），因为 WebKitGTK 的 `navigator.clipboard.writeText` 报告成功，内容却没有进入 Wayland 剪贴板。下载在 GUI 的 WebView 中进行，由它自带 TLS 和代理处理；不要引入 Rust HTTP 客户端。
+- 采集器的依赖只有 `windows-sys` 0.61（仅在 `cfg(windows)` 下引入）、`serde`（启用 derive）、`serde_json` 和 `ctrlc`，没有开发依赖。需要新的 Win32 API 时，优先在 `Cargo.toml` 中启用 `windows-sys` 的对应特性，不要新增 crate。Tauri 及其依赖树只属于 `gui/src-tauri`；插件有 `tauri-plugin-single-instance` 2.x（在 Linux 上使用会话 D-Bus）和 `tauri-plugin-clipboard-manager` 2.x。后者只从 Rust 调用（`copy_text`）：在 niri 下实测时，WebKitGTK 的 `navigator.clipboard.writeText` 返回成功，文字却没有进入剪贴板，而插件写入成功。下载在 GUI 的 WebView 中进行，由它自带 TLS 和代理处理；不要引入 Rust HTTP 客户端。
 - GUI 前端只用 Bun（不用 npm 或 pnpm），`gui/bun.lock` 已提交。ESLint 只检查正确性，格式交给 oxfmt（`bun run format`）。TypeScript 保持 6.x，因为 vue-tsc 和 typescript-eslint 需要它的 JavaScript API。`@tauri-apps/api` 和 `@tauri-apps/cli` 必须与 `tauri` crate 保持相同的次版本号，否则 Tauri CLI 拒绝构建。vue-i18n 使用 Composition API 模式，并通过 Vuetify 的 vue-i18n 适配器驱动 Vuetify 组件自带的文字。
 - 默认输出目录是 `%LOCALAPPDATA%\ArknightsDamageCollector\captures`。不要提交采集记录，也不要同时运行其他读取同一游戏进程的工具。
 

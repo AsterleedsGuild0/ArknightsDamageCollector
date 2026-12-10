@@ -183,8 +183,8 @@ fn overlay_report(session: State<'_, Session>) -> Result<Option<Report>, Error> 
     }))
 }
 
-/// Puts `text` on the system clipboard. The WebView's `navigator.clipboard.writeText` reported
-/// success on WebKitGTK without the text reaching the Wayland clipboard.
+/// Puts `text` on the system clipboard. In a live test under niri, the WebView's
+/// `navigator.clipboard.writeText` resolved on WebKitGTK, but the text never reached the clipboard.
 #[tauri::command]
 fn copy_text(app: AppHandle, text: String) -> Result<(), Error> {
     use tauri_plugin_clipboard_manager::ClipboardExt;
