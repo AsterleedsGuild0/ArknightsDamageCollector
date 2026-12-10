@@ -1,7 +1,7 @@
 //! The collector child process. The overlay joins a kill-on-close job before starting it, so the
 //! collector belongs to that job from its creation and ends with the overlay even if the overlay
 //! crashes; every capture line is already flushed when that happens.
-use crate::text;
+use crate::{capture::Phase, text};
 use std::{
     io::{self, Read},
     os::windows::{
@@ -27,6 +27,7 @@ pub struct Collector {
     stderr: Option<ChildStderr>,
     pending: Vec<u8>,
     status: String,
+    phase: Option<Phase>,
     exited: bool,
 }
 
@@ -59,6 +60,7 @@ impl Collector {
             stderr,
             pending: Vec::new(),
             status: text::starting_collector().into(),
+            phase: None,
             exited: false,
         })
     }
@@ -70,6 +72,11 @@ impl Collector {
     /// The collector's latest status line, or its exit summary.
     pub fn status(&self) -> &str {
         &self.status
+    }
+
+    /// The battle phase the collector last reported.
+    pub fn phase(&self) -> Option<Phase> {
+        self.phase
     }
 
     /// Takes in status lines without blocking. Returns true once the collector has exited;
@@ -129,6 +136,9 @@ impl Collector {
                 .to_owned();
             self.pending.drain(..=end);
             if !line.is_empty() {
+                if let Some(phase) = Phase::of(&line) {
+                    self.phase = Some(phase);
+                }
                 self.status = line;
             }
         }

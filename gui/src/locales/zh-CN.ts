@@ -38,6 +38,10 @@ const zhCN: Messages = {
     horizontal: '水平位置',
     vertical: '垂直位置',
     positionHint: '面板左上角在游戏窗口中的相对位置',
+    keep: '上一场伤害的保留时长',
+    keepHint: '从战斗结束时算起；为 0 时保留到下一场战斗开始。新战斗开始时总会清空。',
+    keepUntilNext: '直到下一场战斗',
+    keepSeconds: '{seconds} 秒',
     captureDir: '记录目录',
     captureDirPlaceholder: '采集器默认目录',
     captureDirHint:
@@ -68,6 +72,7 @@ const zhCN: Messages = {
     writeSettings: '无法写入 {path}：{detail}',
     scaleRange: '缩放必须在 0.25 到 4 之间。',
     anchorRange: '面板位置必须在 0 到 1 之间。',
+    keepRange: '战斗结束后的保留时长必须在 0 到 600 秒之间。',
     relativeCaptureDir: '记录目录必须是绝对路径。',
     operatorsUrl: '自定义数据源地址必须以 https:// 开头。',
     alreadyRunning: '覆盖层已在运行。',

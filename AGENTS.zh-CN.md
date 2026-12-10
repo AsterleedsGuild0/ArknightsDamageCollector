@@ -18,7 +18,7 @@
    4. 定位同目录下的 `GameAssembly.dll` 映像。
 
    每次新连接都会执行 `stream_id += 1` 并使用新的 `RoundHistory`。
-3. `worker::sample()` 调用 `Decoder::sample(&impl Memory, Image)`，得到 `Snapshot::{Waiting, Live(Frame)}`。`worker::classify()` 再把结果转换为 `worker::Message`。
+3. `worker::sample()` 调用 `Decoder::sample(&impl Memory, Image)`，得到 `Snapshot::{Waiting, Live(Frame, Phase)}`。`worker::classify()` 再把结果转换为 `worker::Message`。`Phase` 为 `Battle` 或 `Preparation`（含事件），读自 `BattleController.<playerSide>k__BackingField`，因为两者开始时战斗时钟都会重置。它只决定状态行（`Status::Starting`/`Capturing` 或 `Status::Preparing`），覆盖层据此跟踪战斗；它从不写入 JSONL。
 4. `Message::Frame` 先经过 `RoundHistory::observe()` 去重，结算时沿用计数，再交给 `Recorder::append()` 写入。
 5. 提权路径：`uac::Session::launch()` 用 `ShellExecuteExW("runas")` 启动同一个可执行文件，附带隐藏参数 `--uac-reader <token> <parent_pid> <game_pid>`。子进程运行 `worker::serve()`，通过命名管道发送 `Message`；主进程每次轮询最多读取 8 条。**只有主进程写文件。**
 
@@ -43,7 +43,7 @@ JSONL v1 规则（见 `src/record.rs`、`README.zh-CN.md`）：
 
 - `src/`：采集器的全部代码。单元测试位于各文件末尾的 `#[cfg(test)] mod tests`。
 - `gui/`：Tauri 2 配置 GUI（Bun、Vue 3、TypeScript、Vuetify `md3` blueprint、Pinia、vue-i18n）。`gui/src-tauri` 是 crate `arknights-damage-gui`：负责应用配置目录下的设置 JSON、应用数据目录下的干员名称表，以及覆盖层启动器（Windows 上直接启动；Linux 上启动到正在运行的游戏所在的 Wine/Proton 会话中），启动器总会传 `--allow-uac`。前端位于 `gui/src`，界面文字在 `gui/src/locales/`。
-- `overlay/`：实验性覆盖层，不参与采集器构建：`win32/`（crate `arknights-damage-overlay`：在关闭即结束的 Job Object 中以子进程启动采集器，采集器退出时覆盖层带着其退出摘要一起退出；追读其 JSONL 记录，并在游戏上绘制点击穿透的分层面板；界面文字在 `src/text.rs`，`src/names.rs` 从 `--operators` 或同目录下的 `operators.json` 读取干员名称；`cargo test` 可在任意平台运行其记录解析、名称和语言测试）、`quickshell/shell.qml`（niri 下读取 JSONL 记录的 layer-shell 覆盖层）、`win32-probe/`（测试分层窗口的独立 crate，不在 workspace 内）、`proton-run.sh`（在正在运行的游戏 Proton 会话中启动 Windows 程序）。用法见各文件开头注释。
+- `overlay/`：实验性覆盖层，不参与采集器构建：`win32/`（crate `arknights-damage-overlay`：在关闭即结束的 Job Object 中以子进程启动采集器，采集器退出时覆盖层带着其退出摘要一起退出；追读其 JSONL 记录，并在游戏上绘制点击穿透的分层面板；`src/capture.rs` 在采集器报告战斗开始时清空面板，在此之前或 `--keep` 秒内保留上一场的伤害；界面文字在 `src/text.rs`，`src/names.rs` 从 `--operators` 或同目录下的 `operators.json` 读取干员名称；`cargo test` 可在任意平台运行其记录解析、名称和语言测试）、`quickshell/shell.qml`（niri 下读取 JSONL 记录的 layer-shell 覆盖层）、`win32-probe/`（测试分层窗口的独立 crate，不在 workspace 内）、`proton-run.sh`（在正在运行的游戏 Proton 会话中启动 Windows 程序）。用法见各文件开头注释。
 - `scripts/dist-linux.sh [dir]`：构建 Linux 发布目录（Linux 版 GUI；用固定版本、校验过 SHA-256 并缓存在 `~/.cache/adc-toolchain` 的 llvm-mingw 交叉编译的 Windows 版覆盖层和采集器；`libunwind.dll`；最新的 `operators.json`），输出到 `dist/` 或 `dir`，所有步骤成功后才逐个文件用重命名替换。
 - 生成物（`target/`、`dist/`、`captures/`、`*.jsonl`）已被 Git 忽略。仓库没有 `tests/`、`docs/` 目录，也没有 CI、工具链版本锁定或 rustfmt/clippy 配置。
 
@@ -97,7 +97,7 @@ scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版
 - **测试注入点**：`battle::Memory`、`worker::serve` 的 `send` 闭包、`Consent::may_launch` 的 `is_elevated` 闭包。
 - **状态管理**：状态放在明确的枚举和小结构体里，例如 `Status`、`Source::{Local, Elevated}`、`Attached`、`Consent(bool)`、`Decoder { last, round }`、`RoundHistory { last }`。需要新状态时扩展这些类型，不要额外添加零散的布尔标志。
 - **语言**：文档成对维护：英文版 `README.md`、`AGENTS.md`，简体中文版 `README.zh-CN.md`、`AGENTS.zh-CN.md`。修改其中一份时，要在同一次改动中同步另一种语言的版本。代码、注释、CLI 帮助和控制台文本使用英文。命令、路径和代码标识保留原文。
-- **界面文字**：GUI 和覆盖层提供英文和简体中文，新增文字必须两种语言都写。GUI 文字在 `gui/src/locales/`（`en.ts` 是回退语言，`zh-CN.ts` 按它做类型检查）。GUI 命令以 `gui/src-tauri/src/error.rs` 中的 `Error` 类型拒绝，由前端翻译；只有系统自身的错误描述（`detail`）原样显示。覆盖层文字在 `overlay/win32/src/text.rs`，其 CLI 用法和参数错误仍为英文。GUI 用 `detectLocale` 从后端 `system_languages` 返回的列表检测系统语言（`locale.rs`：Windows 上为显示语言列表，Linux 上先取 `LANGUAGE`，再取 `LC_ALL`、`LC_MESSAGES` 或 `LANG`），不使用 `navigator.languages`，因为 WebKitGTK 只给出其中第一项。GUI 用 `--lang` 以自己当前显示的语言启动覆盖层，之后每次切换都在覆盖层的标准输入写一行 `lang <code>`；只有不带 `--lang` 启动的覆盖层才自行检测 Windows 显示语言（`Lang::detect`，规则相同：中文标签除 Hant 或 TW/HK/MO 外都视为简体中文，其他语言一律用英文）。采集器的输出保持英文；覆盖层在 `text.rs` 中按原文匹配并翻译采集器的固定输出（`Status::message` 和单实例错误），修改时两处要同步。干员名称是数据而不是代码：GUI 下载 MAA `battle_data.json` 的副本并用 `--operators` 传给覆盖层，或使用发布包随程序附带的 `operators.json`；名称表中没有的干员显示为代号。
+- **界面文字**：GUI 和覆盖层提供英文和简体中文，新增文字必须两种语言都写。GUI 文字在 `gui/src/locales/`（`en.ts` 是回退语言，`zh-CN.ts` 按它做类型检查）。GUI 命令以 `gui/src-tauri/src/error.rs` 中的 `Error` 类型拒绝，由前端翻译；只有系统自身的错误描述（`detail`）原样显示。覆盖层文字在 `overlay/win32/src/text.rs`，其 CLI 用法和参数错误仍为英文。GUI 用 `detectLocale` 从后端 `system_languages` 返回的列表检测系统语言（`locale.rs`：Windows 上为显示语言列表，Linux 上先取 `LANGUAGE`，再取 `LC_ALL`、`LC_MESSAGES` 或 `LANG`），不使用 `navigator.languages`，因为 WebKitGTK 只给出其中第一项。GUI 用 `--lang` 以自己当前显示的语言启动覆盖层，之后每次切换都在覆盖层的标准输入写一行 `lang <code>`；只有不带 `--lang` 启动的覆盖层才自行检测 Windows 显示语言（`Lang::detect`，规则相同：中文标签除 Hant 或 TW/HK/MO 外都视为简体中文，其他语言一律用英文）。采集器的输出保持英文；覆盖层在 `text.rs` 中按原文匹配并翻译采集器的固定输出（`Status::message` 和单实例错误），并在 `capture.rs`（`Phase::of`）中按这些原文区分战斗和备战，修改时几处要同步。干员名称是数据而不是代码：GUI 下载 MAA `battle_data.json` 的副本并用 `--operators` 传给覆盖层，或使用发布包随程序附带的 `operators.json`；名称表中没有的干员显示为代号。
 
 必须保持的约束：
 

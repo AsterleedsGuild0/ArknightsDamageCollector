@@ -113,6 +113,7 @@ pub fn main() {
     let collector = Collector::spawn(&collector_exe, &output, options.allow_uac)
         .unwrap_or_else(|error| fail(&text::cannot_start(&collector_exe, error)));
     let now = Instant::now();
+    let board = Board::new(options.keep);
     let mut app = App {
         commands: commands(),
         options,
@@ -122,7 +123,7 @@ pub fn main() {
         collector,
         tail: None,
         problem: None,
-        board: Board::default(),
+        board,
         game: None,
         scale: 0.0,
         rebuild: true,
@@ -213,6 +214,9 @@ impl App {
                 // it ended and can start again.
                 fail(self.collector.status());
             }
+            if let Some(phase) = self.collector.phase() {
+                self.board.follow(phase, now);
+            }
             if self.tail.is_none() {
                 self.problem =
                     match capture::find_capture(&self.output, self.collector.id(), self.not_before)
@@ -234,6 +238,7 @@ impl App {
                     .err()
                     .map(text::cannot_read_capture);
             }
+            self.board.expire(now);
             self.rebuild = true;
         }
         if now >= self.next_lookup {

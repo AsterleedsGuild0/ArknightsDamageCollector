@@ -9,6 +9,8 @@ use std::{
 };
 
 pub const FILE_NAME: &str = "settings.json";
+/// The longest time a battle's damage stays after it ends that the Settings page offers.
+const MAX_KEEP_SECONDS: u32 = 600;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -18,6 +20,9 @@ pub struct Settings {
     /// Panel top-left corner as fractions of the game client area.
     pub anchor_x: f32,
     pub anchor_y: f32,
+    /// Seconds a battle's damage stays on the panel after the battle ends; 0 keeps it until the
+    /// next battle starts.
+    pub keep_seconds: u32,
     /// Capture directory for the collector; empty keeps the collector default.
     pub output_dir: String,
     pub language: Language,
@@ -57,6 +62,7 @@ impl Default for Settings {
             scale: 1.0,
             anchor_x: 0.01,
             anchor_y: 0.2,
+            keep_seconds: 0,
             output_dir: String::new(),
             language: Language::System,
             auto_update_operators: true,
@@ -66,13 +72,17 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// Applies the overlay's own option limits so a saved file always launches.
+    /// Applies the overlay's own option limits so a saved file always launches; the time a
+    /// battle's damage stays is limited to what the Settings page offers.
     pub fn validate(&self) -> Result<(), Error> {
         if !(0.25..=4.0).contains(&self.scale) {
             return Err(Error::ScaleRange);
         }
         if !(0.0..=1.0).contains(&self.anchor_x) || !(0.0..=1.0).contains(&self.anchor_y) {
             return Err(Error::AnchorRange);
+        }
+        if self.keep_seconds > MAX_KEEP_SECONDS {
+            return Err(Error::KeepRange);
         }
         // Relative paths depend on the working directory, and the collector refuses values
         // that look like options, such as `--captures`.
@@ -101,6 +111,8 @@ impl Settings {
             self.scale.to_string().into(),
             "--anchor".into(),
             format!("{},{}", self.anchor_x, self.anchor_y).into(),
+            "--keep".into(),
+            self.keep_seconds.to_string().into(),
         ];
         if let Some(dir) = output_dir {
             args.extend(["--output-dir".into(), dir]);
@@ -187,6 +199,7 @@ mod tests {
             scale: 1.5,
             anchor_x: 0.5,
             anchor_y: 0.75,
+            keep_seconds: 30,
             output_dir: "/tmp/captures".into(),
             language: Language::SimplifiedChinese,
             auto_update_operators: false,
@@ -211,6 +224,14 @@ mod tests {
         assert!(
             Settings {
                 anchor_y: 1.5,
+                ..Settings::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Settings {
+                keep_seconds: MAX_KEEP_SECONDS + 1,
                 ..Settings::default()
             }
             .validate()
@@ -249,6 +270,7 @@ mod tests {
             scale: 1.5,
             anchor_x: 0.25,
             anchor_y: 0.5,
+            keep_seconds: 45,
             output_dir: "ignored".into(),
             language: Language::SimplifiedChinese,
             auto_update_operators: true,
@@ -263,6 +285,8 @@ mod tests {
             "1.5",
             "--anchor",
             "0.25,0.5",
+            "--keep",
+            "45",
             "--output-dir",
             r"Z:\tmp\captures",
             "--allow-uac",
@@ -273,6 +297,6 @@ mod tests {
         ];
         assert_eq!(args, expected.map(OsString::from));
         // Without a language, the overlay gets no `--lang` and detects the system language.
-        assert_eq!(Settings::default().overlay_args(None, None).len(), 5);
+        assert_eq!(Settings::default().overlay_args(None, None).len(), 7);
     }
 }
