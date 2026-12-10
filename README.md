@@ -10,7 +10,7 @@ A standalone Windows x64 Rust console program. It reads only the all-target cumu
 
 Requires Rust 1.90+ and the Windows x64 MSVC toolchain. Start it manually once; it waits for the game and for a battle to begin. It does not register a service, a scheduled task, or a startup entry. Press Ctrl+C to stop.
 
-The collector exits with an error if it runs below medium integrity, as it does when its folder carries a Low integrity label (`icacls <folder>` lists `Mandatory Label\Low Mandatory Level`): such a process cannot find a game started as administrator and would otherwise wait for it forever. Move the programs to another folder, or set the label back with `icacls <folder> /setintegritylevel (OI)(CI)Medium`.
+The collector exits with an error if it runs below medium integrity, because such a process cannot find a game started as administrator and would otherwise wait for it forever. Its program file may carry a Low integrity label, usually inherited from its folder (`icacls <folder>` lists `Mandatory Label\Low Mandatory Level`): move the programs to another folder, or set the label back with `icacls <folder> /setintegritylevel (OI)(CI)Medium`. Or whatever started it runs at low integrity, such as a sandbox: start it from a normal terminal or Explorer instead.
 
 ```powershell
 cargo run --release --locked

@@ -10,7 +10,7 @@
 
 需要 Rust 1.90+、Windows x64 MSVC 工具链。手动启动一次即可等待游戏及开战；不注册服务、计划任务或开机自启，按 Ctrl+C 停止。
 
-采集器以低于中等的完整性级别运行时会报错退出。程序所在文件夹带有低完整性标签时就会这样（`icacls <文件夹>` 会列出 `Mandatory Label\Low Mandatory Level`）：这样的进程看不到以管理员身份启动的游戏，否则只会一直等待。请把程序移到其他文件夹，或用 `icacls <文件夹> /setintegritylevel (OI)(CI)Medium` 改回中等完整性。
+采集器以低于中等的完整性级别运行时会报错退出，因为这样的进程看不到以管理员身份启动的游戏，否则只会一直等待。原因可能是程序文件带有 Low 完整性标签，通常继承自所在文件夹（`icacls <文件夹>` 会列出 `Mandatory Label\Low Mandatory Level`）：请把程序移到其他文件夹，或用 `icacls <文件夹> /setintegritylevel (OI)(CI)Medium` 改回中等完整性；也可能是启动它的环境本身以低完整性运行（例如沙箱）：请改从普通终端或资源管理器启动。
 
 ```powershell
 cargo run --release --locked

@@ -162,7 +162,7 @@ fn collect(output: PathBuf, allow_uac: bool) -> io::Result<()> {
         // The overlay translates this message by its text (`overlay/win32/src/text.rs`).
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "check_integrity: running below medium integrity, which hides a game started as administrator; move the programs to a folder without a low integrity label",
+            "check_integrity: this process runs below medium integrity, so capture did not start; its program file may carry a Low integrity label inherited from its folder, or whatever started it may run restricted",
         ));
     }
     let _instance = single_instance().map_err(|error| stage("single_instance", error))?;

@@ -93,9 +93,10 @@ pub(crate) fn is_elevated() -> io::Result<bool> {
     Ok(elevation.TokenIsElevated != 0)
 }
 
-/// Whether this process runs below medium integrity, as it does when started from a folder with
-/// a Low integrity label. Such a process cannot list processes of higher integrity, so it would
-/// never find a game started as administrator.
+/// Whether this process runs below medium integrity: its program file carries a Low integrity
+/// label, usually inherited from its folder, or whatever started it runs at low integrity. Such a
+/// process cannot list processes of higher integrity, so it would never find a game started as
+/// administrator.
 pub(crate) fn below_medium_integrity() -> io::Result<bool> {
     let mut token = null_mut();
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
