@@ -15,6 +15,7 @@ pub(crate) struct OperatorDamage {
     pub arts: f64,
     pub true_damage: f64,
     pub elemental: f64,
+    pub healing: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -24,6 +25,29 @@ pub(crate) struct Frame {
     pub game_seconds: f64,
     pub ended: bool,
     pub operators: BTreeMap<String, OperatorDamage>,
+    /// Where this player's operators stand; only during battles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<Board>,
+}
+
+/// The battle map and the tiles this player's deployed operators stand on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Board {
+    /// The game's level path, such as `Activities/ACT3AUTOCHESS/level_act3autochess_m01`.
+    pub level: String,
+    pub width: u32,
+    pub height: u32,
+    pub units: Vec<UnitTile>,
+}
+
+/// A deployed operator's tile: `col` from the left and `row` from the top of the map, and the
+/// tile's height type (0 ground, 1 high ground).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct UnitTile {
+    pub key: String,
+    pub col: u32,
+    pub row: u32,
+    pub height: u32,
 }
 
 pub(crate) struct Observation {
@@ -120,7 +144,7 @@ impl Recorder {
         serde_json::to_writer(
             &mut *sink,
             &Entry {
-                schema_version: 1,
+                schema_version: 2,
                 source_layout: LAYOUT,
                 capture_id: &self.id,
                 stream_id,
@@ -150,9 +174,21 @@ mod tests {
                     arts: 0.25,
                     true_damage: 0.0,
                     elemental: 4.5,
+                    healing: 17.25,
                 },
             )]
             .into(),
+            board: Some(Board {
+                level: "Activities/ACT3AUTOCHESS/level_act3autochess_m01".into(),
+                width: 55,
+                height: 36,
+                units: vec![UnitTile {
+                    key: "char_test".into(),
+                    col: 4,
+                    row: 30,
+                    height: 0,
+                }],
+            }),
         }
     }
 
@@ -194,7 +230,7 @@ mod tests {
         );
 
         let mut corrected = final_frame;
-        corrected.operators.get_mut("char_test").unwrap().physical = 28.0;
+        corrected.operators.get_mut("char_test").unwrap().healing = 28.0;
         assert_eq!(
             history.observe(corrected.clone()).map(|item| &item.frame),
             Some(&corrected)
@@ -236,7 +272,9 @@ mod tests {
         let mut lines = text.lines();
         for (expected, carried) in [(first, false), (last, true)] {
             let value: serde_json::Value = serde_json::from_str(lines.next().unwrap())?;
-            assert_eq!(value["schema_version"], 1);
+            assert_eq!(value["schema_version"], 2);
+            assert_eq!(value["operators"]["char_test"]["healing"], 17.25);
+            assert_eq!(value["board"]["units"][0]["row"], 30);
             assert_eq!(value["stream_id"], 8);
             assert_eq!(value["capture_id"], recorder.id);
             assert_eq!(value["counters_carried_forward"], carried);

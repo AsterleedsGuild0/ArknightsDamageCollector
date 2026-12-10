@@ -1,0 +1,474 @@
+//! What the overlay shows and how: one JSON object, sent by the GUI as `config <json>` on standard
+//! input or read from `--config <file>`. Every field is optional: a partial object is merged over
+//! the defaults below, and numbers are clamped to what the overlay can draw. The GUI mirrors these
+//! defaults (`gui/src/overlayConfig.ts`); change both together.
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+/// A widget, by its key in the configuration and in `layout` messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WidgetId {
+    Meter,
+    Status,
+    Curve,
+}
+
+impl WidgetId {
+    /// The widgets the user places; the operator labels follow the operators instead.
+    pub const PLACED: [Self; 3] = [Self::Meter, Self::Status, Self::Curve];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Meter => "meter",
+            Self::Status => "status",
+            Self::Curve => "curve",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Rgba {
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b, a: 255 }
+    }
+
+    /// `#RRGGBB` or `#RRGGBBAA`.
+    pub fn parse(text: &str) -> Option<Self> {
+        let hex = text.trim().strip_prefix('#')?;
+        if !matches!(hex.len(), 6 | 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let byte = |at: usize| u8::from_str_radix(&hex[at..at + 2], 16).ok();
+        Some(Self {
+            r: byte(0)?,
+            g: byte(2)?,
+            b: byte(4)?,
+            a: if hex.len() == 8 { byte(6)? } else { 255 },
+        })
+    }
+
+    /// `text` as a color, or `fallback` when it is not one.
+    pub fn or(text: &str, fallback: Self) -> Self {
+        Self::parse(text).unwrap_or(fallback)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextStyle {
+    /// A font face; empty for the language's default face.
+    pub font: String,
+    /// Pixels at scale 1, that is, on a 1080-pixel-high game.
+    pub size: f32,
+    pub bold: bool,
+    pub color: String,
+}
+
+impl TextStyle {
+    fn new(size: f32, bold: bool, color: &str) -> Self {
+        Self {
+            font: String::new(),
+            size,
+            bold,
+            color: color.into(),
+        }
+    }
+
+    fn clamp(&mut self) {
+        self.size = self.size.clamp(8.0, 72.0);
+    }
+}
+
+/// Settings every placed widget has.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Common {
+    pub enabled: bool,
+    /// The widget's top-left corner as fractions of the game client area.
+    pub x: f32,
+    pub y: f32,
+    /// Multiplied with the scale derived from the game height.
+    pub scale: f32,
+    pub opacity: f32,
+    pub background: String,
+}
+
+impl Common {
+    fn new(enabled: bool, x: f32, y: f32) -> Self {
+        Self {
+            enabled,
+            x,
+            y,
+            scale: 1.0,
+            opacity: 1.0,
+            background: BACKGROUND.into(),
+        }
+    }
+
+    fn clamp(&mut self) {
+        self.x = finite(self.x, 0.0).clamp(0.0, 1.0);
+        self.y = finite(self.y, 0.0).clamp(0.0, 1.0);
+        self.scale = finite(self.scale, 1.0).clamp(SCALE.0, SCALE.1);
+        self.opacity = finite(self.opacity, 1.0).clamp(0.1, 1.0);
+    }
+}
+
+pub const SCALE: (f32, f32) = (0.25, 4.0);
+const BACKGROUND: &str = "#101418C8";
+const ACCENT: &str = "#00E676";
+const TEXT: &str = "#ECEEF0";
+const DIM: &str = "#A0A6AC";
+
+fn finite(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() { value } else { fallback }
+}
+
+/// Which numbers a list shows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Columns {
+    pub damage: bool,
+    pub dps: bool,
+    pub hps: bool,
+    pub share: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Meter {
+    #[serde(flatten)]
+    pub common: Common,
+    pub title: TextStyle,
+    pub name: TextStyle,
+    pub value: TextStyle,
+    pub bar_color: String,
+    pub columns: Columns,
+    pub max_rows: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    #[serde(flatten)]
+    pub common: Common,
+    pub text: TextStyle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Metric {
+    /// Damage per second over the last few seconds.
+    Dps,
+    /// Healing per second over the last few seconds.
+    Hps,
+    /// Cumulative damage.
+    Damage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Series {
+    /// One line per operator, the highest damage first.
+    Operators,
+    /// One line for all operators together.
+    Total,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Curve {
+    #[serde(flatten)]
+    pub common: Common,
+    pub title: TextStyle,
+    pub axis: TextStyle,
+    pub metric: Metric,
+    pub series: Series,
+    /// Game seconds the plot spans.
+    pub window_seconds: u32,
+    /// The plot area in pixels at scale 1.
+    pub width: u32,
+    pub height: u32,
+    pub line_width: f32,
+    pub palette: Vec<String>,
+}
+
+/// Labels over each operator on the board.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Heads {
+    pub enabled: bool,
+    pub scale: f32,
+    pub opacity: f32,
+    pub background: String,
+    pub text: TextStyle,
+    /// Pixels at scale 1 the label is raised above its default place over the operator.
+    pub offset_y: f32,
+    pub fields: Columns,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Widgets {
+    pub meter: Meter,
+    pub status: Status,
+    pub curve: Curve,
+    pub heads: Heads,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Config {
+    /// Seconds a finished battle's damage stays; 0 keeps it until the next battle starts.
+    pub keep_seconds: u32,
+    pub widgets: Widgets,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            keep_seconds: 0,
+            widgets: Widgets {
+                meter: Meter {
+                    common: Common::new(true, 0.01, 0.2),
+                    title: TextStyle::new(15.0, true, ACCENT),
+                    name: TextStyle::new(16.0, false, TEXT),
+                    value: TextStyle::new(16.0, false, TEXT),
+                    bar_color: "#26486E".into(),
+                    columns: Columns {
+                        damage: true,
+                        dps: true,
+                        hps: false,
+                        share: true,
+                    },
+                    max_rows: 12,
+                },
+                status: Status {
+                    common: Common::new(true, 0.01, 0.16),
+                    text: TextStyle::new(13.0, false, DIM),
+                },
+                curve: Curve {
+                    common: Common::new(false, 0.7, 0.05),
+                    title: TextStyle::new(14.0, true, ACCENT),
+                    axis: TextStyle::new(11.0, false, DIM),
+                    metric: Metric::Dps,
+                    series: Series::Operators,
+                    window_seconds: 60,
+                    width: 360,
+                    height: 160,
+                    line_width: 2.0,
+                    palette: [
+                        "#F24891", "#50C5B7", "#49CFF5", "#FF8040", "#FFA74F", "#9534EB",
+                        "#7CB342", "#FFD54F",
+                    ]
+                    .map(String::from)
+                    .to_vec(),
+                },
+                heads: Heads {
+                    enabled: false,
+                    scale: 1.0,
+                    opacity: 1.0,
+                    background: "#101418A0".into(),
+                    text: TextStyle::new(13.0, true, TEXT),
+                    offset_y: 0.0,
+                    fields: Columns {
+                        damage: true,
+                        dps: true,
+                        hps: false,
+                        share: false,
+                    },
+                },
+            },
+        }
+    }
+}
+
+impl Config {
+    /// `value` merged over the defaults, clamped. Fails only for a value of the wrong type, such
+    /// as text where a number belongs.
+    pub fn from_value(value: Value) -> Result<Self, String> {
+        let mut merged = serde_json::to_value(Self::default()).expect("defaults serialize");
+        merge(&mut merged, value);
+        let mut config: Self = serde_json::from_value(merged).map_err(|error| error.to_string())?;
+        config.clamp();
+        Ok(config)
+    }
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let value: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+        if !value.is_object() {
+            return Err("the configuration must be a JSON object".into());
+        }
+        Self::from_value(value)
+    }
+
+    fn clamp(&mut self) {
+        self.keep_seconds = self.keep_seconds.min(3600);
+        let w = &mut self.widgets;
+        for (common, texts) in [
+            (
+                &mut w.meter.common,
+                vec![&mut w.meter.title, &mut w.meter.name, &mut w.meter.value],
+            ),
+            (&mut w.status.common, vec![&mut w.status.text]),
+            (
+                &mut w.curve.common,
+                vec![&mut w.curve.title, &mut w.curve.axis],
+            ),
+        ] {
+            common.clamp();
+            for text in texts {
+                text.clamp();
+            }
+        }
+        w.meter.max_rows = w.meter.max_rows.clamp(1, 32);
+        let curve = &mut w.curve;
+        curve.window_seconds = curve.window_seconds.clamp(10, 600);
+        curve.width = curve.width.clamp(120, 1200);
+        curve.height = curve.height.clamp(60, 800);
+        curve.line_width = finite(curve.line_width, 2.0).clamp(1.0, 6.0);
+        if curve.palette.is_empty() {
+            curve.palette = Self::default().widgets.curve.palette;
+        }
+        let heads = &mut w.heads;
+        heads.scale = finite(heads.scale, 1.0).clamp(SCALE.0, SCALE.1);
+        heads.opacity = finite(heads.opacity, 1.0).clamp(0.1, 1.0);
+        heads.offset_y = finite(heads.offset_y, 0.0).clamp(-300.0, 300.0);
+        heads.text.clamp();
+    }
+
+    /// The settings shared by a placed widget.
+    pub fn common(&self, id: WidgetId) -> &Common {
+        let w = &self.widgets;
+        match id {
+            WidgetId::Meter => &w.meter.common,
+            WidgetId::Status => &w.status.common,
+            WidgetId::Curve => &w.curve.common,
+        }
+    }
+
+    pub fn common_mut(&mut self, id: WidgetId) -> &mut Common {
+        let w = &mut self.widgets;
+        match id {
+            WidgetId::Meter => &mut w.meter.common,
+            WidgetId::Status => &mut w.status.common,
+            WidgetId::Curve => &mut w.curve.common,
+        }
+    }
+
+    /// The `layout` message reporting a widget the user moved or scaled.
+    pub fn layout_message(&self, id: WidgetId) -> String {
+        let common = self.common(id);
+        let mut widget = Map::new();
+        widget.insert("x".into(), round(common.x).into());
+        widget.insert("y".into(), round(common.y).into());
+        widget.insert("scale".into(), round(common.scale).into());
+        let mut layout = Map::new();
+        layout.insert(id.key().into(), Value::Object(widget));
+        format!("layout {}", Value::Object(layout))
+    }
+}
+
+/// Four decimals: a 4K game's pixel is 1/2160 of its height.
+fn round(value: f32) -> f64 {
+    (f64::from(value) * 10_000.0).round() / 10_000.0
+}
+
+/// Objects merge key by key; anything else replaces.
+fn merge(base: &mut Value, patch: Value) {
+    match (base, patch) {
+        (Value::Object(base), Value::Object(patch)) => {
+            for (key, value) in patch {
+                match base.get_mut(&key) {
+                    Some(slot) => merge(slot, value),
+                    None => {
+                        base.insert(key, value);
+                    }
+                }
+            }
+        }
+        (slot, patch) => *slot = patch,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_partial_object_keeps_each_widgets_own_defaults() {
+        let config = Config::parse(
+            r##"{"keepSeconds":30,"widgets":{"meter":{"x":0.5,"title":{"size":20}},"curve":{"enabled":true}}}"##,
+        )
+        .unwrap();
+        let defaults = Config::default();
+        assert_eq!(config.keep_seconds, 30);
+        assert_eq!(config.widgets.meter.common.x, 0.5);
+        assert_eq!(
+            config.widgets.meter.common.y,
+            defaults.widgets.meter.common.y
+        );
+        assert_eq!(config.widgets.meter.title.size, 20.0);
+        assert!(config.widgets.meter.title.bold);
+        assert!(config.widgets.curve.common.enabled);
+        // The curve keeps its own position, not the meter's.
+        assert_eq!(
+            config.widgets.curve.common.x,
+            defaults.widgets.curve.common.x
+        );
+        assert_eq!(config.widgets.status, defaults.widgets.status);
+    }
+
+    #[test]
+    fn out_of_range_numbers_are_clamped_and_wrong_types_rejected() {
+        let config = Config::parse(
+            r#"{"keepSeconds":99999,"widgets":{"meter":{"x":-1,"y":7,"scale":10,"opacity":0,"maxRows":0,"value":{"size":500}},"curve":{"palette":[],"windowSeconds":1}}}"#,
+        )
+        .unwrap();
+        let meter = &config.widgets.meter;
+        assert_eq!(config.keep_seconds, 3600);
+        assert_eq!((meter.common.x, meter.common.y), (0.0, 1.0));
+        assert_eq!((meter.common.scale, meter.common.opacity), (4.0, 0.1));
+        assert_eq!((meter.max_rows, meter.value.size), (1, 72.0));
+        assert_eq!(config.widgets.curve.window_seconds, 10);
+        assert_eq!(config.widgets.curve.palette.len(), 8);
+        assert!(Config::parse(r#"{"widgets":{"meter":{"x":"left"}}}"#).is_err());
+        assert!(Config::parse(r#"{"widgets":{"curve":{"metric":"fps"}}}"#).is_err());
+        assert!(Config::parse("[]").is_err());
+    }
+
+    #[test]
+    fn colors_take_six_or_eight_hex_digits() {
+        assert_eq!(Rgba::parse("#102030"), Some(Rgba::rgb(16, 32, 48)));
+        assert_eq!(
+            Rgba::parse("#102030C8"),
+            Some(Rgba {
+                r: 16,
+                g: 32,
+                b: 48,
+                a: 200
+            })
+        );
+        assert_eq!(Rgba::parse("102030"), None);
+        assert_eq!(Rgba::parse("#1020"), None);
+        assert_eq!(Rgba::parse("#10203G"), None);
+        assert_eq!(Rgba::or("red", Rgba::rgb(1, 2, 3)), Rgba::rgb(1, 2, 3));
+    }
+
+    #[test]
+    fn layout_messages_name_the_widget_and_its_place() {
+        let mut config = Config::default();
+        let curve = config.common_mut(WidgetId::Curve);
+        (curve.x, curve.y, curve.scale) = (0.123456, 0.5, 1.25);
+        assert_eq!(
+            config.layout_message(WidgetId::Curve),
+            r#"layout {"curve":{"scale":1.25,"x":0.1235,"y":0.5}}"#
+        );
+    }
+}

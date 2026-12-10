@@ -1,6 +1,9 @@
-//! What the overlay shows the user (the panel, the tray menu, and the messages it exits with) in
-//! English or Simplified Chinese. Command-line usage and option errors stay English.
-use crate::names::Names;
+//! What the overlay shows the user (the widgets, the tray menu, and the messages it exits with)
+//! in English or Simplified Chinese. Command-line usage and option errors stay English.
+use crate::{
+    config::{Metric, WidgetId},
+    names::Names,
+};
 use std::{
     fmt::Display,
     path::Path,
@@ -131,6 +134,43 @@ pub fn per_second(value: &str) -> String {
     text!(format!("{value}/s"), format!("{value}/秒"))
 }
 
+pub fn share() -> &'static str {
+    text!("Share", "占比")
+}
+
+/// The curve of all operators together.
+pub fn total() -> &'static str {
+    text!("Total", "合计")
+}
+
+pub fn metric(metric: Metric) -> &'static str {
+    match metric {
+        Metric::Dps => "DPS",
+        Metric::Hps => "HPS",
+        Metric::Damage => damage(),
+    }
+}
+
+pub fn seconds(seconds: u32) -> String {
+    text!(format!("{seconds} s"), format!("{seconds} 秒"))
+}
+
+/// A widget's name, shown on it in edit mode; the GUI names it the same.
+pub fn widget(id: WidgetId) -> &'static str {
+    match id {
+        WidgetId::Meter => text!("Damage meter", "伤害统计"),
+        WidgetId::Status => text!("Status", "状态"),
+        WidgetId::Curve => text!("Chart", "曲线图"),
+    }
+}
+
+pub fn invalid_config(error: impl Display) -> String {
+    text!(
+        format!("Invalid overlay configuration: {error}"),
+        format!("覆盖层配置无效：{error}"),
+    )
+}
+
 pub fn starting_collector() -> &'static str {
     text!("Starting the collector.", "正在启动采集器。")
 }
@@ -245,24 +285,24 @@ pub fn no_local_app_data() -> &'static str {
     )
 }
 
-pub fn cannot_register_panel(error: impl Display) -> String {
+pub fn cannot_register_widgets(error: impl Display) -> String {
     text!(
-        format!("Cannot register the panel: {error}"),
-        format!("无法注册面板：{error}"),
+        format!("Cannot register the widget windows: {error}"),
+        format!("无法注册组件窗口：{error}"),
     )
 }
 
-pub fn cannot_create_panel(error: impl Display) -> String {
+pub fn cannot_create_widget(error: impl Display) -> String {
     text!(
-        format!("Cannot create the panel: {error}"),
-        format!("无法创建面板：{error}"),
+        format!("Cannot create a widget window: {error}"),
+        format!("无法创建组件窗口：{error}"),
     )
 }
 
-pub fn cannot_draw_panel(error: impl Display) -> String {
+pub fn cannot_draw_widget(error: impl Display) -> String {
     text!(
-        format!("Cannot draw the panel: {error}"),
-        format!("无法绘制面板：{error}"),
+        format!("Cannot draw a widget: {error}"),
+        format!("无法绘制组件：{error}"),
     )
 }
 

@@ -1,7 +1,10 @@
+import { listen } from '@tauri-apps/api/event';
 import { createPinia } from 'pinia';
 import { createApp } from 'vue';
 import App from './App.vue';
+import type { CommandError } from './api';
 import { i18n, loadSystemLanguages } from './i18n';
+import type { Layout } from './overlayConfig';
 import { vuetify } from './plugins/vuetify';
 import { useSettingsStore } from './stores/settings';
 
@@ -9,5 +12,14 @@ const pinia = createPinia();
 const app = createApp(App).use(pinia).use(i18n).use(vuetify);
 // Load the system and saved languages before the first render, so the window never shows another.
 await loadSystemLanguages();
-await useSettingsStore(pinia).load();
+const settings = useSettingsStore(pinia);
+app.onUnmount(
+  await listen<Layout>('overlay-layout', ({ payload }) => settings.applyLayout(payload)),
+);
+app.onUnmount(
+  await listen<CommandError>('overlay-layout-error', ({ payload }) =>
+    settings.layoutError(payload),
+  ),
+);
+await settings.load();
 app.mount('#app');

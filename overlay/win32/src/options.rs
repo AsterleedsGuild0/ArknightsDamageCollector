@@ -1,38 +1,37 @@
-use crate::text::Lang;
-use std::{ffi::OsString, path::PathBuf, time::Duration};
+use crate::{config::Config, text::Lang};
+use std::{ffi::OsString, path::PathBuf};
 
 pub const USAGE: &str = "Usage: arknights-damage-overlay [--collector <exe>] [--output-dir <directory>] [--allow-uac]\n\
-    [--scale <factor>] [--anchor <x>,<y>] [--keep <seconds>] [--lang <en|zh-CN>] [--operators <file>]\n\n\
+    [--config <file>] [--lang <en|zh-CN>] [--operators <file>]\n\n\
     Starts arknights-damage-collector (default: next to this program) and shows per-operator\n\
-    damage over the game window. On Windows, use the tray icon to hide the panel or exit; the\n\
-    overlay also exits a few seconds after the game closes. Under Wine/Proton there is no tray,\n\
-    and the overlay exits if the game window does not appear within a minute. The panel shows\n\
-    while the game window is active; under Wine/Proton it appears once the pointer is over\n\
-    the game. The panel clears when a battle starts.\n\n\
+    damage in widgets over the game window. On Windows, use the tray icon to hide the widgets or\n\
+    exit; the overlay also exits a few seconds after the game closes. Under Wine/Proton there is\n\
+    no tray, and the overlay exits if the game window does not appear within a minute. The\n\
+    widgets show while the game window is active; under Wine/Proton they appear once the pointer\n\
+    is over the game. They clear when a battle starts.\n\n\
     --output-dir: capture directory passed to the collector\n\
     (default: %LOCALAPPDATA%\\ArknightsDamageCollector\\captures).\n\
     --allow-uac: allows the collector to ask once for UAC if Windows denies its read handle.\n\
     The overlay starts the collector in the background without terminal I/O, so it will not\n\
     ask unless this option is passed. The GUI passes it automatically.\n\
-    --scale: size multiplier on top of the game-height based scale (0.25 to 4).\n\
-    --anchor: panel top-left corner as fractions of the game client area (default 0.01,0.2).\n\
-    --keep: seconds a battle's damage stays on the panel after the battle ends (0 to 3600;\n\
-    default 0 keeps it until the next battle starts).\n\
-    --lang: language of the panel, tray menu and messages (default: the Windows display\n\
+    --config: a JSON file with the widgets' configuration, the object the GUI saves as\n\
+    `overlay` in its settings; missing fields take their defaults.\n\
+    --lang: language of the widgets, tray menu and messages (default: the Windows display\n\
     language if it is Simplified Chinese, else English).\n\
     --operators: operator names, a copy of MAA's battle_data.json. Without it, or if it cannot\n\
     be read, operators.json next to this program; without that, operators show their codenames.\n\n\
-    Standard input takes commands, one per line: `lang <en|zh-CN>` switches the language.";
+    Standard input takes commands, one per line: `lang <en|zh-CN>` switches the language,\n\
+    `config <json>` replaces the configuration, and `edit on` or `edit off` switches edit mode,\n\
+    in which every enabled widget shows, moves with the mouse and scales with the wheel. Each\n\
+    move or scale is reported on standard output as `layout {\"<widget>\":{\"x\":..,\"y\":..,\"scale\":..}}`.";
 
 #[derive(Debug)]
 pub struct Options {
     pub collector: Option<PathBuf>,
     pub output: Option<PathBuf>,
     pub allow_uac: bool,
-    pub scale: f32,
-    pub anchor: (f32, f32),
-    /// How long a battle's damage stays after the battle ends; `None` until the next one starts.
-    pub keep: Option<Duration>,
+    /// `None` uses the defaults until the GUI sends a configuration.
+    pub config: Option<PathBuf>,
     /// `None` follows the Windows display language.
     pub lang: Option<Lang>,
     /// `None` reads `operators.json` next to this program, if it exists.
@@ -45,9 +44,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
         collector: None,
         output: None,
         allow_uac: false,
-        scale: 1.0,
-        anchor: (0.01, 0.2),
-        keep: None,
+        config: None,
         lang: None,
         operators: None,
     };
@@ -63,28 +60,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
             Some("--allow-uac") => options.allow_uac = true,
             Some("--collector") => options.collector = Some(value()?.into()),
             Some("--output-dir") => options.output = Some(value()?.into()),
+            Some("--config") => options.config = Some(value()?.into()),
             Some("--operators") => options.operators = Some(value()?.into()),
-            Some("--scale") => {
-                options.scale = value()?
-                    .to_str()
-                    .and_then(|text| text.parse().ok())
-                    .filter(|scale| (0.25..=4.0).contains(scale))
-                    .ok_or("--scale takes a number from 0.25 to 4")?
-            }
-            Some("--anchor") => {
-                options.anchor = value()?
-                    .to_str()
-                    .and_then(anchor)
-                    .ok_or("--anchor takes <x>,<y> fractions from 0 to 1")?
-            }
-            Some("--keep") => {
-                let seconds = value()?
-                    .to_str()
-                    .and_then(|text| text.parse::<u64>().ok())
-                    .filter(|seconds| *seconds <= 3600)
-                    .ok_or("--keep takes whole seconds from 0 to 3600")?;
-                options.keep = (seconds > 0).then(|| Duration::from_secs(seconds));
-            }
             Some("--lang") => {
                 options.lang = Some(
                     value()?
@@ -99,16 +76,27 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
     Ok(Some(options))
 }
 
-fn anchor(text: &str) -> Option<(f32, f32)> {
-    let (x, y) = text.split_once(',')?;
-    let unit = |part: &str| part.trim().parse().ok().filter(|v| (0.0..=1.0).contains(v));
-    Some((unit(x)?, unit(y)?))
+/// A command on standard input; the GUI sends them while the overlay runs.
+#[derive(Debug, PartialEq)]
+pub enum Command {
+    Lang(Lang),
+    Config(Box<Config>),
+    Edit(bool),
 }
 
-/// The language a standard input line switches to: `lang <en|zh-CN>`. Other lines are ignored.
-pub fn lang_command(line: &str) -> Option<Lang> {
-    match line.trim().split_once(' ')? {
-        ("lang", code) => Lang::from_code(code.trim()),
+/// The command a standard input line holds: `None` for lines that are not commands, an error for
+/// a configuration that does not parse.
+pub fn command(line: &str) -> Option<Result<Command, String>> {
+    let (name, argument) = line.trim().split_once(' ')?;
+    let argument = argument.trim();
+    match name {
+        "lang" => Lang::from_code(argument).map(|lang| Ok(Command::Lang(lang))),
+        "config" => Some(Config::parse(argument).map(|config| Command::Config(Box::new(config)))),
+        "edit" => match argument {
+            "on" => Some(Ok(Command::Edit(true))),
+            "off" => Some(Ok(Command::Edit(false))),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -118,23 +106,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_language_commands_and_ignores_other_lines() {
-        assert_eq!(lang_command("lang zh-CN\n"), Some(Lang::SimplifiedChinese));
-        assert_eq!(lang_command("lang en"), Some(Lang::English));
-        assert_eq!(lang_command("lang fr"), None);
-        assert_eq!(lang_command("lang"), None);
-        assert_eq!(lang_command("scale 2"), None);
-        assert_eq!(lang_command(""), None);
+    fn reads_commands_and_ignores_other_lines() {
+        let lang = |line| match command(line) {
+            Some(Ok(Command::Lang(lang))) => Some(lang),
+            _ => None,
+        };
+        assert_eq!(lang("lang zh-CN\n"), Some(Lang::SimplifiedChinese));
+        assert_eq!(lang("lang en"), Some(Lang::English));
+        assert!(command("lang fr").is_none());
+        assert!(command("lang").is_none());
+        assert!(command("scale 2").is_none());
+        assert!(command("").is_none());
+        assert_eq!(command("edit on\r\n"), Some(Ok(Command::Edit(true))));
+        assert_eq!(command("edit off"), Some(Ok(Command::Edit(false))));
+        assert!(command("edit maybe").is_none());
     }
 
     #[test]
-    fn keep_zero_lasts_until_the_next_battle() {
-        let keep = |value: &str| {
-            parse(["--keep", value].map(OsString::from)).map(|options| options.unwrap().keep)
+    fn a_config_command_carries_the_whole_configuration() {
+        let Some(Ok(Command::Config(config))) =
+            command(r#"config {"keepSeconds":5,"widgets":{"status":{"enabled":false}}}"#)
+        else {
+            panic!("not a configuration");
         };
-        assert_eq!(keep("30"), Ok(Some(Duration::from_secs(30))));
-        assert_eq!(keep("0"), Ok(None));
-        assert!(keep("3601").is_err());
-        assert!(keep("2.5").is_err());
+        assert_eq!(config.keep_seconds, 5);
+        assert!(!config.widgets.status.common.enabled);
+        assert!(config.widgets.meter.common.enabled);
+        assert!(matches!(command("config {"), Some(Err(_))));
     }
 }

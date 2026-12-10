@@ -21,9 +21,6 @@ pub enum Error {
         path: String,
         detail: String,
     },
-    ScaleRange,
-    AnchorRange,
-    KeepRange,
     RelativeCaptureDir,
     OperatorsUrl,
     AlreadyRunning,
@@ -50,6 +47,12 @@ pub enum Error {
         detail: String,
     },
     OverlayLanguage {
+        detail: String,
+    },
+    OverlayConfig {
+        detail: String,
+    },
+    OverlayEdit {
         detail: String,
     },
     DataDir {

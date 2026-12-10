@@ -2,13 +2,13 @@
 
 ## 项目概览
 
-`arknights-damage-collector` 是一个 Windows x64 Rust 命令行程序。它以只读方式读取《明日方舟》官方 PC 客户端卫戍协议模式（`AutoChessGameMode`）中每名干员的累计伤害，把通过校验的快照追加写入本地 JSONL。只支持客户端数据布局 `2.8.01`（`record::LAYOUT = "windows-pc-2.8.01"`）。采集器的范围之外：逐击事件、悬浮窗、抓包、内存写入或注入、绕过保护、治疗量、领袖榜和队友伤害。
+`arknights-damage-collector` 是一个 Windows x64 Rust 命令行程序。它以只读方式读取《明日方舟》官方 PC 客户端卫戍协议模式（`AutoChessGameMode`）中每名干员的累计伤害和治疗量；战斗中还读取己方已部署干员所在的地块。通过校验的快照追加写入本地 JSONL。只支持客户端数据布局 `2.8.01`（`record::LAYOUT = "windows-pc-2.8.01"`）。采集器的范围之外：逐击事件、悬浮窗、抓包、内存写入或注入、绕过保护、领袖榜和队友伤害。
 
 仓库是一个 Cargo workspace：根目录是采集器，`overlay/win32` 是 Win32 覆盖层，`gui/src-tauri` 是 Tauri GUI。GUI 按保存的设置启动覆盖层，覆盖层再启动采集器并读取其 JSONL；两者都不读取游戏内存。覆盖层只查询游戏的窗口和映像名；在 Linux 上，GUI 会读取游戏的 `/proc/<pid>/comm` 和 `/proc/<pid>/environ`，以加入其 Wine 会话。唯一的网络访问是 GUI 通过 HTTPS 下载干员名称表，即 MAA 的 `battle_data.json`。
 
 ## 架构与数据流
 
-整个项目是单个二进制 crate。所有模块都在 `src/main.rs` 中声明，跨模块共享的条目用 `pub(crate)`。
+采集器是单个二进制 crate。其模块都在 `src/main.rs` 中声明，跨模块共享的条目用 `pub(crate)`。
 
 1. `collect()` 先检查进程的完整性级别：低于中等时（`uac::below_medium_integrity`）以 `check_integrity` 报错退出，因为这样的进程看不到以管理员身份启动的游戏。之后用 `thread::park_timeout` 每 500 ms 轮询一次。`windows::discover()` 按可执行文件名精确匹配 `Arknights.exe`，返回 `Target::{Idle, MultipleGames, Game(pid)}`。有多个客户端时不会挑选其中一个。
 2. `Monitor::step()` 是状态机，返回 `Status`，只在状态变化时打印。遇到新 PID 时，`Game::attach()` 依次执行：
@@ -18,7 +18,7 @@
    4. 定位同目录下的 `GameAssembly.dll` 映像。
 
    每次新连接都会执行 `stream_id += 1` 并使用新的 `RoundHistory`。
-3. `worker::sample()` 调用 `Decoder::sample(&impl Memory, Image)`，得到 `Snapshot::{Waiting, Live(Frame, Phase)}`。`worker::classify()` 再把结果转换为 `worker::Message`。`Phase` 为 `Battle` 或 `Preparation`（含事件），读自 `BattleController.<playerSide>k__BackingField`，因为两者开始时战斗时钟都会重置。它只决定状态行（`Status::Starting`/`Capturing` 或 `Status::Preparing`），覆盖层据此跟踪战斗；它从不写入 JSONL。
+3. `worker::sample()` 调用 `Decoder::sample(&impl Memory, Image)`，得到 `Snapshot::{Waiting, Live(Frame, Phase)}`。`worker::classify()` 再把结果转换为 `worker::Message`。两种阶段开始时战斗时钟都会重置：`BattleController.<playerSide>k__BackingField == 1` 表示 `Battle`，`0` 表示 `Preparation`（含事件）。只有 `Battle` 阶段才读取棋盘。覆盖层通过状态行（`Status::Starting`/`Capturing` 或 `Status::Preparing`）区分阶段；阶段本身不写入 JSONL。
 4. `Message::Frame` 先经过 `RoundHistory::observe()` 去重，结算时沿用计数，再交给 `Recorder::append()` 写入。
 5. 提权路径：`uac::Session::launch()` 用 `ShellExecuteExW("runas")` 启动同一个可执行文件，附带隐藏参数 `--uac-reader <token> <parent_pid> <game_pid>`。子进程运行 `worker::serve()`，通过命名管道发送 `Message`；主进程每次轮询最多读取 8 条。**只有主进程写文件。**
 
@@ -32,9 +32,10 @@
 |`open_read_handle` 阶段的原始 Win32 错误 `5`|唯一的 UAC 触发条件：当前进程必须未提权且 UAC 策略允许；否则报错退出|
 |其他错误，包括取消 UAC（`1223`）|致命：`run()` 返回错误，进程以退出码 1 结束|
 
-JSONL v1 规则（见 `src/record.rs`、`README.zh-CN.md`）：
+JSONL v2 规则（见 `src/record.rs`、`README.zh-CN.md`）：
 
-- 每行是一份累计快照，不是增量。按 `(capture_id, stream_id, round_marker)` 分组，组内最后一行就是观测到的伤害。不要把各帧相加。
+- 每行是一份累计快照（`schema_version: 2`），不是增量。按 `(capture_id, stream_id, round_marker)` 分组，从最后一行取各干员的伤害和 `healing`。不要把各帧相加，也不要把治疗量计入伤害。
+- 可选的帧级字段 `board` 含 `level`（关卡路径）、`width`、`height`（地图宽、高的格数）及 `units`。每个干员条目含 `key`、从左数的 `col`、从上数的 `row` 和地块高度类型 `height`（0 为地面，1 为高台）。备战期间或棋盘未能一致读取时省略 `board`。
 - `round_marker` 是解码器内部的分组标记，不是游戏界面上的回合号。对局身份变化，或帧号、游戏时间回退时，它会递增。
 - `counters_carried_forward: true` 表示结束帧出现时计数表已消失，其计数沿用同一轮的最后一帧。之后如果出现非空的结算帧，会作为修正记录下来。
 - 缺失数据不补零。文件格式与平台无关。修改字段等于修改协议，需要提升 `schema_version`，并同时更新 `README.md` 和 `README.zh-CN.md` 中的字段表。
@@ -43,7 +44,7 @@ JSONL v1 规则（见 `src/record.rs`、`README.zh-CN.md`）：
 
 - `src/`：采集器的全部代码。单元测试位于各文件末尾的 `#[cfg(test)] mod tests`。
 - `gui/`：Tauri 2 配置 GUI（Bun、Vue 3、TypeScript、Vuetify `md3` blueprint、Pinia、vue-i18n）。`gui/src-tauri` 是 crate `arknights-damage-gui`：负责应用配置目录下的设置 JSON、应用数据目录下的干员名称表，以及覆盖层启动器（Windows 上直接启动；Linux 上启动到正在运行的游戏所在的 Wine/Proton 会话中），启动器总会传 `--allow-uac`。前端位于 `gui/src`，界面文字在 `gui/src/locales/`。
-- `overlay/`：实验性覆盖层，不参与采集器构建：`win32/`（crate `arknights-damage-overlay`：在关闭即结束的 Job Object 中以子进程启动采集器，采集器退出时覆盖层带着其退出摘要一起退出；追读其 JSONL 记录，并在游戏上绘制点击穿透的分层面板；`src/capture.rs` 在采集器报告战斗开始时清空面板，在此之前或 `--keep` 秒内保留上一场的伤害；界面文字在 `src/text.rs`，`src/names.rs` 从 `--operators` 或同目录下的 `operators.json` 读取干员名称；`cargo test` 可在任意平台运行其记录解析、名称和语言测试）、`quickshell/shell.qml`（niri 下读取 JSONL 记录的 layer-shell 覆盖层）、`win32-probe/`（测试分层窗口的独立 crate，不在 workspace 内）、`proton-run.sh`（在正在运行的游戏 Proton 会话中启动 Windows 程序）。用法见各文件开头注释。
+- `overlay/`：实验性覆盖层，不参与采集器构建。`win32/`（crate `arknights-damage-overlay`）在关闭即结束的 Job Object 中启动采集器，追读其 JSONL，采集器退出时覆盖层带着其退出摘要一起退出。每个组件都是游戏窗口上独立的点击穿透分层窗口。上一场的统计保留到下一场战斗开始或 `keepSeconds` 到期（`0` 表示不限时）。其他工具：`quickshell/shell.qml`（niri 下读取 JSONL 记录的 layer-shell 覆盖层）、`win32-probe/`（workspace 外的独立分层窗口探针）、`proton-run.sh`（在游戏的 Proton 会话中运行 Windows 程序）。用法见各文件开头注释。
 - `scripts/dist-linux.sh [dir]`：构建 Linux 发布目录（Linux 版 GUI；用固定版本、校验过 SHA-256 并缓存在 `~/.cache/adc-toolchain` 的 llvm-mingw 交叉编译的 Windows 版覆盖层和采集器；`libunwind.dll`；最新的 `operators.json`），输出到 `dist/` 或 `dir`，所有步骤成功后才逐个文件用重命名替换。
 - 生成物（`target/`、`dist/`、`captures/`、`*.jsonl`）已被 Git 忽略。仓库没有 `tests/`、`docs/` 目录，也没有 CI、工具链版本锁定或 rustfmt/clippy 配置。
 
@@ -86,18 +87,22 @@ scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版
   - `require(cond, "static reason")` 生成 `InvalidData` 错误。
   - 每个指针都用 `pointer()` 检查地址范围和 8 字节对齐；每个托管对象都检查 IL2CPP 类名和命名空间。
   - 使用有上限的定长缓冲区（`MAX_ROWS = 128`、`MAX_KEY = 110`）。
-  - 解码后重新读取引用链、列表头、状态和时钟；读取期间数据有变化的帧一律拒绝。
+  - 计数读取保持严格校验：重读干员条目和列表头。即便读取了可选的棋盘，最后仍须用 `same_battle` 复核对局身份、状态、阵营和时钟；不一致就拒绝整帧。
+  - `Reader::board` 读取 `<levelId>`，沿 `BattleController.<unitManager>` → `UnitManager.<characters>`（``UnorderedArray`1``）遍历。只读 `m_items` 前 `<count>` 个有效条目：之后的槽位可能仍保留已离场的单位。只保留 `<playerSide>` 与控制器相同且 `<id>` 以 `char_` 开头的 `Character`。
+  - 沿 `m_rootTile` → `Tile._data` → `TileData.heightType` 读取高度类型。在 `MapData.tiles` 中找到地块数据的索引，再在 `MapData.map`（按行排列的 `Int16[,]`）中查找唯一对应的格子。找不到唯一格子就跳过该单位，不猜位置。棋盘读取或校验失败（包括复核有效槽位、数量和引用时发现变化）只令 `board: None`，不丢弃伤害帧。
   - 格式错误的数据既不算 `Waiting`，也不当成零。
 - **布局常量**：
-  - `src/battle.rs` 顶部的 `ROOT_RVA` 和各字段偏移对应客户端 `2.8.01`。修改时要同步更新 `record::LAYOUT`，以及 `README.md`、`README.zh-CN.md` 中注明的支持版本。
-  - 伤害槽位：物理 `1`、法术 `2`、真实 `3`、元素 `5`。槽位 `4` 是治疗，槽位 `0` 忽略。
+  - `src/battle.rs` 顶部的 `ROOT_RVA`、各偏移和上限对应客户端 `2.8.01`，包括棋盘布局（`MAP_DATA`、`UNIT_MANAGER`、`LEVEL_ID`、`CHARACTERS`、`UNIT_ITEMS`、`UNIT_COUNT`、`UNIT_SIDE`、`UNIT_ID`、`ROOT_TILE`、`TILE_DATA`、`HEIGHT_TYPE`、`MAP_GRID`、`MAP_TILES`、`ARRAY_BOUNDS`、`MAX_UNITS`、`MAX_MAP_SIDE`、`MAX_LEVEL`）。布局变化时同步更新 `record::LAYOUT` 及两份 README 注明的支持版本。
+  - `CharAdvancedStats` 槽位：物理 `1`、法术 `2`、真实 `3`、治疗 `4`（`healing`）、元素 `5`；忽略槽位 `0`。
   - 只保留以 `char_` 开头的键。
 - **`unsafe`**：只允许出现在 Win32 调用处。`src/windows.rs` 为每个 `unsafe` 块写了 `// SAFETY:` 注释；`src/uac.rs` 以及 `src/main.rs` 中 `single_instance()` 的大部分 `unsafe` 块没有。新获得的句柄要立即包装成 `OwnedHandle`（参见 `uac::owned`）。其他资源使用 RAII 守卫（`TrustState`、`ComApartment`、`SecurityDescriptor`）。
-- **并发**：同步、单线程、有界轮询。`main.rs` 和 `worker.rs` 各自定义了 `POLL_INTERVAL`（500 ms）。提权路径每次轮询最多读取 8 条消息，每次轮询的 IPC 读取量也有上限。不要引入异步运行时、依赖注入框架或额外线程；除主线程外，只有 `ctrlc` 的处理线程。
+- **采集器并发**：同步、单线程、有界轮询。`main.rs` 和 `worker.rs` 各自定义了 `POLL_INTERVAL`（500 ms）。提权路径每次轮询最多读取 8 条消息，每次轮询的 IPC 读取量也有上限。不要引入异步运行时、依赖注入框架或额外线程；除主线程外，只有 `ctrlc` 的处理线程。
 - **测试注入点**：`battle::Memory`、`worker::serve` 的 `send` 闭包、`Consent::may_launch` 的 `is_elevated` 闭包。
 - **状态管理**：状态放在明确的枚举和小结构体里，例如 `Status`、`Source::{Local, Elevated}`、`Attached`、`Consent(bool)`、`Decoder { last, round }`、`RoundHistory { last }`。需要新状态时扩展这些类型，不要额外添加零散的布尔标志。
 - **语言**：文档成对维护：英文版 `README.md`、`AGENTS.md`，简体中文版 `README.zh-CN.md`、`AGENTS.zh-CN.md`。修改其中一份时，要在同一次改动中同步另一种语言的版本。代码、注释、CLI 帮助和控制台文本使用英文。命令、路径和代码标识保留原文。
-- **界面文字**：GUI 和覆盖层提供英文和简体中文，新增文字必须两种语言都写。GUI 文字在 `gui/src/locales/`（`en.ts` 是回退语言，`zh-CN.ts` 按它做类型检查）。GUI 命令以 `gui/src-tauri/src/error.rs` 中的 `Error` 类型拒绝，由前端翻译；只有系统自身的错误描述（`detail`）原样显示。覆盖层文字在 `overlay/win32/src/text.rs`，其 CLI 用法和参数错误仍为英文。GUI 用 `detectLocale` 从后端 `system_languages` 返回的列表检测系统语言（`locale.rs`：Windows 上为显示语言列表，Linux 上先取 `LANGUAGE`，再取 `LC_ALL`、`LC_MESSAGES` 或 `LANG`），不使用 `navigator.languages`，因为 WebKitGTK 只给出其中第一项。GUI 用 `--lang` 以自己当前显示的语言启动覆盖层，之后每次切换都在覆盖层的标准输入写一行 `lang <code>`；只有不带 `--lang` 启动的覆盖层才自行检测 Windows 显示语言（`Lang::detect`，规则相同：中文标签除 Hant 或 TW/HK/MO 外都视为简体中文，其他语言一律用英文）。采集器的输出保持英文；覆盖层在 `text.rs` 中按原文匹配并翻译采集器的固定输出（`Status::message`，以及完整性级别过低、单实例和取消 UAC 的错误），并在 `capture.rs`（`Phase::of`）中按这些原文区分战斗和备战，修改时几处要同步。干员名称是数据而不是代码：GUI 下载 MAA `battle_data.json` 的副本并用 `--operators` 传给覆盖层，或使用发布包随程序附带的 `operators.json`；名称表中没有的干员显示为代号。
+- **界面文字**：GUI 和覆盖层提供英文和简体中文，新增文字必须两种语言都写。GUI 文字在 `gui/src/locales/`（`en.ts` 是回退语言，`zh-CN.ts` 按它做类型检查）。GUI 命令以 `gui/src-tauri/src/error.rs` 中的 `Error` 类型拒绝，由前端翻译；只有系统自身的错误描述（`detail`）原样显示。覆盖层文字（含组件名称）在 `overlay/win32/src/text.rs`，其 CLI 用法和参数错误仍为英文。
+  - GUI 用 `detectLocale` 从后端 `system_languages` 返回的列表检测系统语言（`locale.rs`：Windows 上为显示语言列表，Linux 上先取 `LANGUAGE`，再取 `LC_ALL`、`LC_MESSAGES` 或 `LANG`），不使用 `navigator.languages`，因为 WebKitGTK 只给出其中第一项。GUI 用 `--lang` 以自己当前显示的语言启动覆盖层。覆盖层从标准输入接收 `lang <code>` 切换语言、`config <json>` 更新组件设置、`edit on` 或 `edit off` 切换编辑模式。只有不带 `--lang` 启动的覆盖层才自行检测 Windows 显示语言（`Lang::detect`，规则相同：中文标签除 Hant 或 TW/HK/MO 外都视为简体中文，其他语言一律用英文）。
+  - 采集器的输出保持英文；覆盖层在 `text.rs` 中按原文匹配并翻译采集器的固定输出（`Status::message`，以及完整性级别过低、单实例和取消 UAC 的错误），并在 `capture.rs`（`Phase::of`）中按这些原文区分战斗和备战，修改时几处要同步。干员名称是数据而不是代码：GUI 下载 MAA `battle_data.json` 的副本并用 `--operators` 传给覆盖层，或使用发布包随程序附带的 `operators.json`；名称表中没有的干员显示为代号。
 
 必须保持的约束：
 
@@ -124,13 +129,21 @@ scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版
 |`src/battle.rs`|布局常量、`Memory` trait、`Decoder`、结构与稳定性校验|
 |`src/worker.rs`|`Message` 传输枚举、`sample`/`classify`、提权子进程的 `serve` 循环|
 |`src/uac.rs`|提权检测、`runas` 启动、命名管道和就绪事件、握手、消息分帧|
-|`src/record.rs`|`Frame`/`OperatorDamage`、`RoundHistory`、`Recorder`、JSONL v1 的 `Entry`|
-|`README.md`、`README.zh-CN.md`|用户文档（英文、简体中文）：用法、UAC 行为、JSONL v1 字段表；两份内容保持一致|
+|`src/record.rs`|`Frame`/`OperatorDamage`、含 `UnitTile` 条目的可选 `Board`、`RoundHistory`、`Recorder`、JSONL v2 的 `Entry`|
+|`README.md`、`README.zh-CN.md`|用户文档（英文、简体中文）：用法、UAC 行为、组件及 JSONL v2 字段表；两份内容保持一致|
 |`AGENTS.md`、`AGENTS.zh-CN.md`|本指南的英文版和简体中文版；两份内容保持一致|
 |`Cargo.toml`、`Cargo.lock`|workspace 成员、最低工具链版本、采集器依赖和 `windows-sys` 特性列表，以及 `static_vcruntime` 的 `[patch.crates-io]` 来源（其 3.0.0 发布包在 Windows 上无法解包）；整个 workspace 共用一个已提交的锁文件|
-|`overlay/win32/src/app.rs`|覆盖层生命周期：采集器子进程（采集器退出时覆盖层随之退出）、读取标准输入中 `lang` 命令的线程、查找游戏窗口、面板的焦点与指针判断、托盘（仅 Windows）|
-|`gui/src-tauri/src/main.rs`、`error.rs`、`locale.rs`|Tauri 命令（`load_settings`、`save_settings`、`start_overlay`、`stop_overlay`、`overlay_status`、`set_overlay_language`、`system_languages`、`operator_table`、`save_operators`），失败时以 `Error` 类型拒绝；退出时停止覆盖层。每次启动、停止和语言切换全程持有 `Session.lifecycle`，因此启动不会与上一次停止的收尾重叠；`Session.overlay` 只短暂加锁，同步的 `overlay_status` 不必等待它们；`Session.language` 记录最新的语言，拿到 `lifecycle` 的命令应用这个值，因此最后一次切换生效。`tauri-plugin-single-instance` 保证只有一个 GUI：再次启动时把本窗口切到前台后退出|
-|`gui/src-tauri/src/settings.rs`、`launcher.rs`|设置 JSON 及其对应的覆盖层参数；覆盖层的启动和停止，以及用于发送 `lang` 命令的覆盖层标准输入管道。Windows：覆盖层以挂起状态启动，加入关闭即结束的 Job Object 后才开始运行；Stop 反复结束该 Job，直到其中没有仍在运行的进程。Linux：查找 Proton 会话；启动的进程带有 `ARKNIGHTS_DAMAGE_GUI=<GUI pid>`，只结束本 GUI 或已不存在的 GUI 启动的覆盖层和采集器进程（按文件名识别，因此也包括其他目录中的副本），从不结束 `wineserver` 等共享的 Wine 进程|
+|`overlay/win32/src/capture.rs`|只读取 JSONL v2。分开记录伤害和 `healing`，仅在 `Phase::Battle` 阶段提供由 `board` 解析的 `Placement`。曲线图保留 605 秒游戏时间的样本；若有更早的样本，还保留位于截止点或其之前的一个基准样本。DPS/HPS 选取至少 5 秒前的最近样本，否则用最早样本；跨度不足 1 秒不计算|
+|`overlay/win32/src/config.rs`、`options.rs`|组件配置：`--config <file>` 读取的就是 GUI 保存为 `overlay` 的 camelCase JSON 对象。部分配置与默认值合并后再限制取值范围。`meter`（伤害统计）、`status`（状态行）和 `curve`（曲线图）的位置按游戏客户区内的可用范围取比例；`heads`（干员标签）跟随地块，没有独立位置。各组件均有缩放、不透明度、背景和文字样式|
+|`overlay/win32/src/view.rs`|纯布局：用绘制指令 `Op` 组成组件的 `Picture`，由 `Measure` 提供文字宽度。`view::head` 将每个选中的指标排成一行：伤害和占比的名称取自 `text.rs`，DPS 和 HPS 在两种语言中都保留缩写。名称排在一列，下一列的数值左对齐，整个标签在干员头顶居中显示。可在任意平台构建和测试|
+|`overlay/win32/src/paint.rs`|GDI 在背景色上不透明绘制。只有颜色与背景色完全相同的像素采用背景 alpha，再将组件不透明度计入每个预乘像素。alpha 最低为 1：Wine 配合 xwayland-satellite 会把 alpha 为 0 的像素画成黑色|
+|`overlay/win32/src/widget.rs`|每个组件或标签一个分层窗口。平时点击穿透；有独立位置的组件在编辑模式下通过鼠标捕获实现拖动（`windows-sys` 特性 `Win32_UI_Input_KeyboardAndMouse`）。`widget::Input::Press` 携带 `WM_LBUTTONDOWN` 给出的按下位置，以组件左上角为原点，作为拖动偏移量|
+|`overlay/win32/src/camera.rs`|Arknights-Tile-Pos 镜头模型（MIT）。`VIEWS` 中的两个镜头按卫戍协议三期截图标定：己方棋盘（地图第 28–35 行）和与对手共用的竞技场（第 13–20 行，全景视角）。只有己方已部署干员都在同一镜头的行范围内时才选用该镜头；棋盘上没有己方干员、己方干员分布在两处或站在其他行时，不选镜头，也不显示标签。只在 55 × 36 格的 `act3autochess` 地图上投影，且客户区宽高比不得小于 16:9。覆盖层不读取游戏的实时镜头，因此查看干员详情或切换到竞技场的其他视角时，标签会错位|
+|`overlay/win32/src/app.rs`|采集器子进程生命周期、游戏窗口查找、焦点与指针判断、Windows 托盘，以及从标准输入读取 `options::Command` 的线程。编辑模式下，已启用且有独立位置的组件带边框和名称显示，无数据时使用 `Board::sample()`。Windows 上被按住的组件跟随指针。Linux 的 Wine 下，组件窗口留在原处，一份可点击穿透的副本（`Game.ghost`）跟随指针，松开后组件才移到副本的位置。Xwayland 将指针下方的窗口位置加上指针在窗口内的位置，作为报告的指针坐标。过去在鼠标按住时移动窗口，也会改变报告的指针坐标，导致组件远远跑在鼠标前面。每次拖动结束或滚轮缩放（每格 1.1 倍）后向标准输出报告，例如 `layout {"meter":{"x":0.2,"y":0.4,"scale":1.1}}`。标签窗口复用，每次循环重新定位，不可拖动|
+|`gui/src-tauri/src/main.rs`、`error.rs`、`locale.rs`|Tauri 命令以 `Error` 类型报告错误。`start_overlay` 启动后发送已保存的 `config`；`save_settings` 先写文件，再向运行中的覆盖层发送 `config`（发送失败返回 `Error::OverlayConfig`）。`set_overlay_edit` 发送编辑模式命令（`Error::OverlayEdit`）；`overlay_status` 报告 `OverlayStatus::Running { editing }`。`Session.lifecycle` 持有覆盖层标准输入（`launcher::Input`），串行执行启停和标准输入命令；轮询仅短暂持有 `Session.overlay` 锁。`set_overlay_language` 应用最新的 `Session.language`。其他命令：`load_settings`、`stop_overlay`、`system_languages`、`operator_table`、`save_operators`。退出时停止覆盖层；再次启动时 `tauri-plugin-single-instance` 将已有 GUI 切到前台|
+|`gui/src-tauri/src/settings.rs`|`Settings.overlay` 按不透明的 `serde_json::Map` 保存。在 `Session.settings` 锁（与 `save_settings` 共用的 `Mutex<()>`）内，只将有独立位置的组件上报的数值 `x`、`y`、`scale` 合并到 `settings.json` 的 `overlay.widgets` 中。发出 `overlay-layout`，载荷为本次合并的字段；布局保存失败则发出 `overlay-layout-error`|
+|`gui/src-tauri/src/launcher.rs`|通过管道在专用线程中读取标准输出的 `layout` 行。子进程退出后，Stop 最多等待 `LAYOUT_DRAIN`（2 秒）供读取线程收尾。Windows：以挂起状态启动并加入关闭即结束的 Job Object；Stop 反复结束该 Job，直到其中没有仍在运行的进程。Linux：查找 Proton 会话；启动的进程带有 `ARKNIGHTS_DAMAGE_GUI=<GUI pid>`。只结束本 GUI 或已不存在的 GUI 启动的覆盖层和采集器进程（按文件名识别，包括其他目录中的副本），从不结束 `wineserver` 等共享的 Wine 进程|
+|`gui/src/overlayConfig.ts`、`gui/src/components/`|默认值与 `config.rs` 同步，`fillOverlay` 补全用于显示的设置。“设置 > 覆盖层”列出组件并提供保留时长滑块（`OverlaySettings`、`TextStyleFields`、`ColorField`、`StatFields`、`WidgetSlider`）。`stores/settings.ts` 将布局改动同时应用到已保存设置和草稿；控制页的编辑模式开关使用 `stores/overlay.ts`|
 |`gui/src/`|Vue 应用：导航抽屉、覆盖层控制页、设置标签页、语言菜单、由种子色生成 Material 3 配色（`theme.ts`）；`i18n.ts` 配置 vue-i18n 和 Vuetify 适配器，检测系统语言并翻译命令错误；`stores/operators.ts` 在启动时和用户点击时下载干员名称表|
 |`gui/src-tauri/src/operators.rs`、`gui/src/stores/operators.ts`、`tauri.conf.json`|干员名称表的更新。WebView 依次从 GitHub、jsDelivr、自定义地址下载 MAA 的 `battle_data.json`，使用 `fetch(url, { cache: 'no-cache' })`：raw.githubusercontent.com 不向脚本暴露 `ETag`，也拒绝 CORS 预检请求，因此由 WebView 自己校验其缓存副本。`save_operators` 只在内容含有带名称的 `char_` 条目且与已保存副本不同时，才原子写入应用数据目录。`operators::current` 为 `operator_table` 和 `start_overlay` 选择名称表：先用下载的副本，否则用随附的副本，损坏的会被跳过并报告。CSP 的 `connect-src` 为此放行 `https:`，且必须保留 `'self' ipc: http://ipc.localhost`，否则 `invoke` 会失效|
 |`overlay/win32/src/text.rs`、`names.rs`|覆盖层的英文和简体中文文字、采集器固定输出的翻译、`--lang` 取值、Windows 显示语言检测；从 `battle_data.json` 读取干员名称（`char_` 条目的 `name`、`name_en`、`profession`，逐个字段读取，形状不符的条目会被跳过而不是让整个文件失败，GUI 的校验也按同样方式读取；同名但职业不同的干员带上职业，例如 `Amiya (Guard)`）。覆盖层不会因名称表退出：`names::load` 依次尝试 `--operators`、随附的名称表，最后显示代号；无法读取或没有任何干员的名称表会被跳过（与 GUI 的规则一致），原因写到 stderr|
@@ -144,9 +157,9 @@ scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版
 
 ## 测试与质量检查
 
-- 采集器：用 `cargo test --locked -p arknights-damage-collector -- --list` 列出内置单元测试；传入测试名或模块名作为筛选条件，可只运行匹配的测试。覆盖层有记录解析、名称、参数和语言测试（`capture::tests`、`names::tests`、`options::tests`、`text::tests`），GUI 有设置、系统语言、名称表和 Proton 会话测试（`settings::tests`、`locale::tests`、`operators::tests`、`launcher::proton::tests`），两者都能在 Linux 上运行。测试名是描述行为的短句，例如 `rejects_clock_or_object_changes_during_counter_read`。
+- 采集器：用 `cargo test --locked -p arknights-damage-collector -- --list` 列出内置单元测试；传入测试名或模块名即可筛选。覆盖层在任意平台运行的测试有 `capture::tests`、`config::tests`、`view::tests`、`camera::tests`、`names::tests`、`options::tests`、`text::tests`；`app::tests` 仅在 Windows 上运行。GUI 的设置、系统语言、名称表和 Proton 会话测试可在 Linux 上运行（`settings::tests`、`locale::tests`、`operators::tests`、`launcher::proton::tests`）。测试名是描述行为的短句，例如 `rejects_clock_or_object_changes_during_counter_read`。
 - 测试夹具：
-  - `battle::tests::Scene`：基于稀疏字节表的 `Memory` 实现，读取缺失字节会返回错误，而不是零。`Racing` 在读取伤害后修改后续读取结果；`Denied` 总是返回 `PermissionDenied`。
+  - `battle::tests::Scene`：基于稀疏字节表的 `Memory` 实现，读取缺失字节会返回错误，而不是零。`Scene::board` 添加地图和单位，用于测试有效槽位、地块查找，以及省略棋盘但保留计数的情形。`Racing` 在读取伤害后修改后续读取结果；`Denied` 总是返回 `PermissionDenied`。
   - `record::tests`：使用以 PID 和时间命名的临时目录，测试结束时删除。
   - `uac::tests`：在同一进程内使用真实的本地命名管道，另外用内存数据测试消息解析器。
 - 测试不启动游戏，不弹出 UAC，不需要管理员权限，也不联网。

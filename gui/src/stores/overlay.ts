@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue';
 import {
   type OverlayStatus,
   overlayStatus,
+  setOverlayEdit,
   setOverlayLanguage,
   startOverlay,
   stopOverlay,
@@ -13,8 +14,10 @@ export const useOverlayStore = defineStore('overlay', () => {
   const status = ref<OverlayStatus>({ state: 'stopped' });
   const failure = ref<unknown>(null);
   const busy = ref(false);
+  const changingEdit = ref(false);
 
   const running = computed(() => status.value.state === 'running');
+  const editing = computed(() => status.value.state === 'running' && status.value.editing);
   const exitMessage = computed(() =>
     status.value.state === 'exited' ? status.value.message : null,
   );
@@ -55,6 +58,20 @@ export const useOverlayStore = defineStore('overlay', () => {
     }
   }
 
+  async function setEdit(on: boolean) {
+    if (!running.value || busy.value || changingEdit.value) return;
+    changingEdit.value = true;
+    failure.value = null;
+    try {
+      await setOverlayEdit(on);
+    } catch (cause) {
+      failure.value = cause;
+    } finally {
+      await refresh();
+      changingEdit.value = false;
+    }
+  }
+
   // The overlay shows the GUI's language. Every switch goes to the backend, which passes it on to
   // a running overlay, also one still starting; it stays out of `busy`, which Start and Stop own.
   watch(
@@ -71,6 +88,9 @@ export const useOverlayStore = defineStore('overlay', () => {
     error,
     busy,
     running,
+    editing,
+    changingEdit,
+    setEdit,
     exitMessage,
     label,
     refresh,

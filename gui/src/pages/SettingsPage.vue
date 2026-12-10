@@ -2,6 +2,7 @@
 import { mdiAccountGroupOutline, mdiChartBoxOutline, mdiFolderOutline, mdiRefresh } from '@mdi/js';
 import { computed, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
+import OverlaySettings from '../components/OverlaySettings.vue';
 import { errorText } from '../i18n';
 import { useOperatorsStore } from '../stores/operators';
 import { useOverlayStore } from '../stores/overlay';
@@ -13,8 +14,6 @@ const operators = useOperatorsStore();
 const overlay = useOverlayStore();
 const tab = ref<'overlay' | 'capture' | 'operators'>('overlay');
 const saved = ref(false);
-
-const percent = (value: number) => `${Math.round(value * 100)}%`;
 
 /** A source by its host, which is enough to tell GitHub, jsDelivr, and a mirror apart. */
 function source(url: string) {
@@ -68,56 +67,7 @@ async function save() {
     <v-card-text v-if="settings.draft">
       <v-tabs-window v-model="tab">
         <v-tabs-window-item value="overlay">
-          <v-slider
-            v-model="settings.draft.scale"
-            :label="t('settings.scale')"
-            :min="0.25"
-            :max="4"
-            :step="0.05"
-            thumb-label
-            :hint="t('settings.scaleHint')"
-            persistent-hint
-            class="mb-6"
-          >
-            <template #append>{{ settings.draft.scale.toFixed(2) }}×</template>
-          </v-slider>
-          <v-slider
-            v-model="settings.draft.anchorX"
-            :label="t('settings.horizontal')"
-            :min="0"
-            :max="1"
-            :step="0.01"
-            class="mb-2"
-          >
-            <template #append>{{ percent(settings.draft.anchorX) }}</template>
-          </v-slider>
-          <v-slider
-            v-model="settings.draft.anchorY"
-            :label="t('settings.vertical')"
-            :min="0"
-            :max="1"
-            :step="0.01"
-            :hint="t('settings.positionHint')"
-            persistent-hint
-            class="mb-6"
-          >
-            <template #append>{{ percent(settings.draft.anchorY) }}</template>
-          </v-slider>
-          <v-slider
-            v-model="settings.draft.keepSeconds"
-            :label="t('settings.keep')"
-            :min="0"
-            :max="600"
-            :step="5"
-            :hint="t('settings.keepHint')"
-            persistent-hint
-          >
-            <template #append>{{
-              settings.draft.keepSeconds
-                ? t('settings.keepSeconds', { seconds: settings.draft.keepSeconds })
-                : t('settings.keepUntilNext')
-            }}</template>
-          </v-slider>
+          <OverlaySettings />
         </v-tabs-window-item>
 
         <v-tabs-window-item value="capture">

@@ -97,13 +97,17 @@ pub fn is_foreground(hwnd: HWND) -> bool {
     unsafe { GetForegroundWindow() == hwnd }
 }
 
-pub fn cursor_in(rect: &RECT) -> bool {
+/// The pointer in screen pixels, if known.
+pub fn cursor() -> Option<POINT> {
     let mut cursor = POINT { x: 0, y: 0 };
     // SAFETY: `cursor` is a valid out pointer.
-    let known = unsafe { GetCursorPos(&mut cursor) } != 0;
-    known
-        && (rect.left..rect.right).contains(&cursor.x)
-        && (rect.top..rect.bottom).contains(&cursor.y)
+    (unsafe { GetCursorPos(&mut cursor) } != 0).then_some(cursor)
+}
+
+pub fn cursor_in(rect: &RECT) -> bool {
+    cursor().is_some_and(|cursor| {
+        (rect.left..rect.right).contains(&cursor.x) && (rect.top..rect.bottom).contains(&cursor.y)
+    })
 }
 
 /// The client area in screen pixels, or `None` while the window is minimized or gone.

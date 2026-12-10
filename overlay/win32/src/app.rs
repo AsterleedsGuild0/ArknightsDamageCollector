@@ -1,19 +1,25 @@
-//! Process lifetime, the message loop and the tray icon. Single-threaded apart from the reader of
-//! language commands on stdin: the loop wakes on window messages or every `FRAME` milliseconds
-//! to follow the game window.
+//! Process lifetime, the message loop, edit mode and the tray icon. Single-threaded apart from
+//! the reader of commands on stdin: the loop wakes on window messages or every `FRAME_MS`
+//! milliseconds to follow the game window.
 use crate::{
-    capture::{self, Board, Tail},
+    camera::Camera,
+    capture::{self, Board, Tail, UnitTile},
     collector::Collector,
+    config::{self, Config, WidgetId},
     game::{self, Lookup},
     names,
-    options::{self, Options},
-    panel::{self, Line, Panel, View},
-    text::{self, Lang},
+    options::{self, Command},
+    paint::Painter,
+    text,
+    view::{self, Picture},
     wide,
+    widget::{self, Input, Window},
 };
 use std::{
     cell::Cell,
-    env, io,
+    collections::HashMap,
+    env, fs,
+    io::{self, Write},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::PathBuf,
     ptr::{null, null_mut},
@@ -55,6 +61,10 @@ const GAME_GONE: Duration = Duration::from_secs(5);
 const GAME_WAIT: Duration = Duration::from_secs(60);
 const MENU_TOGGLE: i32 = 1;
 const MENU_EXIT: i32 = 2;
+/// The scale changes by this factor per wheel notch in edit mode.
+const WHEEL_STEP: f32 = 1.1;
+/// How far above its health bar a label goes, in tile widths there: about an operator's height.
+const HEAD_HEIGHT: f64 = 1.3;
 
 thread_local! {
     static TRAY_CLICKED: Cell<bool> = const { Cell::new(false) };
@@ -67,6 +77,13 @@ pub fn main() {
         Err(error) => fail(&format!("{error}\n\n{}", options::USAGE)),
     };
     text::set_lang(options.lang.unwrap_or_else(text::system));
+    let config = match &options.config {
+        Some(path) => fs::read_to_string(path)
+            .map_err(|error| text::cannot_read(path, error))
+            .and_then(|text| Config::parse(&text).map_err(text::invalid_config))
+            .unwrap_or_else(|error| fail(&error)),
+        None => Config::default(),
+    };
     // Unusable tables are reported on stderr and passed over: the names are optional, capturing
     // is not.
     let bundled = env::current_exe()
@@ -97,7 +114,8 @@ pub fn main() {
             })
         })
         .unwrap_or_else(|| fail(text::no_local_app_data()));
-    panel::register().unwrap_or_else(|error| fail(&text::cannot_register_panel(error)));
+    widget::register().unwrap_or_else(|error| fail(&text::cannot_register_widgets(error)));
+    let painter = Painter::new().unwrap_or_else(|error| fail(&text::cannot_draw_widget(error)));
     // No tray under Wine: on niri it is a separate X11 window, and the overlay exits with the
     // game there anyway.
     let wine = game::under_wine();
@@ -113,19 +131,22 @@ pub fn main() {
     let collector = Collector::spawn(&collector_exe, &output, options.allow_uac)
         .unwrap_or_else(|error| fail(&text::cannot_start(&collector_exe, error)));
     let now = Instant::now();
-    let board = Board::new(options.keep);
     let mut app = App {
         commands: commands(),
-        options,
         wine,
         output,
         not_before,
         collector,
         tail: None,
         problem: None,
-        board,
+        board: Board::new(keep(&config)),
+        sample: Board::sample(),
+        config,
+        edit: false,
+        drag: None,
+        painter,
         game: None,
-        scale: 0.0,
+        base: 0.0,
         rebuild: true,
         hidden: false,
         seen_game: false,
@@ -137,25 +158,53 @@ pub fn main() {
     app.run(controller);
 }
 
-/// Language commands from stdin (`options::lang_command`), read on their own thread so the loop
-/// never blocks on them. The GUI sends one whenever its language changes.
-fn commands() -> Receiver<Lang> {
+/// How long a battle's damage stays after it ends; `None` until the next battle starts.
+fn keep(config: &Config) -> Option<Duration> {
+    (config.keep_seconds > 0).then(|| Duration::from_secs(config.keep_seconds.into()))
+}
+
+/// Commands from stdin (`options::command`), read on their own thread so the loop never blocks
+/// on them. The GUI sends them while the overlay runs.
+fn commands() -> Receiver<Command> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         for line in io::stdin().lines().map_while(Result::ok) {
-            if let Some(lang) = options::lang_command(&line)
-                && sender.send(lang).is_err()
-            {
-                break;
+            match options::command(&line) {
+                Some(Ok(command)) => {
+                    if sender.send(command).is_err() {
+                        break;
+                    }
+                }
+                Some(Err(error)) => eprintln!("{}", text::invalid_config(error)),
+                None => {}
             }
         }
     });
     receiver
 }
 
+/// The game window, one window per placed widget in `WidgetId::PLACED` order, the copy of a
+/// held widget that follows the pointer under Wine, and the label windows with the tiles they
+/// label.
+struct Game {
+    hwnd: HWND,
+    widgets: Vec<(WidgetId, Window)>,
+    ghost: Window,
+    heads: Vec<(Option<UnitTile>, Window)>,
+}
+
+/// A widget following the pointer in edit mode, held at `offset` from its top-left corner.
+/// Under Wine its window stays where it was pressed while a copy follows the pointer, and it
+/// moves once on release: Xwayland places the pointer at the window under it plus the
+/// pointer's place in that window, so a window moving under a held button moves the pointer
+/// it reports, and the widget ran far ahead of the mouse.
+struct Drag {
+    id: WidgetId,
+    offset: (i32, i32),
+}
+
 struct App {
-    commands: Receiver<Lang>,
-    options: Options,
+    commands: Receiver<Command>,
     wine: bool,
     output: PathBuf,
     not_before: u128,
@@ -164,8 +213,15 @@ struct App {
     /// A capture read failure, shown instead of the collector status until reading recovers.
     problem: Option<String>,
     board: Board,
-    game: Option<(HWND, Panel)>,
-    scale: f32,
+    /// Shown in edit mode while there is no battle to show.
+    sample: Board,
+    config: Config,
+    edit: bool,
+    drag: Option<Drag>,
+    painter: Painter,
+    game: Option<Game>,
+    /// The scale from the game's height, which widget scales multiply.
+    base: f32,
     rebuild: bool,
     hidden: bool,
     seen_game: bool,
@@ -203,9 +259,8 @@ impl App {
     }
 
     fn tick(&mut self, now: Instant) {
-        while let Ok(lang) = self.commands.try_recv() {
-            text::set_lang(lang);
-            self.rebuild = true;
+        while let Ok(command) = self.commands.try_recv() {
+            self.apply(command);
         }
         if now >= self.next_poll {
             self.next_poll = now + POLL;
@@ -245,24 +300,124 @@ impl App {
             self.next_lookup = now + LOOKUP;
             self.lookup(now);
         }
+        self.follow_mouse();
         self.place();
+    }
+
+    fn apply(&mut self, command: Command) {
+        match command {
+            Command::Lang(lang) => text::set_lang(lang),
+            Command::Config(mut config) => {
+                // The widget being dragged stays under the pointer.
+                if let Some(drag) = &self.drag {
+                    let (x, y) = {
+                        let current = self.config.common(drag.id);
+                        (current.x, current.y)
+                    };
+                    let common = config.common_mut(drag.id);
+                    (common.x, common.y) = (x, y);
+                }
+                self.board.set_keep(keep(&config));
+                self.config = *config;
+            }
+            Command::Edit(on) => {
+                self.edit = on;
+                if !on {
+                    self.drag = None;
+                }
+                if let Some(game) = &mut self.game {
+                    for (_, window) in &mut game.widgets {
+                        window.set_interactive(on);
+                    }
+                }
+            }
+        }
+        self.rebuild = true;
+    }
+
+    /// Edit mode: a press starts a drag, the pointer moves the widget until release, and the
+    /// wheel scales it. Each move or scale is reported to the GUI, which saves it.
+    fn follow_mouse(&mut self) {
+        let input = widget::take_input();
+        let Some(game) = &self.game else {
+            return;
+        };
+        let find = |hwnd: HWND| {
+            game.widgets
+                .iter()
+                .find(|(_, window)| window.hwnd() == hwnd)
+        };
+        for input in input {
+            match input {
+                Input::Press(hwnd, offset) if self.edit => {
+                    if let Some((id, _)) = find(hwnd) {
+                        self.drag = Some(Drag { id: *id, offset });
+                    }
+                }
+                Input::Release => {
+                    if let Some(drag) = self.drag.take() {
+                        report(&self.config, drag.id);
+                    }
+                }
+                Input::Wheel(hwnd, delta) if self.edit => {
+                    if let Some(&(id, _)) = find(hwnd) {
+                        let common = self.config.common_mut(id);
+                        common.scale = (common.scale * WHEEL_STEP.powf(delta as f32 / 120.0))
+                            .clamp(config::SCALE.0, config::SCALE.1);
+                        self.rebuild = true;
+                        report(&self.config, id);
+                    }
+                }
+                Input::Press(..) | Input::Wheel(..) => {}
+            }
+        }
+        let Some(drag) = &self.drag else {
+            return;
+        };
+        let size = game
+            .widgets
+            .iter()
+            .find(|(id, _)| *id == drag.id)
+            .and_then(|(_, window)| window.size());
+        if let (Some(client), Some(cursor), Some((width, height))) =
+            (game::client_rect(game.hwnd), game::cursor(), size)
+        {
+            let common = self.config.common_mut(drag.id);
+            common.x = fraction(cursor.x - drag.offset.0, client.left, client.right, width);
+            common.y = fraction(cursor.y - drag.offset.1, client.top, client.bottom, height);
+        }
     }
 
     fn lookup(&mut self, now: Instant) {
         if self
             .game
             .as_ref()
-            .is_some_and(|(hwnd, _)| game::is_alive(*hwnd))
+            .is_some_and(|game| game::is_alive(game.hwnd))
         {
             return;
         }
         self.game = None;
+        self.drag = None;
         match game::find() {
             Lookup::One(hwnd) => {
                 self.missing_since = None;
-                let panel =
-                    Panel::create().unwrap_or_else(|error| fail(&text::cannot_create_panel(error)));
-                self.game = Some((hwnd, panel));
+                let widgets = WidgetId::PLACED
+                    .into_iter()
+                    .map(|id| {
+                        let mut window = Window::create()?;
+                        window.set_interactive(self.edit);
+                        Ok((id, window))
+                    })
+                    .collect::<io::Result<_>>()
+                    .unwrap_or_else(|error| fail(&text::cannot_create_widget(error)));
+                let ghost = Window::create()
+                    .unwrap_or_else(|error| fail(&text::cannot_create_widget(error)));
+                self.game = Some(Game {
+                    hwnd,
+                    widgets,
+                    ghost,
+                    heads: Vec::new(),
+                });
                 self.seen_game = true;
                 self.rebuild = true;
             }
@@ -288,74 +443,119 @@ impl App {
     }
 
     fn place(&mut self) {
-        let Some((hwnd, shown)) = self
-            .game
-            .as_ref()
-            .map(|(hwnd, panel)| (*hwnd, panel.is_shown()))
-        else {
+        let Some(game) = &mut self.game else {
             return;
         };
-        // The panel is topmost, so it only shows while the game is the active window. Under Wine,
-        // xwayland-satellite attaches a newly mapped popup to the X11 window the pointer last
-        // entered (else the last focused one), so the panel is mapped only with the pointer on
-        // the game; once mapped it stays attached until it is hidden again.
-        let client = (!self.hidden && game::is_foreground(hwnd))
-            .then(|| game::client_rect(hwnd))
-            .flatten()
-            .filter(|client| shown || !self.wine || game::cursor_in(client));
-        let view = client.and_then(|client| {
-            let scale = ((client.bottom - client.top) as f32 / 1080.0).clamp(0.75, 3.0)
-                * self.options.scale;
-            (self.rebuild || scale != self.scale).then(|| {
-                self.scale = scale;
-                self.rebuild = false;
-                self.view(scale)
-            })
-        });
-        let Some((_, panel)) = &mut self.game else {
-            return;
-        };
+        // Widgets are topmost, so outside edit mode they only show while the game is the active
+        // window.
+        let client = (!self.hidden && (self.edit || game::is_foreground(game.hwnd)))
+            .then(|| game::client_rect(game.hwnd))
+            .flatten();
         let Some(client) = client else {
-            panel.hide();
+            let widgets = game.widgets.iter_mut().map(|(_, window)| window);
+            for window in widgets.chain(game.heads.iter_mut().map(|(_, window)| window)) {
+                window.hide();
+            }
+            game.ghost.hide();
             return;
         };
-        let (width, height) = view.as_ref().map_or(panel.size(), panel::size);
-        let span = |from: i32, to: i32, fraction: f32, size: i32| {
-            from + ((((to - from) as f32) * fraction) as i32)
-                .min(to - from - size)
-                .max(0)
-        };
-        let x = span(client.left, client.right, self.options.anchor.0, width);
-        let y = span(client.top, client.bottom, self.options.anchor.1, height);
-        if let Err(error) = panel.show(view, x, y) {
-            fail(&text::cannot_draw_panel(error));
-        }
-    }
-
-    fn view(&self, scale: f32) -> View {
-        View {
-            title: self
-                .board
-                .seconds()
-                .map_or_else(|| text::damage().into(), text::damage_after),
-            status: self
+        let base = ((client.bottom - client.top) as f32 / 1080.0).clamp(0.75, 3.0);
+        if self.rebuild || base != self.base {
+            self.rebuild = false;
+            self.base = base;
+            let status = self
                 .problem
                 .clone()
-                .unwrap_or_else(|| text::collector_line(self.collector.status()).to_owned()),
-            rows: self
-                .board
-                .rows()
-                .into_iter()
-                .map(|row| Line {
-                    name: text::operator(&row.key).to_owned(),
-                    total: grouped(row.total),
-                    dps: row
-                        .dps
-                        .map_or_else(|| "-".into(), |dps| text::per_second(&grouped(dps))),
-                    share: row.share,
-                })
-                .collect(),
-            scale,
+                .unwrap_or_else(|| text::collector_line(self.collector.status()).to_owned());
+            let scene = Scene {
+                config: &self.config,
+                board: if self.edit && self.board.is_empty() {
+                    &self.sample
+                } else {
+                    &self.board
+                },
+                edit: self.edit,
+                status: &status,
+            };
+            for (id, window) in &mut game.widgets {
+                window.set(scene.picture(*id, base, &mut self.painter));
+            }
+            let labels = scene.heads(base, &mut self.painter);
+            while game.heads.len() < labels.len() {
+                let window = Window::create()
+                    .unwrap_or_else(|error| fail(&text::cannot_create_widget(error)));
+                game.heads.push((None, window));
+            }
+            let mut labels = labels.into_iter();
+            for (unit, window) in &mut game.heads {
+                let label = labels.next();
+                window.set(label.as_ref().map(|(_, picture)| picture.clone()));
+                *unit = label.map(|(unit, _)| unit);
+            }
+        }
+        // Under Wine, xwayland-satellite attaches a newly mapped popup to the X11 window the
+        // pointer last entered (else the last focused one), so a widget is mapped only with the
+        // pointer on the game; once mapped it stays attached until it is hidden again.
+        let may_map = !self.wine || game::cursor_in(&client);
+        let mut preview = None;
+        for (id, window) in &mut game.widgets {
+            let Some((width, height)) = window.size().filter(|_| window.is_shown() || may_map)
+            else {
+                window.hide();
+                continue;
+            };
+            let common = self.config.common(*id);
+            let target = (
+                span(client.left, client.right, common.x, width),
+                span(client.top, client.bottom, common.y, height),
+            );
+            let held = self.wine && self.drag.as_ref().is_some_and(|drag| drag.id == *id);
+            let at = if held {
+                preview = window.content().cloned().map(|picture| (picture, target));
+                window.at()
+            } else {
+                target
+            };
+            if let Err(error) = window.show(&mut self.painter, at) {
+                fail(&text::cannot_draw_widget(error));
+            }
+        }
+        // The held widget's copy shows where it will land.
+        let (picture, at) = preview.unzip();
+        game.ghost.set(picture);
+        if let Err(error) = game.ghost.show(&mut self.painter, at.unwrap_or_default()) {
+            fail(&text::cannot_draw_widget(error));
+        }
+        // Labels follow the operators; their place is only known for maps the battle camera
+        // was fitted to.
+        let heads = &self.config.widgets.heads;
+        let lift = f64::from(heads.offset_y * base * heads.scale);
+        let camera = self.board.placement().and_then(|placement| {
+            Camera::battle(
+                placement,
+                client.right - client.left,
+                client.bottom - client.top,
+            )
+        });
+        for (unit, window) in &mut game.heads {
+            let (Some(unit), Some(camera), Some((width, height))) =
+                (unit.as_ref(), camera.as_ref(), window.size())
+            else {
+                window.hide();
+                continue;
+            };
+            if !(window.is_shown() || may_map) {
+                continue;
+            }
+            let spot = camera.spot(unit);
+            let bottom = spot.y - spot.tile * HEAD_HEIGHT - lift;
+            let at = (
+                client.left + (spot.x - f64::from(width) / 2.0).round() as i32,
+                client.top + bottom.round() as i32 - height,
+            );
+            if let Err(error) = window.show(&mut self.painter, at) {
+                fail(&text::cannot_draw_widget(error));
+            }
         }
     }
 
@@ -394,16 +594,86 @@ impl App {
     }
 }
 
-fn grouped(value: f64) -> String {
-    let digits = format!("{:.0}", value.max(0.0));
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index) % 3 == 0 {
-            out.push(',');
+/// What the widgets are built from.
+struct Scene<'a> {
+    config: &'a Config,
+    board: &'a Board,
+    edit: bool,
+    status: &'a str,
+}
+
+impl Scene<'_> {
+    /// A widget's picture; `None` while it is off or has nothing to show. In edit mode every
+    /// widget that is on shows, marked with its name.
+    fn picture(&self, id: WidgetId, base: f32, painter: &mut Painter) -> Option<Picture> {
+        let common = self.config.common(id);
+        if !common.enabled {
+            return None;
         }
-        out.push(digit);
+        let scale = base * common.scale;
+        let widgets = &self.config.widgets;
+        let any = self.edit || !self.board.is_empty();
+        let mut picture = match id {
+            WidgetId::Meter => any.then(|| view::meter(self.board, &widgets.meter, scale, painter)),
+            WidgetId::Status => Some(view::status(self.status, &widgets.status, scale, painter)),
+            WidgetId::Curve => any.then(|| view::curve(self.board, &widgets.curve, scale, painter)),
+        }?;
+        picture.background = config::Rgba::or(&common.background, config::Rgba::rgb(16, 20, 24));
+        picture.opacity = (common.opacity * 255.0).round() as u8;
+        if self.edit {
+            view::decorate(&mut picture, text::widget(id), scale, painter);
+        }
+        Some(picture)
     }
-    out
+
+    /// Labels for this player's deployed operators that have figures this round, with the
+    /// tiles they stand on.
+    fn heads(&self, base: f32, painter: &mut Painter) -> Vec<(UnitTile, Picture)> {
+        let cfg = &self.config.widgets.heads;
+        let Some(placement) = self.board.placement().filter(|_| cfg.enabled) else {
+            return Vec::new();
+        };
+        let rows: HashMap<String, capture::Row> = self
+            .board
+            .rows()
+            .into_iter()
+            .map(|row| (row.key.clone(), row))
+            .collect();
+        placement
+            .units
+            .iter()
+            .filter_map(|unit| {
+                let row = rows.get(&unit.key)?;
+                let mut picture = view::head(row, cfg, base * cfg.scale, painter)?;
+                picture.background =
+                    config::Rgba::or(&cfg.background, config::Rgba::rgb(16, 20, 24));
+                picture.opacity = (cfg.opacity * 255.0).round() as u8;
+                Some((unit.clone(), picture))
+            })
+            .collect()
+    }
+}
+
+/// The top-left coordinate placing a widget of `size` at `fraction` of `from..to`, kept inside.
+fn span(from: i32, to: i32, fraction: f32, size: i32) -> i32 {
+    from + (((to - from) as f32 * fraction).round() as i32)
+        .min(to - from - size)
+        .max(0)
+}
+
+/// The fraction of `from..to` that `span` turns into `at`, for a widget of `size` kept inside.
+fn fraction(at: i32, from: i32, to: i32, size: i32) -> f32 {
+    let length = to - from;
+    if length <= 0 {
+        return 0.0;
+    }
+    (at - from).clamp(0, (length - size).max(0)) as f32 / length as f32
+}
+
+/// Tells the GUI where a widget is now; nothing reads stdout when the overlay runs alone.
+fn report(config: &Config, id: WidgetId) {
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{}", config.layout_message(id)).and_then(|()| out.flush());
 }
 
 struct Tray(NOTIFYICONDATAW);
@@ -523,4 +793,20 @@ fn fail(text: &str) -> ! {
         message(text, MB_OK | MB_ICONERROR);
     }
     std::process::exit(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dragged_position_maps_back_to_the_same_place() {
+        let (from, to, size) = (100, 1100, 200);
+        for at in [100, 101, 350, 899, 900] {
+            assert_eq!(span(from, to, fraction(at, from, to, size), size), at);
+        }
+        // Dragged past either edge, the widget stays inside.
+        assert_eq!(span(from, to, fraction(40, from, to, size), size), 100);
+        assert_eq!(span(from, to, fraction(1000, from, to, size), size), 900);
+    }
 }

@@ -1,13 +1,17 @@
 //! Win32 damage overlay. Starts `arknights-damage-collector` as a child process, follows the
-//! JSONL capture it writes, and draws per-operator damage in a click-through layered window
-//! pinned to the game's client area. Runs on Windows and inside the game's Wine/Proton session.
+//! JSONL capture it writes, and draws per-operator damage in widgets: click-through layered
+//! windows pinned to the game's client area, which edit mode lets the user move and scale. Runs
+//! on Windows and inside the game's Wine/Proton session.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![cfg_attr(not(windows), allow(dead_code))]
 
+mod camera;
 mod capture;
+mod config;
 mod names;
 mod options;
 mod text;
+mod view;
 
 #[cfg(windows)]
 mod app;
@@ -16,7 +20,9 @@ mod collector;
 #[cfg(windows)]
 mod game;
 #[cfg(windows)]
-mod panel;
+mod paint;
+#[cfg(windows)]
+mod widget;
 
 #[cfg(windows)]
 fn main() {
