@@ -29,7 +29,7 @@
 |连接或采样返回 `Unsupported`|`Monitor::reject()`：该 PID 保持 `Status::Locked`，直到客户端退出或出现其他 PID|
 |采样时出现 `InvalidData`、`UnexpectedEof` 或 Win32 `299`/`487`/`998`|转为 `Message::InvalidFrame`，状态为 `Status::Rechecking`，不写入|
 |`Snapshot::Waiting`，或连接返回 `Ok(None)`|状态为 `Status::Loading`，下次轮询重试|
-|`open_read_handle` 阶段的原始 Win32 错误 `5`|唯一的 UAC 触发条件；还需指定 `--allow-uac`，且当前进程未提权|
+|`open_read_handle` 阶段的原始 Win32 错误 `5`|唯一的 UAC 触发条件：当前进程必须未提权且 UAC 策略允许；否则报错退出|
 |其他错误，包括取消 UAC（`1223`）|致命：`run()` 返回错误，进程以退出码 1 结束|
 
 JSONL v1 规则（见 `src/record.rs`、`README.zh-CN.md`）：
@@ -59,7 +59,7 @@ cargo test --locked
 cargo test --locked battle::tests            # 单个模块：main|battle|record|uac|windows|worker
 cargo run --locked -- --help                 # 离线冒烟检查，不连接游戏
 cargo run --release --locked -- --output-dir ./captures   # 实战采集：须先获得明确授权；按 Ctrl+C 停止
-cargo run --release --locked -- --allow-uac  # 仅在普通运行输出 open_read_handle 和 os error 5 之后使用
+cargo run --release --locked -- --allow-uac  # 无终端时显式允许请求 UAC；实战采集仍须授权
 ```
 
 `src/main.rs` 开头用 `compile_error!` 拒绝 Windows x86-64 以外的所有目标，所以在 Linux 或 macOS 上连 `cargo check` 都会失败；在这些平台上运行 workspace 命令时必须用 `-p` 指定包。
@@ -104,7 +104,7 @@ scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版
 - **只读**：进程访问权限不超过 `PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ`。不使用 `WriteProcessMemory`，不注入，不绕过保护。
 - **身份校验**：发布者、PE 头和句柄身份的校验都要在打开读取句柄之前完成。存在多个 `Arknights.exe` 进程时，不从中挑选。
 - **UAC**：
-  - 必须显式指定 `--allow-uac` 才会启用。GUI 每次点“启动”都会传这个参数，因此点“启动”即视为同意。
+  - 默认仅当标准输入、标准输出和标准错误都连接终端时允许请求 UAC。`--allow-uac` 和 `--no-uac` 优先于默认策略，且不能同时使用。后台覆盖层仅在收到 `--allow-uac` 时转发；GUI 每次点“启动”都会传入。
   - 每次运行最多请求一次，因为 `Consent` 在启动子进程之前就已消耗。
   - 只按上表中的条件触发。
   - 不静默提权；用户取消后不再重试。

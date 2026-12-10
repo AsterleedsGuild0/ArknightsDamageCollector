@@ -11,7 +11,9 @@ pub const USAGE: &str = "Usage: arknights-damage-overlay [--collector <exe>] [--
     the game.\n\n\
     --output-dir: capture directory passed to the collector\n\
     (default: %LOCALAPPDATA%\\ArknightsDamageCollector\\captures).\n\
-    --allow-uac: passed to the collector.\n\
+    --allow-uac: allows the collector to ask once for UAC if Windows denies its read handle.\n\
+    The overlay starts the collector in the background without terminal I/O, so it will not\n\
+    ask unless this option is passed. The GUI passes it automatically.\n\
     --scale: size multiplier on top of the game-height based scale (0.25 to 4).\n\
     --anchor: panel top-left corner as fractions of the game client area (default 0.01,0.2).\n\
     --lang: language of the panel, tray menu and messages (default: the Windows display\n\
