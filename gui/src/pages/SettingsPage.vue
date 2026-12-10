@@ -99,8 +99,24 @@ async function save() {
             :step="0.01"
             :hint="t('settings.positionHint')"
             persistent-hint
+            class="mb-6"
           >
             <template #append>{{ percent(settings.draft.anchorY) }}</template>
+          </v-slider>
+          <v-slider
+            v-model="settings.draft.keepSeconds"
+            :label="t('settings.keep')"
+            :min="0"
+            :max="600"
+            :step="5"
+            :hint="t('settings.keepHint')"
+            persistent-hint
+          >
+            <template #append>{{
+              settings.draft.keepSeconds
+                ? t('settings.keepSeconds', { seconds: settings.draft.keepSeconds })
+                : t('settings.keepUntilNext')
+            }}</template>
           </v-slider>
         </v-tabs-window-item>
 

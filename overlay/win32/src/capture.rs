@@ -6,6 +6,7 @@ use std::{
     fs::{self, File},
     io::{self, Read},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 /// Minimum span of game time behind the recent DPS figure.
@@ -39,13 +40,50 @@ pub struct Row {
 
 type Totals = BTreeMap<String, f64>;
 
-#[derive(Default)]
+/// Garrison protocol alternates battles with preparation, which includes events between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Preparation,
+    Battle,
+}
+
+impl Phase {
+    /// The phase a collector status line reports (`Status::message` in `src/main.rs`; change
+    /// both together). Other lines, such as a frame that failed validation, report none.
+    pub fn of(line: &str) -> Option<Self> {
+        match line {
+            "Waiting for the next battle to start." => Some(Self::Preparation),
+            "Battle started; waiting for operator counters."
+            | "Capturing validated damage frames." => Some(Self::Battle),
+            _ => None,
+        }
+    }
+}
+
+/// The damage on the panel: the current round's, or the last battle's until the next battle
+/// starts or, with `keep`, until that long after it ended.
 pub struct Board {
     round: Option<(String, u64, u64)>,
     samples: VecDeque<(f64, Totals)>,
+    /// The round left the panel; its later lines stay off it.
+    closed: bool,
+    keep: Option<Duration>,
+    phase: Option<Phase>,
+    expires: Option<Instant>,
 }
 
 impl Board {
+    pub fn new(keep: Option<Duration>) -> Self {
+        Self {
+            round: None,
+            samples: VecDeque::new(),
+            closed: false,
+            keep,
+            phase: None,
+            expires: None,
+        }
+    }
+
     fn observe(&mut self, entry: Entry) {
         if entry.schema_version != 1 {
             return;
@@ -54,6 +92,9 @@ impl Board {
         if self.round.as_ref() != Some(&round) {
             self.round = Some(round);
             self.samples.clear();
+            self.closed = false;
+        } else if self.closed {
+            return;
         }
         let now = entry.game_seconds;
         let totals = entry
@@ -66,6 +107,33 @@ impl Board {
         while self.samples.len() > 2 && now - self.samples[1].0 >= WINDOW {
             self.samples.pop_front();
         }
+    }
+
+    /// Follows the collector's phase: a battle starting clears the last battle's damage, and a
+    /// battle ending starts the time its damage stays.
+    pub fn follow(&mut self, phase: Phase, now: Instant) {
+        match (self.phase.replace(phase), phase) {
+            (Some(Phase::Preparation), Phase::Battle) => self.close(),
+            (Some(Phase::Battle), Phase::Preparation) => {
+                self.expires = self.keep.map(|keep| now + keep);
+            }
+            _ => {}
+        }
+    }
+
+    /// Clears the last battle's damage once its time is up; returns whether it did.
+    pub fn expire(&mut self, now: Instant) -> bool {
+        if self.expires.is_none_or(|at| now < at) {
+            return false;
+        }
+        self.close();
+        true
+    }
+
+    fn close(&mut self) {
+        self.samples.clear();
+        self.closed = true;
+        self.expires = None;
     }
 
     pub fn seconds(&self) -> Option<f64> {
@@ -167,6 +235,10 @@ mod tests {
         board.observe(serde_json::from_str(text).unwrap());
     }
 
+    fn totals(board: &Board) -> Vec<f64> {
+        board.rows().iter().map(|row| row.total).collect()
+    }
+
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("adc-overlay-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -183,7 +255,7 @@ mod tests {
         let mut writer = File::create(&path).unwrap();
         write!(writer, "{first}\n{head}").unwrap();
         let mut tail = Tail::open(&path).unwrap();
-        let mut board = Board::default();
+        let mut board = Board::new(None);
 
         tail.poll(&mut board).unwrap();
         assert_eq!(board.rows()[0].total, 100.0);
@@ -197,7 +269,7 @@ mod tests {
 
     #[test]
     fn a_new_round_replaces_totals_instead_of_adding_to_them() {
-        let mut board = Board::default();
+        let mut board = Board::new(None);
         observe(&mut board, &line(1, 1.0, 100.0));
         observe(&mut board, &line(1, 2.0, 300.0));
         assert_eq!(board.rows()[0].total, 300.0);
@@ -210,7 +282,7 @@ mod tests {
 
     #[test]
     fn recent_dps_spans_at_least_five_game_seconds() {
-        let mut board = Board::default();
+        let mut board = Board::new(None);
         observe(&mut board, &line(1, 0.0, 0.0));
         observe(&mut board, &line(1, 0.5, 50.0));
         assert_eq!(board.rows()[0].dps, None);
@@ -224,6 +296,64 @@ mod tests {
         }
         // Baseline is t=5 (total 0): 500 damage over 5 s.
         assert_eq!(board.rows()[0].dps, Some(100.0));
+    }
+
+    #[test]
+    fn keeps_the_last_battle_until_the_next_battle_starts() {
+        let start = Instant::now();
+        let mut board = Board::new(None);
+        board.follow(Phase::Preparation, start);
+        board.follow(Phase::Battle, start);
+        observe(&mut board, &line(1, 30.0, 500.0));
+        board.follow(Phase::Preparation, start);
+        // Events between battles report preparation again; nothing expires without `keep`.
+        board.follow(Phase::Preparation, start + Duration::from_secs(60));
+        assert!(!board.expire(start + Duration::from_secs(3600)));
+        assert_eq!(totals(&board), [500.0]);
+
+        board.follow(Phase::Battle, start + Duration::from_secs(3601));
+        assert!(board.rows().is_empty());
+        assert_eq!(board.seconds(), None);
+        observe(&mut board, &line(3, 9.0, 40.0));
+        assert_eq!(totals(&board), [40.0]);
+    }
+
+    #[test]
+    fn clears_the_last_battle_once_its_time_after_the_battle_is_up() {
+        let start = Instant::now();
+        let keep = Duration::from_secs(30);
+        let mut board = Board::new(Some(keep));
+        board.follow(Phase::Battle, start);
+        observe(&mut board, &line(1, 30.0, 500.0));
+        // A battle with no new frames is still running: its damage does not expire.
+        assert!(!board.expire(start + Duration::from_secs(600)));
+
+        let end = start + Duration::from_secs(600);
+        board.follow(Phase::Preparation, end);
+        assert!(!board.expire(end + keep - Duration::from_millis(1)));
+        assert_eq!(totals(&board), [500.0]);
+        assert!(board.expire(end + keep));
+        assert!(board.rows().is_empty());
+        // A late line of the cleared round stays off the panel; the next round shows at once.
+        observe(&mut board, &line(1, 31.0, 520.0));
+        assert!(board.rows().is_empty());
+        observe(&mut board, &line(3, 9.0, 40.0));
+        assert_eq!(totals(&board), [40.0]);
+    }
+
+    #[test]
+    fn a_new_battle_cancels_the_time_left_for_the_last_one() {
+        let start = Instant::now();
+        let keep = Duration::from_secs(30);
+        let mut board = Board::new(Some(keep));
+        board.follow(Phase::Battle, start);
+        observe(&mut board, &line(1, 30.0, 500.0));
+        board.follow(Phase::Preparation, start);
+        board.follow(Phase::Battle, start + Duration::from_secs(10));
+        assert!(board.rows().is_empty());
+        observe(&mut board, &line(3, 9.0, 40.0));
+        assert!(!board.expire(start + keep));
+        assert_eq!(totals(&board), [40.0]);
     }
 
     #[test]

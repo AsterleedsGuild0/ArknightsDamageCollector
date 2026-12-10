@@ -1,14 +1,14 @@
 use crate::text::Lang;
-use std::{ffi::OsString, path::PathBuf};
+use std::{ffi::OsString, path::PathBuf, time::Duration};
 
 pub const USAGE: &str = "Usage: arknights-damage-overlay [--collector <exe>] [--output-dir <directory>] [--allow-uac]\n\
-    [--scale <factor>] [--anchor <x>,<y>] [--lang <en|zh-CN>] [--operators <file>]\n\n\
+    [--scale <factor>] [--anchor <x>,<y>] [--keep <seconds>] [--lang <en|zh-CN>] [--operators <file>]\n\n\
     Starts arknights-damage-collector (default: next to this program) and shows per-operator\n\
     damage over the game window. On Windows, use the tray icon to hide the panel or exit; the\n\
     overlay also exits a few seconds after the game closes. Under Wine/Proton there is no tray,\n\
     and the overlay exits if the game window does not appear within a minute. The panel shows\n\
     while the game window is active; under Wine/Proton it appears once the pointer is over\n\
-    the game.\n\n\
+    the game. The panel clears when a battle starts.\n\n\
     --output-dir: capture directory passed to the collector\n\
     (default: %LOCALAPPDATA%\\ArknightsDamageCollector\\captures).\n\
     --allow-uac: allows the collector to ask once for UAC if Windows denies its read handle.\n\
@@ -16,6 +16,8 @@ pub const USAGE: &str = "Usage: arknights-damage-overlay [--collector <exe>] [--
     ask unless this option is passed. The GUI passes it automatically.\n\
     --scale: size multiplier on top of the game-height based scale (0.25 to 4).\n\
     --anchor: panel top-left corner as fractions of the game client area (default 0.01,0.2).\n\
+    --keep: seconds a battle's damage stays on the panel after the battle ends (0 to 3600;\n\
+    default 0 keeps it until the next battle starts).\n\
     --lang: language of the panel, tray menu and messages (default: the Windows display\n\
     language if it is Simplified Chinese, else English).\n\
     --operators: operator names, a copy of MAA's battle_data.json. Without it, or if it cannot\n\
@@ -29,6 +31,8 @@ pub struct Options {
     pub allow_uac: bool,
     pub scale: f32,
     pub anchor: (f32, f32),
+    /// How long a battle's damage stays after the battle ends; `None` until the next one starts.
+    pub keep: Option<Duration>,
     /// `None` follows the Windows display language.
     pub lang: Option<Lang>,
     /// `None` reads `operators.json` next to this program, if it exists.
@@ -43,6 +47,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
         allow_uac: false,
         scale: 1.0,
         anchor: (0.01, 0.2),
+        keep: None,
         lang: None,
         operators: None,
     };
@@ -71,6 +76,14 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
                     .to_str()
                     .and_then(anchor)
                     .ok_or("--anchor takes <x>,<y> fractions from 0 to 1")?
+            }
+            Some("--keep") => {
+                let seconds = value()?
+                    .to_str()
+                    .and_then(|text| text.parse::<u64>().ok())
+                    .filter(|seconds| *seconds <= 3600)
+                    .ok_or("--keep takes whole seconds from 0 to 3600")?;
+                options.keep = (seconds > 0).then(|| Duration::from_secs(seconds));
             }
             Some("--lang") => {
                 options.lang = Some(
@@ -112,5 +125,16 @@ mod tests {
         assert_eq!(lang_command("lang"), None);
         assert_eq!(lang_command("scale 2"), None);
         assert_eq!(lang_command(""), None);
+    }
+
+    #[test]
+    fn keep_zero_lasts_until_the_next_battle() {
+        let keep = |value: &str| {
+            parse(["--keep", value].map(OsString::from)).map(|options| options.unwrap().keep)
+        };
+        assert_eq!(keep("30"), Ok(Some(Duration::from_secs(30))));
+        assert_eq!(keep("0"), Ok(None));
+        assert!(keep("3601").is_err());
+        assert!(keep("2.5").is_err());
     }
 }

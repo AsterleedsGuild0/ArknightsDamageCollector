@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::io::{self, ErrorKind};
 
@@ -10,6 +11,9 @@ const ADDRESS_LIMIT: u64 = 0x7fff_ffff_ffff;
 const CLASS_PARENT: u64 = 88;
 const STATIC_FIELDS: u64 = 184;
 const NATIVE: u64 = 16;
+/// `BattleController.<playerSide>k__BackingField`: 1 while a garrison protocol battle runs, 0
+/// during preparation and events. The clock restarts for both, so it is what tells them apart.
+const PLAYER_SIDE: u64 = 24;
 const LOGGER: u64 = 224;
 const LEVEL: u64 = 352;
 const GAME_MODE: u64 = 376;
@@ -40,7 +44,14 @@ pub(crate) struct Image {
 
 pub(crate) enum Snapshot {
     Waiting,
-    Live(Frame),
+    Live(Frame, Phase),
+}
+
+/// Garrison protocol alternates battles with preparation, which includes events between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Phase {
+    Preparation,
+    Battle,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -83,13 +94,21 @@ impl Decoder {
                 .ok_or_else(|| invalid("round marker overflow"))?;
         }
         self.last = Some((identity, frame, time));
-        Ok(Snapshot::Live(Frame {
-            round_marker: self.round,
-            frame,
-            game_seconds: time as f64 / SECOND as f64,
-            ended: battle.state == 3,
-            operators,
-        }))
+        let phase = if battle.side == 1 {
+            Phase::Battle
+        } else {
+            Phase::Preparation
+        };
+        Ok(Snapshot::Live(
+            Frame {
+                round_marker: self.round,
+                frame,
+                game_seconds: time as f64 / SECOND as f64,
+                ended: battle.state == 3,
+                operators,
+            },
+            phase,
+        ))
     }
 }
 
@@ -103,6 +122,7 @@ struct Battle {
     statics: u64,
     tick: [u8; 12],
     state: u32,
+    side: u32,
 }
 
 impl Battle {
@@ -199,10 +219,13 @@ impl<M: Memory> Reader<'_, M> {
             statics,
             tick: self.bytes(statics, CLOCK)?,
             state: word32(&self.bytes::<4>(controller, STATE)?),
+            side: word32(&self.bytes::<4>(controller, PLAYER_SIDE)?),
         };
         require(
-            battle.state <= 3 && (0..MAX_SECONDS * SECOND).contains(&battle.time()),
-            "invalid battle clock or state",
+            battle.state <= 3
+                && battle.side <= 1
+                && (0..MAX_SECONDS * SECOND).contains(&battle.time()),
+            "invalid battle clock, state or side",
         )?;
         Ok(Some(battle))
     }
@@ -255,6 +278,7 @@ impl<M: Memory> Reader<'_, M> {
                 && self.ptr(stats, ROWS)? == battle.rows
                 && self.ptr(battle.class, STATIC_FIELDS)? == battle.statics
                 && word32(&self.bytes::<4>(controller, STATE)?) == battle.state
+                && word32(&self.bytes::<4>(controller, PLAYER_SIDE)?) == battle.side
                 && self.bytes::<12>(battle.statics, CLOCK)? == battle.tick,
             "battle changed while reading",
         )?;
@@ -500,6 +524,7 @@ mod tests {
             }
             s.clock(60, 2 * SECOND + SECOND / 2);
             s.u32(CTRL + STATE, 1);
+            s.u32(CTRL + PLAYER_SIDE, 1);
             s
         }
 
@@ -556,11 +581,15 @@ mod tests {
         }
     }
 
-    fn live(decoder: &mut Decoder, memory: &impl Memory) -> Frame {
+    fn sample(decoder: &mut Decoder, memory: &impl Memory) -> (Frame, Phase) {
         match decoder.sample(memory, IMAGE).unwrap() {
-            Snapshot::Live(frame) => frame,
+            Snapshot::Live(frame, phase) => (frame, phase),
             Snapshot::Waiting => panic!("expected live battle"),
         }
+    }
+
+    fn live(decoder: &mut Decoder, memory: &impl Memory) -> Frame {
+        sample(decoder, memory).0
     }
 
     #[test]
@@ -638,6 +667,23 @@ mod tests {
     }
 
     #[test]
+    fn tells_battle_from_preparation_by_player_side() {
+        let mut scene = Scene::new();
+        let mut decoder = Decoder::default();
+        let (battle, phase) = sample(&mut decoder, &scene);
+        assert_eq!(phase, Phase::Battle);
+        scene.u32(CTRL + PLAYER_SIDE, 0);
+        scene.clock(3, SECOND / 10);
+        let (preparation, phase) = sample(&mut decoder, &scene);
+        assert_eq!(phase, Phase::Preparation);
+        assert_eq!(preparation.round_marker, battle.round_marker + 1);
+        scene.u32(CTRL + PLAYER_SIDE, 2);
+        assert!(
+            matches!(decoder.sample(&scene, IMAGE), Err(error) if error.kind() == ErrorKind::InvalidData && error.to_string().contains("side"))
+        );
+    }
+
+    #[test]
     fn rejects_duplicates_wrong_owner_and_bad_damage() {
         let mut scene = Scene::new();
         let mut decoder = Decoder::default();
@@ -679,7 +725,12 @@ mod tests {
         let scene = Scene::new();
         let mut decoder = Decoder::default();
         let initial = live(&mut decoder, &scene).round_marker;
-        for change in [CLOCK_AT, CTRL + LOGGER, CTRL + GAME_MODE] {
+        for change in [
+            CLOCK_AT,
+            CTRL + LOGGER,
+            CTRL + GAME_MODE,
+            CTRL + PLAYER_SIDE,
+        ] {
             let racing = Racing {
                 scene: &scene,
                 change,

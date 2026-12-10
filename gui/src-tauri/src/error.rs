@@ -23,6 +23,7 @@ pub enum Error {
     },
     ScaleRange,
     AnchorRange,
+    KeepRange,
     RelativeCaptureDir,
     OperatorsUrl,
     AlreadyRunning,

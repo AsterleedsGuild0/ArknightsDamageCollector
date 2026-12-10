@@ -8,6 +8,8 @@ export interface Settings {
   scale: number;
   anchorX: number;
   anchorY: number;
+  /** Seconds a battle's damage stays after it ends; 0 keeps it until the next battle starts. */
+  keepSeconds: number;
   outputDir: string;
   language: Language;
   autoUpdateOperators: boolean;
@@ -66,6 +68,7 @@ export type CommandError =
       kind:
         | 'scaleRange'
         | 'anchorRange'
+        | 'keepRange'
         | 'relativeCaptureDir'
         | 'operatorsUrl'
         | 'alreadyRunning'

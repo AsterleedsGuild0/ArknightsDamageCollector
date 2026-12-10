@@ -39,6 +39,11 @@ const en = {
     horizontal: 'Horizontal position',
     vertical: 'Vertical position',
     positionHint: 'Panel top-left corner as a share of the game window',
+    keep: "Keep the last battle's damage",
+    keepHint:
+      'Counted from the end of a battle. At 0 it stays until the next battle starts; a new battle always clears it.',
+    keepUntilNext: 'Until the next battle',
+    keepSeconds: '{seconds} s',
     captureDir: 'Capture directory',
     captureDirPlaceholder: 'Collector default',
     captureDirHint:
@@ -70,6 +75,7 @@ const en = {
     writeSettings: 'Cannot write {path}: {detail}',
     scaleRange: 'Scale must be between 0.25 and 4.',
     anchorRange: 'Panel position must be between 0 and 1.',
+    keepRange: "The time a battle's damage stays must be between 0 and 600 seconds.",
     relativeCaptureDir: 'The capture directory must be an absolute path.',
     operatorsUrl: 'The custom source URL must start with https://.',
     alreadyRunning: 'The overlay is already running.',
