@@ -58,6 +58,9 @@ pub enum Error {
     Clipboard {
         detail: String,
     },
+    LiveAction {
+        detail: String,
+    },
     DataDir {
         detail: String,
     },

@@ -4,6 +4,9 @@ PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 if ! command -v cargo >/dev/null 2>&1 && [[ -x "$HOME/.cargo/bin/cargo" ]]; then
     export PATH="$HOME/.cargo/bin:$PATH"
 fi
+if ! command -v bun >/dev/null 2>&1 && [[ -x "$HOME/.bun/bin/bun" ]]; then
+    export PATH="$HOME/.bun/bin:$PATH"
+fi
 for tool in cargo bun; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "Missing build tool: $tool. See macos/README.md." >&2

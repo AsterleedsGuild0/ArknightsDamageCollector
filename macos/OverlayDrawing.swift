@@ -6,10 +6,11 @@ struct OverlayTextStyle {
     var line: CGFloat { ceil(font.pointSize * 1.5) }
 
     init(_ source: [String: Any], scale: Double, fallbackSize: Double = 13) {
-        let size = (overlayNumber(source["size"]) ?? fallbackSize) * scale
+        let size = max(1, (overlayNumber(source["size"]) ?? fallbackSize) * scale)
         let bold = source["bold"] as? Bool == true
-        let face = source["font"] as? String ?? ""
-        let base = NSFont(name: face, size: size) ?? NSFont.systemFont(ofSize: size, weight: bold ? .bold : .regular)
+        let face = (source["font"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = (!face.isEmpty ? NSFont(name: face, size: size) : nil)
+            ?? NSFont.systemFont(ofSize: size, weight: bold ? .bold : .regular)
         font = bold ? NSFontManager.shared.convert(base, toHaveTrait: .boldFontMask) : base
         color = overlayColor(source["color"] as? String ?? "#ECEEF0")
     }
@@ -74,7 +75,7 @@ func overlayMeter(_ snapshot: LivePresentation, widget: OverlayWidget, chinese: 
     headerSource["size"] = (overlayNumber(headerSource["size"]) ?? 16) * 0.75
     headerSource["bold"] = true; headerSource["color"] = widget.object("title")["color"]
     let header = OverlayTextStyle(headerSource, scale: scale)
-    let rows = Array(snapshot.rows.prefix(Int(widget.number("maxRows"))))
+    let rows = Array(snapshot.rows.prefix(max(0, Int(widget.number("maxRows")))))
     let fields = widget.fields("columns")
     let nameWidth = max(80 * scale, min(240 * scale, rows.map { name.width($0.name) }.max() ?? 0))
     let widths = fields.map { field -> CGFloat in
@@ -85,28 +86,32 @@ func overlayMeter(_ snapshot: LivePresentation, widget: OverlayWidget, chinese: 
     let result = ["waitingBattle", "waitingDamage", "ended"].contains(snapshot.phase) && !snapshot.rows.isEmpty
     let heading = overlayLabel(result ? "lastBattle" : "damage", chinese: chinese) + (snapshot.gameSeconds.map { String(format: " · %.1f", $0) + overlayLabel("seconds", chinese: chinese) } ?? "")
     let rowHeight = max(name.line, value.line)
-    let headerHeight = fields.isEmpty ? 0 : header.line
+    let headerHeight = rows.isEmpty || fields.isEmpty ? 0 : header.line
     let body = pad + title.line + headerHeight
     let width = max(2 * pad + inset * 2 + nameWidth + widths.reduce(0, +) + gap * Double(fields.count), title.width(heading) + 2 * pad)
     var picture = OverlayPicture(size: NSSize(width: width, height: body + rowHeight * Double(rows.count) + pad))
     let bar = overlayColor(widget.text("barColor"))
     for (index, row) in rows.enumerated() {
         let top = body + Double(index) * rowHeight
-        picture.operations.append(.fill(NSRect(x: pad, y: top, width: (width - 2 * pad) * row.share,
-                                              height: rowHeight), bar))
+        let barWidth = (width - 2 * pad) * min(1, max(0, row.share))
+        if barWidth > 0 {
+            picture.operations.append(.fill(NSRect(x: pad, y: top, width: barWidth, height: rowHeight), bar))
+        }
         picture.text(row.name, NSRect(x: pad + inset, y: top, width: nameWidth, height: rowHeight), name)
     }
     picture.text(heading, NSRect(x: pad, y: pad, width: width - 2 * pad, height: title.line), title)
-    var x = pad + inset + nameWidth
-    for (index, field) in fields.enumerated() {
-        x += gap
-        picture.text(overlayLabel(field, chinese: chinese), NSRect(x: x, y: pad + title.line,
-                         width: widths[index], height: headerHeight), header, .right)
-        for (rowIndex, row) in rows.enumerated() {
-            picture.text(overlayCell(row, field), NSRect(x: x, y: body + Double(rowIndex) * rowHeight,
-                             width: widths[index], height: rowHeight), value, .right)
+    if headerHeight > 0 {
+        var x = pad + inset + nameWidth
+        for (index, field) in fields.enumerated() {
+            x += gap
+            picture.text(overlayLabel(field, chinese: chinese), NSRect(x: x, y: pad + title.line,
+                             width: widths[index], height: headerHeight), header, .right)
+            for (rowIndex, row) in rows.enumerated() {
+                picture.text(overlayCell(row, field), NSRect(x: x, y: body + Double(rowIndex) * rowHeight,
+                                 width: widths[index], height: rowHeight), value, .right)
+            }
+            x += widths[index]
         }
-        x += widths[index]
     }
     return picture
 }
@@ -124,9 +129,10 @@ func overlayCurve(_ history: OverlayHistory, widget: OverlayWidget, chinese: Boo
     let scale = widget.scale, pad = 8 * scale, gap = 8 * scale
     let title = OverlayTextStyle(widget.object("title"), scale: scale)
     let axis = OverlayTextStyle(widget.object("axis"), scale: scale)
-    let plotWidth = widget.number("width") * scale, plotHeight = widget.number("height") * scale
-    let window = widget.number("windowSeconds"), metric = widget.text("metric")
-    let palette = (widget.values["palette"] as? [String] ?? ["#49CFF5"]).map(overlayColor)
+    let plotWidth = max(1, widget.number("width") * scale), plotHeight = max(1, widget.number("height") * scale)
+    let window = max(1, widget.number("windowSeconds")), metric = widget.text("metric")
+    let rawPalette = (widget.values["palette"] as? [String]).flatMap { $0.isEmpty ? nil : $0 } ?? ["#49CFF5"]
+    let palette = rawPalette.map(overlayColor)
     let (start, series) = history.series(metric: metric, total: widget.text("series") == "total", window: window, limit: palette.count)
     let labels = series.map { $0.id == "total" ? overlayLabel("total", chinese: chinese) : $0.name }
     let swatch = axis.font.pointSize * 2 / 3
@@ -147,7 +153,7 @@ func overlayCurve(_ history: OverlayHistory, widget: OverlayWidget, chinese: Boo
         for (seconds, value) in line.points {
             if let value = value {
                 segment.append(NSPoint(x: plot.minX + (seconds - start) / window * plot.width,
-                                       y: plot.maxY - min(1, value / ceiling) * plot.height))
+                                       y: plot.maxY - min(1, max(0, value / ceiling)) * plot.height))
             } else {
                 if segment.count > 1 { picture.operations.append(.line(segment, color, widget.number("lineWidth") * scale)) }
                 segment.removeAll(keepingCapacity: true)
@@ -164,7 +170,7 @@ func overlayCurve(_ history: OverlayHistory, widget: OverlayWidget, chinese: Boo
     picture.text("\(Int(window)) " + overlayLabel("seconds", chinese: chinese), NSRect(x: pad, y: pad,
                      width: picture.size.width - 2 * pad, height: title.line), title, .right)
     picture.text(overlayGrouped(ceiling) + (metric == "damage" ? "" : "/s"),
-                 NSRect(x: plot.minX + 2 * scale, y: plot.minY, width: plot.width, height: axis.line), axis)
+                 NSRect(x: plot.minX + 2 * scale, y: plot.minY, width: max(0, plot.width - 4 * scale), height: axis.line), axis)
     return picture
 }
 
@@ -233,9 +239,12 @@ final class OverlayCanvas: NSView {
         if let title = editTitle {
             NSColor(calibratedRed: 0.05, green: 0.3, blue: 0.2, alpha: 0.95).setFill()
             NSRect(x: 0, y: 0, width: bounds.width, height: 22).fill()
-            (title as NSString).draw(at: NSPoint(x: 6, y: 3), withAttributes: [
-                .font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: NSColor.white
-            ])
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineBreakMode = .byTruncatingTail
+            (title as NSString).draw(with: NSRect(x: 6, y: 3, width: max(0, bounds.width - 12), height: 18),
+                options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+                attributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+                             .foregroundColor: NSColor.white, .paragraphStyle: paragraph])
             NSColor.systemGreen.setStroke()
             let border = NSBezierPath(rect: bounds.insetBy(dx: 0.5, dy: 0.5)); border.lineWidth = 1; border.stroke()
         }

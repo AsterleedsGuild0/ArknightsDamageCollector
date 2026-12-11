@@ -47,14 +47,16 @@ final class LiveSession {
                                  revision: revision, observedAt: history.display.map { $0.last.observed_epoch * 1000 }, names: names))
     }
 
-    func setPhase(_ value: String, _ reason: String? = nil) {
+    @discardableResult func setPhase(_ value: String, _ reason: String? = nil) -> Bool {
         let changed = phase != value || detail != reason
         phase = value; detail = reason
         if changed { emit() }
+        return changed
     }
 
     func start() {
         guard !preparing, !closing else { return }
+        timer?.invalidate()
         preparing = true; emit()
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             self?.pollGame(); self?.refreshHealth()
@@ -110,7 +112,8 @@ final class LiveSession {
     }
 
     func pause() {
-        monitoring = false; stopReader(); history.suspendRecent(); setPhase("paused"); emit()
+        monitoring = false; stopReader(); history.suspendRecent()
+        if !setPhase("paused") { emit() }
     }
 
     func resume() {
@@ -127,9 +130,9 @@ final class LiveSession {
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: clientIdentifier)
         guard apps.count == 1, let app = apps.first, let url = app.bundleURL else {
             if apps.count > 1 {
-                stopReader(); history.disconnect(); setPhase("error", "Multiple existing clients are running.")
+                stopReader(); history.disconnect(); battleWasActive = nil; setPhase("error", "Multiple existing clients are running.")
             } else if gameProcess?.isRunning != true {
-                stopReader(); history.disconnect(); activePID = nil; blockedPID = nil
+                stopReader(); history.disconnect(); battleWasActive = nil; activePID = nil; blockedPID = nil
                 if phase != "error" { setPhase("waitingGame") }
             }
             return
@@ -139,11 +142,11 @@ final class LiveSession {
         }
         let pid = app.processIdentifier
         if reader != nil {
-            if activePID != pid { stopReader(); history.disconnect() }
+            if activePID != pid { stopReader(); history.disconnect(); battleWasActive = nil }
             return
         }
         guard Date() >= retryAfter, blockedPID != pid else { return }
-        if activePID != pid { history.disconnect(); activePID = pid; blockedPID = nil; failures = 0 }
+        if activePID != pid { history.disconnect(); battleWasActive = nil; activePID = pid; blockedPID = nil; failures = 0 }
         startReader(pid: pid, app: url)
     }
 
@@ -192,16 +195,23 @@ final class LiveSession {
                     if self.reader === process { self.reader = nil; self.connected = false }
                     if self.closing { self.finishClose(); return }
                     guard self.generation == token else { return }
-                    self.history.suspendRecent(); self.failures += 1; self.retryAfter = Date().addingTimeInterval(3)
+                    self.history.suspendRecent(); self.retryAfter = Date().addingTimeInterval(3)
+                    let emitted: Bool
                     if let failure = failure {
-                        self.blockedPID = pid; self.setPhase("error", failure)
+                        self.failures += 1; self.blockedPID = pid; emitted = self.setPhase("error", failure)
                     } else if [65, 66, 75].contains(code) {
-                        self.blockedPID = pid
-                        self.setPhase("error", code == 75 ? "Another collector is already running." : "The existing collector could not read this client (\(code)).")
-                    } else if code != 0 && self.failures >= 3 {
-                        self.blockedPID = pid; self.setPhase("error", "The collector disconnected repeatedly. Resume to retry.")
-                    } else { self.setPhase("starting") }
-                    self.emit()
+                        self.failures += 1; self.blockedPID = pid
+                        emitted = self.setPhase("error", code == 75 ? "Another collector is already running." : "The existing collector could not read this client (\(code)).")
+                    } else if code == 67 {
+                        // UnityFramework is not loaded yet during game launch; retry without blocking this PID.
+                        emitted = self.setPhase("starting")
+                    } else {
+                        self.failures += 1
+                        if code != 0 && self.failures >= 3 {
+                            self.blockedPID = pid; emitted = self.setPhase("error", "The collector disconnected repeatedly. Resume to retry.")
+                        } else { emitted = self.setPhase("starting") }
+                    }
+                    if !emitted { self.emit() }
                 }
             }
         } catch { connected = false; setPhase("error", error.localizedDescription); retryAfter = Date().addingTimeInterval(5) }

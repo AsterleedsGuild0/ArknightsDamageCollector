@@ -22,7 +22,9 @@ static int resource_lstat(const char *path, struct stat *attributes) {
     if (n < 0) return result;
     target[n] = 0;
     if (!original_length || strncmp(target, original_root, original_length) ||
-        target[original_length] != '/' || strstr(target, "/../") || strstr(target, "/./")) return result;
+        target[original_length] != '/' || strstr(target, "/../") || strstr(target, "/./") ||
+        (n >= 3 && strcmp(target + n - 3, "/..") == 0) ||
+        (n >= 2 && strcmp(target + n - 2, "/.") == 0)) return result;
     return stat(path, attributes);
 }
 __attribute__((used)) static const struct { const void *replacement; const void *original; }

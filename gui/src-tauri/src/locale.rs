@@ -52,7 +52,10 @@ pub fn preferred() -> Vec<String> {
 #[cfg(any(target_os = "macos", test))]
 fn apple_languages(text: &str) -> Vec<String> {
     text.split([',', '(', ')', '\n'])
-        .map(|value| value.trim().trim_matches('"'))
+        .map(|value| {
+            let trimmed = value.trim().trim_matches('"');
+            trimmed.split('@').next().unwrap_or(trimmed)
+        })
         .filter(|value| {
             !value.is_empty()
                 && value
@@ -105,6 +108,12 @@ mod tests {
         assert_eq!(
             apple_languages("(\n    \"zh-Hans-CN\",\n    en-CN\n)"),
             ["zh-Hans-CN", "en-CN"]
+        );
+        assert_eq!(
+            apple_languages(
+                "(\n    \"zh-Hans-CN@calendar=gregorian\",\n    \"en-US@rg=cnzzzz\"\n)"
+            ),
+            ["zh-Hans-CN", "en-US"]
         );
         assert!(apple_languages("()").is_empty());
     }

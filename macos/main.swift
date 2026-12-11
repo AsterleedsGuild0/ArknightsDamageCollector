@@ -16,7 +16,7 @@ do {
     defer { withExtendedLifetime(lock) {} }
     let application = NSApplication.shared
     let delegate = DPSApp(); application.delegate = delegate
-    application.run()
+    withExtendedLifetime(delegate) { application.run() }
 } catch {
     fputs("\(error.localizedDescription)\n", stderr); exit(1)
 }

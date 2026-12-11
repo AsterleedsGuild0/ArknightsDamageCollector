@@ -35,8 +35,15 @@ struct LivePresentation: Codable {
 
 // Presentation names never determine whether a damage observation is accepted.
 final class LiveNames {
+    private static let classes: [String: (String, String)] = [
+        "PIONEER": ("先锋", "Vanguard"), "WARRIOR": ("近卫", "Guard"),
+        "TANK": ("重装", "Defender"), "SNIPER": ("狙击", "Sniper"),
+        "CASTER": ("术师", "Caster"), "MEDIC": ("医疗", "Medic"),
+        "SUPPORT": ("辅助", "Supporter"), "SPECIAL": ("特种", "Specialist"),
+    ]
+
     private let fallback: [String: String]
-    private let table: [String: [String: Any]]
+    private let resolved: [String: (zh: String, en: String)]
     var language: String
 
     init(resources: URL, tableURL: URL?, language: String) {
@@ -46,13 +53,30 @@ final class LiveNames {
         let raw = tableURL.flatMap { try? Data(contentsOf: $0) }
             .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["chars"]
             as? [String: Any] ?? [:]
-        table = raw.compactMapValues { $0 as? [String: Any] }
+        var entries: [(key: String, zh: String, en: String, profession: String?)] = []
+        var professionsByName: [String: Set<String>] = [:]
+        for (key, value) in raw where key.hasPrefix("char_") {
+            guard let item = value as? [String: Any],
+                  let zh = item["name"] as? String, !zh.isEmpty else { continue }
+            let en = (item["name_en"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? zh
+            let profession = (item["profession"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            entries.append((key, zh, en, profession))
+            professionsByName[zh, default: []].insert(profession ?? "")
+        }
+        let shared = Set(professionsByName.filter { $0.value.count > 1 }.keys)
+        var names: [String: (zh: String, en: String)] = [:]
+        for entry in entries {
+            if shared.contains(entry.zh), let code = entry.profession, let label = Self.classes[code] {
+                names[entry.key] = ("\(entry.zh)（\(label.0)）", "\(entry.en) (\(label.1))")
+            } else {
+                names[entry.key] = (entry.zh, entry.en)
+            }
+        }
+        resolved = names
     }
 
     func name(_ id: String) -> String {
-        let entry = table[id]
-        if language == "en", let value = entry?["name_en"] as? String, !value.isEmpty { return value }
-        if let value = entry?["name"] as? String, !value.isEmpty { return value }
+        if let pair = resolved[id] { return language == "en" ? pair.en : pair.zh }
         return fallback[id] ?? id
     }
 }
@@ -118,38 +142,64 @@ struct PendingOverlayLayouts {
 
 // One in-flight write, one latest state and bounded layouts: no growing render backlog.
 final class LiveWriter {
-    private let lock = NSLock()
+    private let condition = NSCondition()
     private var pending: Data?
     private var layouts = PendingOverlayLayouts()
     private var writing = false
+    private var closed = false
     var failed: (() -> Void)?
 
     func send(_ value: LivePresentation) {
         guard var data = try? JSONEncoder().encode(value), data.count < 256 * 1024 else { return }
         data.append(10)
-        lock.lock(); pending = data
-        let start = !writing; writing = true; lock.unlock()
+        condition.lock()
+        guard !closed else { condition.unlock(); return }
+        pending = data
+        let start = !writing; writing = true
+        condition.unlock()
         if start { DispatchQueue.global(qos: .utility).async { self.drain() } }
     }
 
     func layout(_ revision: UInt64, _ id: String, _ values: [String: Double]) {
-        lock.lock(); layouts.append(revision, id, values)
-        let start = !writing; writing = true; lock.unlock()
+        condition.lock()
+        guard !closed else { condition.unlock(); return }
+        layouts.append(revision, id, values)
+        let start = !writing; writing = true
+        condition.unlock()
         if start { DispatchQueue.global(qos: .utility).async { self.drain() } }
+    }
+
+    /// Rejects new messages and waits briefly for queued layouts and the active write to finish.
+    func finish(timeout: TimeInterval = 0.5) {
+        let deadline = Date().addingTimeInterval(timeout)
+        condition.lock()
+        closed = true
+        while writing && Date() < deadline {
+            condition.wait(until: deadline)
+        }
+        condition.unlock()
     }
 
     private func drain() {
         while true {
-            lock.lock()
+            condition.lock()
             let data: Data
             if let layout = layouts.take(), let json = try? JSONEncoder().encode(layout) {
                 var line = Data("layout ".utf8); line.append(json); line.append(10); data = line
             } else if let value = pending {
                 data = value; pending = nil
-            } else { writing = false; lock.unlock(); return }
-            lock.unlock()
+            } else {
+                writing = false; condition.broadcast(); condition.unlock(); return
+            }
+            condition.unlock()
             do { try FileHandle.standardOutput.write(contentsOf: data) }
-            catch { DispatchQueue.main.async { self.failed?() }; return }
+            catch {
+                condition.lock()
+                writing = false; closed = true; condition.broadcast()
+                condition.unlock()
+                DispatchQueue.main.async { self.failed?() }
+                return
+            }
         }
     }
 }

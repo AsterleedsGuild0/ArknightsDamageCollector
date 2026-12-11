@@ -17,23 +17,33 @@ const rows = computed(() =>
       ),
 );
 const resume = computed(() => ['paused', 'error'].includes(live.snapshot.phase));
-const number = (value: number | null) =>
-  value === null
-    ? '—'
-    : new Intl.NumberFormat(locale.value, {
-        minimumFractionDigits: 2,
-        maximumFractionDigits: 2,
-      }).format(value);
-const observed = computed(() =>
-  live.snapshot.observedAt === null
-    ? '—'
-    : new Intl.DateTimeFormat(locale.value, {
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-        hour12: false,
-      }).format(live.snapshot.observedAt),
+const numberFormat = computed(
+  () =>
+    new Intl.NumberFormat(locale.value, {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }),
 );
+const timeFormat = computed(
+  () =>
+    new Intl.DateTimeFormat(locale.value, {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }),
+);
+const number = (value: number | null) => (value === null ? '—' : numberFormat.value.format(value));
+const observed = computed(() =>
+  live.snapshot.observedAt === null ? '—' : timeFormat.value.format(live.snapshot.observedAt),
+);
+const errorBanner = computed(() => {
+  if (live.error) return live.error;
+  if (overlay.error) return overlay.error;
+  if (overlay.exitMessage && overlay.exitMessage !== live.snapshot.detail)
+    return overlay.exitMessage;
+  return null;
+});
 </script>
 
 <template>
@@ -44,8 +54,10 @@ const observed = computed(() =>
           live.label
         }}</v-chip>
         <span v-if="live.snapshot.round !== null" class="text-medium-emphasis">
-          {{ t('live.group', { number: live.snapshot.round }) }} ·
-          {{ live.snapshot.groupState ? t(`live.groups.${live.snapshot.groupState}`) : '' }}
+          {{ t('live.group', { number: live.snapshot.round })
+          }}<template v-if="live.snapshot.groupState">
+            · {{ t(`live.groups.${live.snapshot.groupState}`) }}</template
+          >
         </span>
         <span class="text-medium-emphasis">{{ t('live.updated', { time: observed }) }}</span>
       </div>
@@ -75,16 +87,15 @@ const observed = computed(() =>
           <div class="text-h4 metric-value">{{ number(live.snapshot.recentHps) }}</div>
         </div>
       </div>
-      <v-alert v-if="live.snapshot.detail" type="warning" variant="tonal" class="mt-4">{{
-        live.snapshot.detail
-      }}</v-alert>
       <v-alert
-        v-if="live.error || overlay.error || overlay.exitMessage"
-        type="error"
+        v-if="live.snapshot.detail"
+        :type="live.snapshot.phase === 'error' ? 'error' : 'warning'"
         variant="tonal"
         class="mt-4"
+        >{{ live.snapshot.detail }}</v-alert
       >
-        {{ live.error || overlay.error || overlay.exitMessage }}
+      <v-alert v-if="errorBanner" type="error" variant="tonal" class="mt-4">
+        {{ errorBanner }}
       </v-alert>
     </v-card-text>
     <v-card-actions class="px-4 pb-4">
@@ -93,8 +104,9 @@ const observed = computed(() =>
         :prepend-icon="mdiPlay"
         variant="flat"
         color="primary"
+        :disabled="overlay.busy"
         :loading="overlay.busy"
-        @click="overlay.start"
+        @click="live.start"
         >{{ t('live.start') }}</v-btn
       >
       <v-btn

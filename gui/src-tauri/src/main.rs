@@ -394,9 +394,11 @@ async fn live_action(session: State<'_, Session>, action: LiveAction) -> Result<
                     LiveAction::ShowGame => "show-game",
                 })
             })
-            .map_err(Error::start)?;
+            .map_err(|error| Error::LiveAction {
+                detail: error.to_string(),
+            })?;
         if !sent {
-            return Err(Error::StartOverlay {
+            return Err(Error::LiveAction {
                 detail: "The live session is stopped.".into(),
             });
         }
@@ -405,7 +407,7 @@ async fn live_action(session: State<'_, Session>, action: LiveAction) -> Result<
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (session, action);
-        Err(Error::StartOverlay {
+        Err(Error::LiveAction {
             detail: "Native live statistics are unavailable on this platform.".into(),
         })
     }

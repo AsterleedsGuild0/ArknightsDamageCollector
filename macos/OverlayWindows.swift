@@ -98,6 +98,7 @@ final class NativeOverlay {
 
     func close() {
         timer?.invalidate(); timer = nil
+        hideAll()
         windows.values.forEach { $0.panel.close() }; windows.removeAll()
     }
 
@@ -177,10 +178,10 @@ final class NativeOverlay {
                 let scale = widget.scale * min(3, max(0.75, game.frame.height / 1080))
                 guard scale.isFinite, scale > 0,
                       let picture = overlayHead(row, widget: widget, scale: scale, chinese: chinese) else { continue }
-                let id = "head-\(index)", window = ownedWindow(id)
                 let x = spot.point.x - picture.size.width / 2
                 let y = spot.point.y - spot.tile * 1.3 - picture.size.height - widget.number("offsetY") * scale
                 guard x >= 0, y >= 0, x + picture.size.width <= game.frame.width, y + picture.size.height <= game.frame.height else { continue }
+                let id = "head-\(index)", window = ownedWindow(id)
                 shown.insert(id)
                 if window.version != version {
                     window.canvas.picture = picture; window.canvas.background = overlayColor(widget.text("background"))
@@ -199,33 +200,37 @@ final class NativeOverlay {
     private func ownedWindow(_ id: String) -> OverlayWindow {
         if let window = windows[id] { return window }
         let window = OverlayWindow(); window.panel.title = "Arknights · \(id)"
-        window.canvas.pressed = { [weak self, weak window] point in
-            guard let self = self, self.editing, let window = window else { return }
-            let widget = self.configuration.widget(id)
-            window.dragOrigin = (point, window.panel.frame, ["x": widget.number("x"), "y": widget.number("y")])
-            window.dragChanges.removeAll()
-        }
-        window.canvas.dragged = { [weak self, weak window] point, finished in
-            guard let self = self, self.editing, let window = window, let origin = window.dragOrigin,
-                  let game = self.game else { return }
-            // A release reports the current layout, including any form update received during
-            // the gesture. Reapplying the last mouse position here would undo that update.
-            if finished { self.finishDrag(id, window); self.refresh(); return }
-            let x = min(max(game.frame.minX, origin.frame.minX + point.x - origin.point.x), game.frame.maxX - window.panel.frame.width)
-            let y = min(max(game.frame.minY, origin.frame.minY + point.y - origin.point.y), game.frame.maxY - window.panel.frame.height)
-            window.panel.setFrameOrigin(NSPoint(x: x, y: y))
-            let movedX = point.x != origin.point.x || window.dragChanges["x"] != nil
-            let movedY = point.y != origin.point.y || window.dragChanges["y"] != nil
-            let normalizedX = point.x == origin.point.x ? origin.coordinates["x"]! : (x - game.frame.minX) / game.frame.width
-            let normalizedY = point.y == origin.point.y ? origin.coordinates["y"]! : (game.frame.maxY - y - window.panel.frame.height) / game.frame.height
-            window.dragChanges = self.configuration.move(id, x: movedX ? normalizedX : nil, y: movedY ? normalizedY : nil)
-        }
-        window.canvas.scrolled = { [weak self] amount in
-            guard let self = self, self.editing else { return }
-            let previous = self.configuration.widget(id).scale
-            let layout = self.configuration.move(id, scale: previous * pow(1.1, amount))
-            guard self.configuration.widget(id).scale != previous else { return }
-            self.version += 1; self.refresh(); self.onLayout(self.configuration.revision, id, layout)
+        if ["meter", "status", "curve"].contains(id) {
+            window.canvas.pressed = { [weak self, weak window] point in
+                guard let self = self, self.editing, let window = window else { return }
+                let widget = self.configuration.widget(id)
+                window.dragOrigin = (point, window.panel.frame, ["x": widget.number("x"), "y": widget.number("y")])
+                window.dragChanges.removeAll()
+            }
+            window.canvas.dragged = { [weak self, weak window] point, finished in
+                guard let self = self, self.editing, let window = window, let origin = window.dragOrigin,
+                      let game = self.game else { return }
+                // A release reports the current layout, including any form update received during
+                // the gesture. Reapplying the last mouse position here would undo that update.
+                if finished { self.finishDrag(id, window); self.refresh(); return }
+                let maxX = max(game.frame.minX, game.frame.maxX - window.panel.frame.width)
+                let maxY = max(game.frame.minY, game.frame.maxY - window.panel.frame.height)
+                let x = max(game.frame.minX, min(origin.frame.minX + point.x - origin.point.x, maxX))
+                let y = max(game.frame.minY, min(origin.frame.minY + point.y - origin.point.y, maxY))
+                window.panel.setFrameOrigin(NSPoint(x: x, y: y))
+                let movedX = point.x != origin.point.x || window.dragChanges["x"] != nil
+                let movedY = point.y != origin.point.y || window.dragChanges["y"] != nil
+                let normalizedX = point.x == origin.point.x ? origin.coordinates["x"]! : (x - game.frame.minX) / game.frame.width
+                let normalizedY = point.y == origin.point.y ? origin.coordinates["y"]! : (game.frame.maxY - y - window.panel.frame.height) / game.frame.height
+                window.dragChanges = self.configuration.move(id, x: movedX ? normalizedX : nil, y: movedY ? normalizedY : nil)
+            }
+            window.canvas.scrolled = { [weak self, weak window] amount in
+                guard let self = self, self.editing, window?.dragOrigin == nil else { return }
+                let previous = self.configuration.widget(id).scale
+                let layout = self.configuration.move(id, scale: previous * pow(1.1, amount))
+                guard self.configuration.widget(id).scale != previous else { return }
+                self.version += 1; self.refresh(); self.onLayout(self.configuration.revision, id, layout)
+            }
         }
         windows[id] = window; return window
     }

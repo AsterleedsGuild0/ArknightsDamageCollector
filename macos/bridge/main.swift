@@ -27,7 +27,12 @@ do {
     let session = LiveSession(resources: resources, captureDirectory: captures, names: names) { value in
         writer.send(value); overlay.accept(value)
     }
-    session.onClosed = { overlay.close(); withExtendedLifetime(instance) {}; exit(0) }
+    session.onClosed = {
+        overlay.close()
+        writer.finish(timeout: 0.5)
+        withExtendedLifetime(instance) {}
+        exit(0)
+    }
     writer.failed = { session.close() }
     signal(SIGPIPE, SIG_IGN)
     signal(SIGTERM, SIG_IGN); signal(SIGINT, SIG_IGN)
@@ -44,7 +49,8 @@ do {
             pending.append(chunk)
             if pending.count > 256 * 1024 { break }
             while let newline = pending.firstIndex(of: 10) {
-                let command = String(data: pending.prefix(upTo: newline), encoding: .utf8) ?? ""
+                var command = String(data: pending.prefix(upTo: newline), encoding: .utf8) ?? ""
+                if command.hasSuffix("\r") { command.removeLast() }
                 pending.removeSubrange(...newline)
                 DispatchQueue.main.async {
                     switch command {

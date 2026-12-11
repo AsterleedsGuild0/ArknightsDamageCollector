@@ -47,8 +47,8 @@ const zhCN: Messages = {
     empty: '进入卫戍协议战斗后，伤害和治疗读数会实时显示在这里。',
     note: '平均 DPS、HPS 按游戏战斗时间计算；近 5 秒使用窗口内可用样本，暂停或延迟时清空。治疗量沿用客户端计数，过量治疗是否计入尚未验证。回合间保留最后观测值，不保证是最终结算。',
     captureDirHint:
-      '填写 macOS 绝对路径；留空使用 Application Support/ArknightsDamageCollector/Captures。下次启动应用时生效。',
-    restartNames: ' 重新启动应用后使用更新的名称。',
+      '填写 macOS 绝对路径；留空使用 Application Support/ArknightsDamageCollector/Captures。下次启动覆盖层时生效。',
+    restartNames: '重新启动覆盖层后使用更新的名称。',
     groups: {
       active: '本回合',
       lastObserved: '上次观测',
@@ -200,6 +200,7 @@ const zhCN: Messages = {
     overlayConfig: '设置已保存，但无法更新正在运行的覆盖层：{detail}',
     overlayEdit: '无法切换覆盖层的编辑模式：{detail}',
     clipboard: '无法写入剪贴板：{detail}',
+    liveAction: '无法控制实时采集：{detail}',
     dataDir: '无法定位数据目录：{detail}',
     readOperators: '无法读取 {path}：{detail}',
     writeOperators: '无法写入 {path}：{detail}',

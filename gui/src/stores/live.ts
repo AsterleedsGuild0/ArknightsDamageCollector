@@ -30,22 +30,42 @@ export const useLiveStore = defineStore('live', () => {
   let channel: Channel<LiveSnapshot> | undefined;
 
   async function load() {
-    nativeStats.value = (await runtimeCapabilities()).nativeStats;
+    try {
+      nativeStats.value = (await runtimeCapabilities()).nativeStats;
+    } catch {
+      nativeStats.value = false;
+    }
+  }
+
+  async function ensureSubscribed(): Promise<boolean> {
+    if (!nativeStats.value) return false;
+    if (channel) return true;
+    const next = new Channel<LiveSnapshot>((value) => {
+      if (value.revision >= snapshot.value.revision) snapshot.value = value;
+    });
+    channel = next;
+    try {
+      await subscribeLive(next);
+      return true;
+    } catch (cause) {
+      if (channel === next) channel = undefined;
+      failure.value = cause;
+      return false;
+    }
   }
 
   async function connect() {
-    if (!nativeStats.value || channel) return;
-    channel = new Channel<LiveSnapshot>((value) => {
-      if (value.revision >= snapshot.value.revision) snapshot.value = value;
-    });
-    try {
-      await subscribeLive(channel);
-      await useOverlayStore().refresh();
-      if (!useOverlayStore().running) await useOverlayStore().start();
-    } catch (cause) {
-      channel = undefined;
-      failure.value = cause;
-    }
+    if (!(await ensureSubscribed())) return;
+    const overlay = useOverlayStore();
+    await overlay.refresh();
+    if (!overlay.running && !overlay.busy) await overlay.start();
+  }
+
+  async function start() {
+    failure.value = null;
+    if (!(await ensureSubscribed())) return;
+    const overlay = useOverlayStore();
+    if (!overlay.running && !overlay.busy) await overlay.start();
   }
 
   async function action(value: 'pause' | 'resume' | 'showGame') {
@@ -61,5 +81,5 @@ export const useLiveStore = defineStore('live', () => {
     }
   }
 
-  return { nativeStats, snapshot, error, label, busy, load, connect, action };
+  return { nativeStats, snapshot, error, label, busy, load, connect, start, action };
 });

@@ -24,7 +24,16 @@ type PageId = (typeof pages)[number]['id'];
 const visiblePages = computed(() => pages.filter((item) => item.id !== 'live' || live.nativeStats));
 const current = ref<PageId>('control');
 const rail = ref(false);
-const page = computed(() => pages.find((item) => item.id === current.value) ?? pages[0]);
+const page = computed(
+  () => pages.find((item) => item.id === current.value) ?? visiblePages.value[0],
+);
+const statusColor = computed(() => {
+  if (!live.nativeStats) return overlay.running ? 'primary' : undefined;
+  if (live.snapshot.phase === 'error') return 'error';
+  if (live.snapshot.phase === 'live') return 'success';
+  if (['paused', 'delayed', 'stalled'].includes(live.snapshot.phase)) return 'warning';
+  return overlay.running ? 'primary' : undefined;
+});
 
 const overlay = useOverlayStore();
 const settings = useSettingsStore();
@@ -45,7 +54,7 @@ async function changeLanguage(language: Language) {
 let timer: ReturnType<typeof setInterval> | undefined;
 onMounted(() => {
   if (live.nativeStats) void live.connect();
-  void overlay.refresh();
+  else void overlay.refresh();
   // The overlay can exit on its own (game closed, collector failure); keep the status current.
   timer = setInterval(() => void overlay.refresh(), 1000);
   void operators.load().then(() => {
@@ -85,7 +94,7 @@ onUnmounted(() => clearInterval(timer));
       </template>
       <v-app-bar-title>{{ t(page.title) }}</v-app-bar-title>
       <template #append>
-        <v-chip :color="overlay.running ? 'primary' : undefined" class="mr-2">
+        <v-chip :color="statusColor" class="mr-2">
           {{ live.nativeStats ? live.label : overlay.label }}
         </v-chip>
         <v-menu location="bottom end">

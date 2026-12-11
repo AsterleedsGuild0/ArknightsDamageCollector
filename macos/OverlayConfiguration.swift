@@ -61,14 +61,18 @@ final class OverlayConfiguration {
 
     // A form update replaces styling but preserves placed coordinates it did not edit.
     func update(_ update: OverlayUpdate) {
-        let previous = value["widgets"] as? [String: [String: Any]] ?? [:]
+        let previousWidgets = value["widgets"] as? [String: Any] ?? [:]
         replace(update.config)
-        var widgets = value["widgets"] as? [String: [String: Any]] ?? [:]
-        let supplied = update.config["widgets"] as? [String: [String: Any]] ?? [:]
+        var widgets = value["widgets"] as? [String: Any] ?? [:]
+        let suppliedWidgets = update.config["widgets"] as? [String: Any] ?? [:]
         for id in ["meter", "status", "curve"] {
-            for key in ["x", "y", "scale"] where supplied[id]?[key] == nil {
-                widgets[id]?[key] = previous[id]?[key]
+            var widget = widgets[id] as? [String: Any] ?? [:]
+            let previous = previousWidgets[id] as? [String: Any] ?? [:]
+            let supplied = suppliedWidgets[id] as? [String: Any] ?? [:]
+            for key in ["x", "y", "scale"] where overlayNumber(supplied[key]) == nil {
+                if let existing = previous[key] { widget[key] = existing }
             }
+            widgets[id] = widget
         }
         value["widgets"] = widgets; revision = update.revision
     }
@@ -125,7 +129,7 @@ final class OverlayConfiguration {
             if key == "metric" { return ["dps", "hps", "damage"].contains(input) ? input : fallback }
             if key == "series" { return ["operators", "total"].contains(input) ? input : fallback }
             if text.hasPrefix("#") {
-                return input.range(of: "^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$", options: .regularExpression) != nil ? input : fallback
+                return input.range(of: "\\A#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?\\z", options: .regularExpression) != nil ? input : fallback
             }
             return input
         }

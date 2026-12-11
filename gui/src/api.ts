@@ -73,6 +73,7 @@ export type CommandError =
         | 'overlayConfig'
         | 'overlayEdit'
         | 'clipboard'
+        | 'liveAction'
         | 'invalidOperators';
       detail: string;
     }

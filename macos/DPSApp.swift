@@ -286,7 +286,10 @@ final class DPSApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTa
         guard snapshot != nil else {
             totals.stringValue = "等待战斗数据"; sortedIDs = []; table.reloadData(); return
         }
-        sortedIDs = (snapshot?.operators ?? [:]).keys.sorted { snapshot!.operators![$0]!.total > snapshot!.operators![$1]!.total }
+        sortedIDs = (snapshot?.operators ?? [:]).keys.sorted {
+            let a = snapshot!.operators![$0]!.total, b = snapshot!.operators![$1]!.total
+            return a == b ? $0 < $1 : a > b
+        }
         let total = snapshot?.operators?.values.reduce(0) { $0+$1.total } ?? 0
         let seconds = snapshot?.game_seconds ?? 0
         let round = history.display!

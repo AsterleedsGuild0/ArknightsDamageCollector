@@ -312,21 +312,26 @@ int main(int argc, char **argv) {
         }
         NSString *exe = [app stringByAppendingPathComponent:@"Arknights"];
         NSString *unity = [app stringByAppendingPathComponent:@"Frameworks/UnityFramework.framework/UnityFramework"];
-        copy_executable = exe.fileSystemRepresentation; copy_unity = unity.fileSystemRepresentation;
+        static char copy_executable_buf[PATH_MAX], copy_unity_buf[PATH_MAX];
+        if (![exe getFileSystemRepresentation:copy_executable_buf maxLength:sizeof(copy_executable_buf)] ||
+            ![unity getFileSystemRepresentation:copy_unity_buf maxLength:sizeof(copy_unity_buf)]) {
+            return 65;
+        }
+        copy_executable = copy_executable_buf; copy_unity = copy_unity_buf;
         pid_t pid = (pid_t)number; struct proc_bsdinfo before = {0}, current = {0};
         if (!same_process(pid, copy_executable, &before)) return 65;
         NSString *lockDirectory = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/ArknightsDamageCollector"];
         if (![[NSFileManager defaultManager] createDirectoryAtPath:lockDirectory withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0700} error:nil]) return 74;
         NSString *lockPath = [lockDirectory stringByAppendingPathComponent:@"collector.lock"];
         int lockFD = open(lockPath.fileSystemRepresentation, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (lockFD < 0 || flock(lockFD, LOCK_EX | LOCK_NB) != 0) return 75;
+        if (lockFD < 0 || flock(lockFD, LOCK_EX | LOCK_NB) != 0) { if (lockFD >= 0) close(lockFD); return 75; }
         read_port_fn fn = (read_port_fn)dlsym(RTLD_DEFAULT, "task_read_for_pid");
         int rc = fn ? fn(mach_task_self(), pid, &target_port) : -1;
-        if (rc && task_for_pid(mach_task_self(), pid, &target_port) != KERN_SUCCESS) return 66;
+        if (rc && task_for_pid(mach_task_self(), pid, &target_port) != KERN_SUCCESS) { close(lockFD); return 66; }
         if (!same_process(pid, copy_executable, &current) || before.pbi_start_tvsec != current.pbi_start_tvsec ||
-            before.pbi_start_tvusec != current.pbi_start_tvusec) return 65;
+            before.pbi_start_tvusec != current.pbi_start_tvusec) { mach_port_deallocate(mach_task_self(), target_port); close(lockFD); return 65; }
         module_base = unity_base(target_port);
-        if (!module_base) { mach_port_deallocate(mach_task_self(), target_port); return 67; }
+        if (!module_base) { mach_port_deallocate(mach_task_self(), target_port); close(lockFD); return 67; }
         validated_types = [NSMutableSet set]; setvbuf(stdout, NULL, _IOLBF, 0);
         for (uint64_t i = 0; samples == 0 || i < samples; i++) {
             @autoreleasepool {

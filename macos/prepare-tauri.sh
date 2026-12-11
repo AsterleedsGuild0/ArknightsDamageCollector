@@ -1,9 +1,15 @@
 #!/bin/bash
 set -euo pipefail
 MACOS_ROOT="$(cd "$(dirname "$0")" && pwd)"
+if ! command -v bun >/dev/null 2>&1 && [[ -x "$HOME/.bun/bin/bun" ]]; then
+    export PATH="$HOME/.bun/bin:$PATH"
+fi
 NATIVE_OUT="$MACOS_ROOT/build/tauri/MacOSRuntime"
 mkdir -p "$NATIVE_OUT/Payload"
-bun "$MACOS_ROOT/overlay-defaults.ts" > "$NATIVE_OUT/overlay-defaults.json"
+DEFAULTS_TMP="$(/usr/bin/mktemp "$NATIVE_OUT/.overlay-defaults.XXXXXX")"
+trap '/bin/rm -f "$DEFAULTS_TMP"' EXIT
+bun "$MACOS_ROOT/overlay-defaults.ts" > "$DEFAULTS_TMP"
+/bin/mv "$DEFAULTS_TMP" "$NATIVE_OUT/overlay-defaults.json"
 # Build the metrics reader with the existing reader's exact entitlements; never prepare the client.
 /usr/bin/python3 - "$MACOS_ROOT" "$NATIVE_OUT" <<'PY'
 import hashlib, json, os, pathlib, plistlib, shutil, subprocess, sys, tempfile

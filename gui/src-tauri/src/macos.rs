@@ -13,6 +13,26 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// How long Stop waits for the bridge's last `layout` line once the child has exited.
+const LAYOUT_DRAIN: Duration = Duration::from_secs(2);
+/// Brief drain when polling detects an unexpected exit, so stderr diagnostics are captured.
+const EXIT_DRAIN: Duration = Duration::from_millis(200);
+
+fn drain(handle: &mut Option<JoinHandle<()>>, timeout: Duration) {
+    let Some(worker) = handle.as_ref() else {
+        return;
+    };
+    let deadline = Instant::now() + timeout;
+    while !worker.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    if worker.is_finished()
+        && let Some(worker) = handle.take()
+    {
+        let _ = worker.join();
+    }
+}
+
 pub fn overlay_path() -> Result<PathBuf, Error> {
     let executable = std::env::current_exe().map_err(Error::start)?;
     let contents = executable.parent().and_then(Path::parent);
@@ -40,8 +60,10 @@ pub struct Overlay {
     pub editing: bool,
     last_line: Arc<Mutex<Option<String>>>,
     reader: Option<JoinHandle<()>>,
+    stderr_reader: Option<JoinHandle<()>>,
     feed: Feed,
     generation: u64,
+    ended: bool,
 }
 
 /// Kept under the lifecycle lock; status polling never holds a potentially blocked pipe.
@@ -108,7 +130,7 @@ impl Overlay {
             .map_err(Error::start)?;
         let generation = feed.begin();
         let last_line = Arc::new(Mutex::new(None));
-        if let Some(stderr) = child.stderr.take() {
+        let stderr_reader = child.stderr.take().map(|stderr| {
             let last_line = Arc::clone(&last_line);
             thread::spawn(move || {
                 // Only a bounded diagnostic is retained, never collector output or credentials.
@@ -125,8 +147,8 @@ impl Overlay {
                         }
                     }
                 }
-            });
-        }
+            })
+        });
         let stdout = child.stdout.take().expect("stdout is piped");
         let live_feed = feed.clone();
         let errors = Arc::clone(&last_line);
@@ -156,8 +178,10 @@ impl Overlay {
                 editing: false,
                 last_line,
                 reader: Some(reader),
+                stderr_reader,
                 feed: feed.clone(),
                 generation,
+                ended: false,
             },
             input,
         ))
@@ -166,6 +190,8 @@ impl Overlay {
     pub fn exit_status(&mut self) -> io::Result<Option<ExitStatus>> {
         let status = self.child.try_wait()?;
         if let Some(status) = status {
+            drain(&mut self.stderr_reader, EXIT_DRAIN);
+            drain(&mut self.reader, EXIT_DRAIN);
             let failure = (!status.success()).then(|| {
                 self.last_message()
                     .unwrap_or_else(|| format!("Native bridge exited: {status}"))
@@ -182,13 +208,19 @@ impl Overlay {
             .clone()
     }
 
-    fn end(&mut self) -> Result<(), Error> {
+    fn end_with_timeout(&mut self, timeout: Duration) -> Result<(), Error> {
+        if self.ended {
+            return Ok(());
+        }
+        self.ended = true;
         // The owner drops Input first. EOF asks the bridge to stop only its own reader/windows.
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = Instant::now() + timeout;
         while self.child.try_wait().map_err(Error::stop)?.is_none() {
             if Instant::now() >= until {
                 self.child.kill().map_err(Error::stop)?;
                 self.child.wait().map_err(Error::stop)?;
+                drain(&mut self.stderr_reader, EXIT_DRAIN);
+                drain(&mut self.reader, EXIT_DRAIN);
                 self.feed.stop(
                     self.generation,
                     Some("The native bridge did not stop in time.".into()),
@@ -197,11 +229,14 @@ impl Overlay {
             }
             thread::sleep(Duration::from_millis(25));
         }
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
+        drain(&mut self.reader, LAYOUT_DRAIN);
+        drain(&mut self.stderr_reader, EXIT_DRAIN);
         self.feed.stop(self.generation, None);
         Ok(())
+    }
+
+    fn end(&mut self) -> Result<(), Error> {
+        self.end_with_timeout(Duration::from_secs(5))
     }
 
     pub fn stop(mut self) -> Result<(), Error> {
@@ -212,5 +247,84 @@ impl Overlay {
 impl Drop for Overlay {
     fn drop(&mut self) {
         let _ = self.end();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    fn script(name: &str, body: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("adc-macos-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bridge.sh");
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o700);
+        fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    #[test]
+    fn clean_stop_drains_final_layout_message() {
+        let path = script(
+            "drain-layout",
+            r#"cat >/dev/null
+printf 'layout {"revision":1,"layout":{"meter":{"x":0.42}}}\n'"#,
+        );
+        let feed = Feed::default();
+        let layouts = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&layouts);
+        let (overlay, input) =
+            Overlay::start(&path, &Settings::default(), None, &feed, move |report| {
+                sink.lock().unwrap().push(report);
+            })
+            .unwrap();
+        drop(input);
+        overlay.stop().unwrap();
+        assert_eq!(layouts.lock().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn unexpected_exit_captures_stderr_before_reporting() {
+        let path = script(
+            "stderr-exit",
+            r#"printf 'Bridge diagnostic failure\n' >&2
+exit 1"#,
+        );
+        let feed = Feed::default();
+        let (mut overlay, _input) =
+            Overlay::start(&path, &Settings::default(), None, &feed, |_| {}).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let status = loop {
+            if let Some(status) = overlay.exit_status().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "bridge did not exit");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(!status.success());
+        assert_eq!(
+            overlay.last_message().as_deref(),
+            Some("Bridge diagnostic failure")
+        );
+        overlay.stop().unwrap();
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn timeout_kills_hung_bridge_and_drop_is_idempotent() {
+        let path = script("timeout", "sleep 30");
+        let feed = Feed::default();
+        let (mut overlay, input) =
+            Overlay::start(&path, &Settings::default(), None, &feed, |_| {}).unwrap();
+        drop(input);
+        let result = overlay.end_with_timeout(Duration::from_millis(100));
+        assert!(matches!(result, Err(Error::StopTimedOut)));
+        drop(overlay);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

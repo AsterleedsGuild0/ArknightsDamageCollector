@@ -50,8 +50,8 @@ const en = {
     empty: 'Enter a Garrison Protocol battle. Damage and healing appear here as they are observed.',
     note: 'Average DPS and HPS use game battle time. Recent rates use available samples within five game seconds and clear on pause or delay. Healing follows the client counter; overhealing treatment is unverified. Retained totals are last observations, not guaranteed final settlement.',
     captureDirHint:
-      'An absolute macOS path. Leave empty for Application Support/ArknightsDamageCollector/Captures. Changes apply on the next app start.',
-    restartNames: ' Restart the app to use the updated names.',
+      'An absolute macOS path. Leave empty for Application Support/ArknightsDamageCollector/Captures. Changes apply on the next overlay start.',
+    restartNames: ' Restart the overlay to use the updated names.',
     groups: {
       active: 'Current battle',
       lastObserved: 'Last observed',
@@ -206,6 +206,7 @@ const en = {
     overlayConfig: 'Settings were saved, but the running overlay could not be updated: {detail}',
     overlayEdit: 'Cannot switch overlay edit mode: {detail}',
     clipboard: 'Cannot copy to the clipboard: {detail}',
+    liveAction: 'Cannot control live collection: {detail}',
     dataDir: 'Cannot locate the data directory: {detail}',
     readOperators: 'Cannot read {path}: {detail}',
     writeOperators: 'Cannot write {path}: {detail}',

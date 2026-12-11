@@ -37,6 +37,13 @@ do {
                OverlayUpdate(data: Data(#"{"revision":true,"config":{}}"#.utf8)) == nil &&
                OverlayUpdate(data: Data(#"{"revision":1,"config":[]}"#.utf8)) == nil,
                "Invalid revision and configuration envelopes are rejected")
+    let mixedWidgets = OverlayUpdate(data: Data(#"{"revision":6,"config":{"widgets":{"meter":{"x":null,"maxRows":7},"extra":null}}}"#.utf8))!
+    config.update(mixedWidgets)
+    try expect(config.widget("meter").number("x") == 0.7 && config.widget("meter").number("maxRows") == 7,
+               "Non-dictionary sibling widgets and null coordinates preserve existing placement")
+    config.replace(["widgets": ["meter": ["background": "#123456\n"]]])
+    try expect(config.widget("meter").text("background") == "#101418C8",
+               "Colors with trailing newlines are rejected")
     config.replace([:])
 
     var layouts = PendingOverlayLayouts()
@@ -153,5 +160,15 @@ do {
                "Native font measurement produces bounded, nonempty widgets")
     let text = picture.operations.compactMap { op -> String? in if case let .text(value, _, _, _) = op { return value }; return nil }
     try expect(text.contains("char_guard") && text.contains("DPS"), "The meter draws the current operators and selected columns")
+    let emptyMeterText = overlayMeter(LivePresentation(phase: "waitingBattle"), widget: config.widget("meter"), chinese: true).operations.compactMap { op -> String? in
+        if case let .text(value, _, _, _) = op { return value }; return nil
+    }
+    try expect(emptyMeterText.count == 1 && !emptyMeterText.contains("DPS"),
+               "An empty meter draws only its title without floating column headers")
+    var emptyPaletteValues = config.widget("curve").values
+    emptyPaletteValues["palette"] = [] as [String]
+    let emptyPaletteCurve = overlayCurve(history, widget: OverlayWidget(id: "curve", values: emptyPaletteValues), chinese: false)
+    try expect(emptyPaletteCurve.size.width > 0 && emptyPaletteCurve.size.height > 0,
+               "An empty curve palette falls back safely without dividing by zero")
     print("Native overlay: \(checks) assertions passed; synthetic fixtures only")
 } catch { fputs("\(error)\n", stderr); exit(1) }

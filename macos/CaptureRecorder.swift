@@ -28,7 +28,7 @@ final class CaptureRecorder {
         try checked(sample.isValid, "Cannot record an invalid frame")
         if output == nil {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+            let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
             try checked(fd >= 0, "Cannot create capture file (\(errno))")
             output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         }

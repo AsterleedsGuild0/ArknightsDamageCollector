@@ -122,5 +122,18 @@ do {
     now = 31; try session.accept(nextBattle)
     try expect(states.last?.total == 100 && states.last?.totalHealing == 50,
                "The new battle starts from its own observed counters")
+    let beforePauseCount = states.count
+    session.pause()
+    try expect(states.count == beforePauseCount + 1, "Pause emits once without duplicating snapshots")
+
+    let tableFile = captureDirectory.appendingPathComponent("operators-disambiguation.json")
+    try FileManager.default.createDirectory(at: captureDirectory, withIntermediateDirectories: true)
+    try Data(#"{"chars":{"char_002_amiya":{"name":"阿米娅","name_en":"Amiya","profession":"CASTER"},"char_1001_amiya2":{"name":"阿米娅","name_en":"Amiya","profession":"WARRIOR"},"char_143_ghost":{"name":"幽灵鲨","name_en":"Specter","profession":"WARRIOR"}}}"#.utf8).write(to: tableFile)
+    let disambiguated = LiveNames(resources: directory, tableURL: tableFile, language: "zh-CN")
+    try expect(disambiguated.name("char_002_amiya") == "阿米娅（术师）" && disambiguated.name("char_1001_amiya2") == "阿米娅（近卫）" && disambiguated.name("char_143_ghost") == "幽灵鲨",
+               "Shared Chinese names include class labels to match Windows")
+    disambiguated.language = "en"
+    try expect(disambiguated.name("char_002_amiya") == "Amiya (Caster)" && disambiguated.name("char_1001_amiya2") == "Amiya (Guard)" && disambiguated.name("char_143_ghost") == "Specter",
+               "Shared English names include class labels to match Windows")
     print("Native bridge: \(count) assertions passed; synthetic fixtures only")
 } catch { fputs("\(error)\n", stderr); exit(1) }

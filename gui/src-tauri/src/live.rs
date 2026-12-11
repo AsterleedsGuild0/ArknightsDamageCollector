@@ -80,7 +80,12 @@ impl Snapshot {
                 | "ended"
                 | "stopped"
                 | "error"
-        ) && self.rows.len() <= 128
+        ) && self.group_state.as_deref().is_none_or(|state| {
+            matches!(
+                state,
+                "active" | "lastObserved" | "ended" | "carriedForward"
+            )
+        }) && self.rows.len() <= 128
             && self.board.as_ref().is_none_or(|board| {
                 !board.level.is_empty()
                     && board.level.len() <= 256
@@ -223,11 +228,17 @@ impl Feed {
         state.generation += 1;
         state.snapshot.phase = "starting".into();
         state.snapshot.detail = None;
+        state.snapshot.revision += 1;
         state.snapshot.recent_hps = None;
         state.snapshot.board = None;
         for row in &mut state.snapshot.rows {
             row.recent_dps = None;
             row.recent_hps = None;
+        }
+        if let Some(channel) = &state.channel
+            && channel.send(state.snapshot.clone()).is_err()
+        {
+            state.channel = None;
         }
         state.generation
     }
@@ -269,8 +280,10 @@ impl Feed {
             row.recent_dps = None;
             row.recent_hps = None;
         }
-        if let Some(channel) = &state.channel {
-            let _ = channel.send(state.snapshot.clone());
+        if let Some(channel) = &state.channel
+            && channel.send(state.snapshot.clone()).is_err()
+        {
+            state.channel = None;
         }
     }
 }
@@ -395,5 +408,30 @@ mod tests {
         assert_eq!(state.snapshot.rows[0].healing, Some(300.0));
         assert_eq!(state.snapshot.recent_hps, None);
         assert_eq!(state.snapshot.rows[0].recent_hps, None);
+    }
+
+    #[test]
+    fn rejects_unknown_group_state_and_advances_revision_on_begin() {
+        let bad = Snapshot {
+            phase: "live".into(),
+            group_state: Some("unexpected".into()),
+            ..Snapshot::default()
+        };
+        let mut raw = serde_json::to_vec(&bad).unwrap();
+        raw.push(b'\n');
+        assert!(read(&mut BufReader::new(raw.as_slice())).is_err());
+
+        let feed = Feed::default();
+        assert_eq!(feed.0.lock().unwrap().snapshot.revision, 0);
+        let generation = feed.begin();
+        assert_eq!(feed.0.lock().unwrap().snapshot.revision, 1);
+        assert_eq!(feed.0.lock().unwrap().snapshot.phase, "starting");
+        feed.stop(generation, Some("failed".into()));
+        assert_eq!(feed.0.lock().unwrap().snapshot.revision, 2);
+        let _restarted = feed.begin();
+        let state = feed.0.lock().unwrap();
+        assert_eq!(state.snapshot.revision, 3);
+        assert_eq!(state.snapshot.phase, "starting");
+        assert_eq!(state.snapshot.detail, None);
     }
 }
