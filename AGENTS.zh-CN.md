@@ -87,7 +87,7 @@ scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版
   - `require(cond, "static reason")` 生成 `InvalidData` 错误。
   - 每个指针都用 `pointer()` 检查地址范围和 8 字节对齐；每个托管对象都检查 IL2CPP 类名和命名空间。
   - 使用有上限的定长缓冲区（`MAX_ROWS = 128`、`MAX_KEY = 110`）。
-  - 计数读取保持严格校验：重读干员条目和列表头。即便读取了可选的棋盘，最后仍须用 `same_battle` 复核对局身份、状态、阵营和时钟；不一致就拒绝整帧。
+  - 计数读取保持严格校验：重读干员条目和列表头，再用 `same_battle` 复核对局身份、状态、阵营和时钟；不一致就拒绝整帧。读取可选的棋盘后再次用 `same_battle` 复核，此时不一致只省略棋盘。
   - `Reader::board` 读取 `<levelId>`，沿 `BattleController.<unitManager>` → `UnitManager.<characters>`（``UnorderedArray`1``）遍历。只读 `m_items` 前 `<count>` 个有效条目：之后的槽位可能仍保留已离场的单位。只保留 `<playerSide>` 与控制器相同且 `<id>` 以 `char_` 开头的 `Character`。
   - 沿 `m_rootTile` → `Tile._data` → `TileData.heightType` 读取高度类型。在 `MapData.tiles` 中找到地块数据的索引，再在 `MapData.map`（按行排列的 `Int16[,]`）中查找唯一对应的格子。找不到唯一格子就跳过该单位，不猜位置。棋盘读取或校验失败（包括复核有效槽位、数量和引用时发现变化）只令 `board: None`，不丢弃伤害帧。
   - 格式错误的数据既不算 `Waiting`，也不当成零。

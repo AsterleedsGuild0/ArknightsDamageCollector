@@ -87,7 +87,7 @@ From Linux, `cargo build --locked --release --target x86_64-pc-windows-gnullvm -
   - `require(cond, "static reason")` produces `InvalidData`.
   - Check every pointer with `pointer()` (range and 8-byte alignment) and every managed object by IL2CPP class name and namespace.
   - Use bounded fixed buffers (`MAX_ROWS = 128`, `MAX_KEY = 110`).
-  - Keep the counter checks strict: re-read the operator rows and list headers. Even after sampling the optional board, `same_battle` must re-check the battle identity, state, side and clock; a mismatch rejects the frame.
+  - Keep the counter checks strict: re-read the operator rows and list headers, then use `same_battle` to verify the battle identity, state, side and clock. A mismatch rejects the frame. After reading the optional board, repeat `same_battle`; a mismatch at that point omits only the board.
   - `Reader::board` reads `<levelId>` and walks `BattleController.<unitManager>` → `UnitManager.<characters>` (``UnorderedArray`1``). Read only the live `<count>` entries of `m_items`: slots past it can still hold units that left the field. Keep only `Character` objects with the controller's `<playerSide>` and a `char_` `<id>`.
   - Follow `m_rootTile` → `Tile._data` → `TileData.heightType`. Find the data's index in `MapData.tiles`, then its unique cell in `MapData.map` (row-major `Int16[,]`). Skip a unit with no unique cell; never guess a position. Board read/validation failures, including changes detected when rechecking the live slots, count and references, yield `board: None`, not a failed damage frame.
   - Malformed data is never `Waiting` and never zero.
