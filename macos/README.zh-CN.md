@@ -60,7 +60,9 @@ bash macos/overlay-tests/run.sh
 
 输出为 `target/release/bundle/macos/Arknights Damage Collector.app`。脚本使用原锁文件校验依赖，构建 GUI、桥接程序和统计采集器，再依据运行清单验证最终应用包；不会覆盖安装已有应用。运行资源默认取自 `~/Applications/Arknights Damage Collector.app/Contents/Resources/MacOSRuntime`。重新编译时可用 `DPS_EXISTING_RESOURCES` 指定其他已验证资源目录，其中应包含 `existing-runtime.json` 和 `Payload/DamageCollector`。普通用户打开构建好的 `.app` 即可，启动时不需要开发工具。
 
-`tauri.macos.conf.json` 只为 macOS 包加入原生桥接和统计采集器。Windows/Linux 使用现有打包方式，启动时由 GUI 传入 `--live`。开发调试时先运行 `bash macos/prepare-tauri.sh --native-only`，再执行 `cd gui && bun run tauri dev`。
+重复构建时保留同一检出目录、`gui/node_modules` 和 Cargo 构建目录。若设置了 `CARGO_TARGET_DIR`，`.app` 会生成在该目录的 `release/bundle/macos/` 下。内容相同的前端产物会保留原时间戳；macOS 原生桥接和采集器仍会每次重编，最终应用包也仍会校验。
+
+`tauri.macos.conf.json` 只为 macOS 包加入原生桥接和统计采集器。Windows 和 Linux 上，GUI 启动覆盖层时传入 `--live`。开发调试时先运行 `bash macos/prepare-tauri.sh --native-only`，再执行 `cd gui && bun run tauri dev`。
 
 旧 AppKit 应用仍可通过 `bash macos/build.sh` 编译，原模型和界面检查仍可使用 `ArknightsDPS --self-test` 与 `bash macos/ui-tests/run.sh`。 AppKit 界面跟随系统语言显示中文或英文，与 Tauri 共用当前版本的只读采集器构建和清单校验。构建时拒绝通过 `DPS_EXISTING_COLLECTOR` 指定独立二进制文件。请使用 `DPS_EXISTING_RESOURCES` 指定已校验的运行时目录。
 
