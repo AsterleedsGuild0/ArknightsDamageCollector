@@ -100,7 +100,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
 /// Where the panel sits in the Z order.
 #[derive(Clone, Copy)]
 pub enum Layer {
-    /// Above every normal window, while the game is the active window.
+    /// Above every normal window, under Wine, where the panel shows only while the game is active.
     Topmost,
     /// Directly above this game window, so windows in front of the game cover the panel too. An
     /// owned window would follow the game by itself, but it would share the game's input queue.

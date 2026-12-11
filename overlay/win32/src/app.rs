@@ -295,18 +295,23 @@ impl App {
         else {
             return;
         };
-        // While the game is the active window, the panel is topmost. On Windows it also shows
-        // while another window is active and the game is still on screen, directly above the game
-        // in the Z order. Under Wine it shows only while the game is active: xwayland-satellite
-        // attaches a newly mapped popup to the X11 window the pointer last entered (else the last
-        // focused one), so the panel is mapped only with the pointer on the game; once mapped it
-        // stays attached until it is hidden again.
-        let foreground = game::is_foreground(hwnd);
-        let client = (!self.hidden && (foreground || (!self.wine && game::is_on_screen(hwnd))))
+        // On Windows the panel shows while the game is on screen, active or not, directly above
+        // the game in the Z order, so every window in front of the game covers it too; topmost
+        // would put it over windows in front of an active game as well. Under Wine it is topmost
+        // and shows only while the game is active: xwayland-satellite attaches a newly mapped
+        // popup to the X11 window the pointer last entered (else the last focused one), so the
+        // panel is mapped only with the pointer on the game; once mapped it stays attached until
+        // it is hidden again.
+        let visible = if self.wine {
+            game::is_foreground(hwnd)
+        } else {
+            game::is_on_screen(hwnd)
+        };
+        let client = (!self.hidden && visible)
             .then(|| game::client_rect(hwnd))
             .flatten()
             .filter(|client| shown || !self.wine || game::cursor_in(client));
-        let layer = if foreground {
+        let layer = if self.wine {
             Layer::Topmost
         } else {
             Layer::Above(hwnd)
