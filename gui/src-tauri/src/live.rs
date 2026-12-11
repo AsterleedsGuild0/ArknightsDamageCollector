@@ -1,8 +1,11 @@
 //! Typed presentation stream. Native reads stay in the platform collector; this module only
 //! validates and forwards presentation messages from the overlay or macOS UI bridge.
 use serde::{Deserialize, Serialize};
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, BufReader, Read};
+use std::process::Child;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 use tauri::ipc::Channel;
 
 const MAX_MESSAGE: usize = 256 * 1024;
@@ -12,6 +15,7 @@ const MAX_MESSAGE: usize = 256 * 1024;
 pub struct Snapshot {
     pub phase: String,
     pub detail: Option<String>,
+    pub diagnostic: Option<String>,
     pub revision: u64,
     pub observed_at: Option<f64>,
     pub game_seconds: Option<f64>,
@@ -84,6 +88,8 @@ impl Snapshot {
                 state,
                 "active" | "lastObserved" | "ended" | "carriedForward"
             )
+        }) && self.diagnostic.as_ref().is_none_or(|key| {
+            !key.is_empty() && key.len() <= 64 && key.bytes().all(|b| b.is_ascii_alphabetic())
         }) && self.rows.len() <= 128
             && self.board.as_ref().is_none_or(|board| {
                 !board.level.is_empty()
@@ -190,6 +196,98 @@ pub fn read<R: BufRead>(reader: &mut R) -> io::Result<Option<Message>> {
     Ok(Some(Message::Snapshot(Box::new(value))))
 }
 
+/// One pair of pipe readers per child. Status polling never waits for pipe I/O or a
+/// worker thread, including when a descendant keeps a descriptor open.
+pub struct Readers {
+    output: JoinHandle<()>,
+    diagnostics: JoinHandle<bool>,
+    last_line: Arc<Mutex<Option<String>>>,
+    exited_at: Option<Instant>,
+}
+
+impl Readers {
+    pub fn start(
+        child: &mut Child,
+        feed: Feed,
+        generation: u64,
+        on_layout: impl Fn(crate::settings::LayoutReport) + Send + 'static,
+    ) -> Self {
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let stderr = child.stderr.take().expect("stderr is piped");
+        let last_line = Arc::new(Mutex::new(None));
+        let line = Arc::clone(&last_line);
+        let diagnostics = thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            loop {
+                let mut bytes = Vec::new();
+                match reader.by_ref().take(4096).read_until(b'\n', &mut bytes) {
+                    Ok(0) => return true,
+                    Err(_) => return false,
+                    Ok(_) => {
+                        let text = String::from_utf8_lossy(&bytes);
+                        if !text.trim().is_empty() {
+                            *line.lock().unwrap_or_else(PoisonError::into_inner) =
+                                Some(text.trim().to_owned());
+                        }
+                    }
+                }
+            }
+        });
+        let errors = Arc::clone(&last_line);
+        let output = thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                match read(&mut reader) {
+                    Ok(Some(Message::Snapshot(snapshot))) => feed.publish(generation, *snapshot),
+                    Ok(Some(Message::Layout(layout))) => on_layout(layout),
+                    Ok(None) => break,
+                    Err(error) => {
+                        let message = error.to_string();
+                        *errors.lock().unwrap_or_else(PoisonError::into_inner) =
+                            Some(message.clone());
+                        feed.stop(generation, Some(message));
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            output,
+            diagnostics,
+            last_line,
+            exited_at: None,
+        }
+    }
+
+    pub fn last_message(&self) -> Option<String> {
+        self.last_line
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn ready_to_report(&mut self) -> bool {
+        let since = self.exited_at.get_or_insert_with(Instant::now);
+        (self.output.is_finished() && self.diagnostics.is_finished())
+            || since.elapsed() >= Duration::from_millis(200)
+    }
+
+    /// Only Stop waits, with the GUI's overlay mutex released. On macOS the
+    /// reader inherits stderr and releases its instance lock before EOF.
+    pub fn drain(self) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (!self.output.is_finished() || !self.diagnostics.is_finished())
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if self.output.is_finished() {
+            let _ = self.output.join();
+        }
+        self.diagnostics.is_finished() && self.diagnostics.join().unwrap_or(false)
+    }
+}
+
 struct State {
     generation: u64,
     snapshot: Snapshot,
@@ -223,6 +321,7 @@ impl Feed {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         state.generation += 1;
         state.snapshot.phase = "starting".into();
+        state.snapshot.diagnostic = None;
         state.snapshot.detail = None;
         state.snapshot.revision += 1;
         state.snapshot.recent_dps = None;
@@ -267,6 +366,7 @@ impl Feed {
             "stopped"
         }
         .into();
+        state.snapshot.diagnostic = None;
         state.snapshot.detail = failure;
         state.snapshot.revision += 1;
         state.snapshot.recent_dps = None;

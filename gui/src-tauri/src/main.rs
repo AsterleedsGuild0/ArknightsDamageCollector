@@ -56,8 +56,7 @@ impl Session {
         let running = lock(&self.overlay)
             .as_mut()
             .expect("a command pipe belongs to an overlay")
-            .exit_status()?
-            .is_none();
+            .is_running()?;
         if running {
             send(input)?;
         }
@@ -185,7 +184,7 @@ async fn start_overlay(
     let previous = {
         let mut current = lock(&session.overlay);
         if let Some(overlay) = current.as_mut()
-            && overlay.exit_status().map_err(Error::start)?.is_none()
+            && overlay.is_running().map_err(Error::start)?
         {
             return Err(Error::AlreadyRunning);
         }
@@ -392,9 +391,7 @@ async fn live_action(session: State<'_, Session>, action: LiveAction) -> Result<
             detail: error.to_string(),
         })?;
     if !sent {
-        return Err(Error::LiveAction {
-            detail: "The live session is stopped.".into(),
-        });
+        return Err(Error::LiveStopped);
     }
     Ok(())
 }

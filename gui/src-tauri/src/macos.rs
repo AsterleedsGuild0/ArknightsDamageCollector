@@ -5,33 +5,12 @@ use crate::{
     settings::{LayoutReport, OverlayConfig, Settings},
 };
 use std::{
-    io::{self, BufRead, BufReader, BufWriter, Read, Write},
+    io::{self, BufWriter, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex, PoisonError},
-    thread::{self, JoinHandle},
+    thread,
     time::{Duration, Instant},
 };
-
-/// How long Stop waits for the bridge's last `layout` line once the child has exited.
-const LAYOUT_DRAIN: Duration = Duration::from_secs(2);
-/// Brief drain when polling detects an unexpected exit, so stderr diagnostics are captured.
-const EXIT_DRAIN: Duration = Duration::from_millis(200);
-
-fn drain(handle: &mut Option<JoinHandle<()>>, timeout: Duration) {
-    let Some(worker) = handle.as_ref() else {
-        return;
-    };
-    let deadline = Instant::now() + timeout;
-    while !worker.is_finished() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(10));
-    }
-    if worker.is_finished()
-        && let Some(worker) = handle.take()
-    {
-        let _ = worker.join();
-    }
-}
 
 pub fn overlay_path() -> Result<PathBuf, Error> {
     let executable = std::env::current_exe().map_err(Error::start)?;
@@ -58,13 +37,11 @@ pub fn overlay_path() -> Result<PathBuf, Error> {
 pub struct Overlay {
     child: Child,
     pub editing: bool,
-    last_line: Arc<Mutex<Option<String>>>,
+    readers: Option<live::Readers>,
     id: u64,
     collector: PathBuf,
     program: String,
     args: Vec<String>,
-    reader: Option<JoinHandle<()>>,
-    stderr_reader: Option<JoinHandle<()>>,
     feed: Feed,
     generation: u64,
     ended: bool,
@@ -139,60 +116,17 @@ impl Overlay {
             .spawn()
             .map_err(Error::start)?;
         let generation = feed.begin();
-        let last_line = Arc::new(Mutex::new(None));
-        let stderr_reader = child.stderr.take().map(|stderr| {
-            let last_line = Arc::clone(&last_line);
-            thread::spawn(move || {
-                // Only a bounded diagnostic is retained, never collector output or credentials.
-                let mut reader = BufReader::new(stderr);
-                loop {
-                    let mut line = String::new();
-                    match reader.by_ref().take(4096).read_line(&mut line) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            if !line.trim().is_empty() {
-                                *last_line.lock().unwrap_or_else(PoisonError::into_inner) =
-                                    Some(line.trim().to_owned());
-                            }
-                        }
-                    }
-                }
-            })
-        });
-        let stdout = child.stdout.take().expect("stdout is piped");
-        let live_feed = feed.clone();
-        let errors = Arc::clone(&last_line);
-        let reader = thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            loop {
-                match live::read(&mut reader) {
-                    Ok(Some(live::Message::Snapshot(snapshot))) => {
-                        live_feed.publish(generation, *snapshot)
-                    }
-                    Ok(Some(live::Message::Layout(layout))) => on_layout(layout),
-                    Ok(None) => break,
-                    Err(error) => {
-                        let message = error.to_string();
-                        *errors.lock().unwrap_or_else(PoisonError::into_inner) =
-                            Some(message.clone());
-                        live_feed.stop(generation, Some(message));
-                        break;
-                    }
-                }
-            }
-        });
+        let readers = live::Readers::start(&mut child, feed.clone(), generation, on_layout);
         let input = Input(BufWriter::new(child.stdin.take().expect("stdin is piped")));
         Ok((
             Self {
                 child,
                 editing: false,
-                last_line,
+                readers: Some(readers),
                 id,
                 collector,
                 program,
                 args,
-                reader: Some(reader),
-                stderr_reader,
                 feed: feed.clone(),
                 generation,
                 ended: false,
@@ -201,25 +135,30 @@ impl Overlay {
         ))
     }
 
+    pub fn is_running(&mut self) -> io::Result<bool> {
+        Ok(self.child.try_wait()?.is_none())
+    }
+
     pub fn exit_status(&mut self) -> io::Result<Option<ExitStatus>> {
-        let status = self.child.try_wait()?;
-        if let Some(status) = status {
-            drain(&mut self.stderr_reader, EXIT_DRAIN);
-            drain(&mut self.reader, EXIT_DRAIN);
-            let failure = (!status.success()).then(|| {
-                self.last_message()
-                    .unwrap_or_else(|| format!("Native bridge exited: {status}"))
-            });
-            self.feed.stop(self.generation, failure);
+        let Some(status) = self.child.try_wait()? else {
+            return Ok(None);
+        };
+        if !self
+            .readers
+            .as_mut()
+            .expect("readers exist until Stop")
+            .ready_to_report()
+        {
+            return Ok(None);
         }
-        Ok(status)
+        let failure =
+            (!status.success()).then(|| self.last_message().unwrap_or_else(|| status.to_string()));
+        self.feed.stop(self.generation, failure);
+        Ok(Some(status))
     }
 
     pub fn last_message(&self) -> Option<String> {
-        self.last_line
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.readers.as_ref().and_then(live::Readers::last_message)
     }
 
     pub fn id(&self) -> u64 {
@@ -249,19 +188,19 @@ impl Overlay {
             if Instant::now() >= until {
                 self.child.kill().map_err(Error::stop)?;
                 self.child.wait().map_err(Error::stop)?;
-                drain(&mut self.stderr_reader, EXIT_DRAIN);
-                drain(&mut self.reader, EXIT_DRAIN);
-                self.feed.stop(
-                    self.generation,
-                    Some("The native bridge did not stop in time.".into()),
-                );
+                if let Some(readers) = self.readers.take() {
+                    readers.drain();
+                }
+                self.feed.stop(self.generation, None);
                 return Err(Error::StopTimedOut);
             }
             thread::sleep(Duration::from_millis(25));
         }
-        drain(&mut self.reader, LAYOUT_DRAIN);
-        drain(&mut self.stderr_reader, EXIT_DRAIN);
+        let released = self.readers.take().is_none_or(live::Readers::drain);
         self.feed.stop(self.generation, None);
+        if !released {
+            return Err(Error::StopTimedOut);
+        }
         Ok(())
     }
 
@@ -283,6 +222,7 @@ impl Drop for Overlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
     use std::{fs, os::unix::fs::PermissionsExt};
 
     fn script(name: &str, body: &str) -> PathBuf {
@@ -349,6 +289,33 @@ exit 1"#,
             Some("Bridge diagnostic failure")
         );
         overlay.stop().unwrap();
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn status_never_waits_but_stop_waits_for_the_owned_reader() {
+        let path = script(
+            "orphan",
+            r#"(sleep 0.5; echo released > "$0.done") >/dev/null &
+exit 1"#,
+        );
+        let (mut overlay, input) = Overlay::start(
+            4,
+            &path,
+            &Settings::default(),
+            None,
+            &Feed::default(),
+            |_| {},
+        )
+        .unwrap();
+        drop(input);
+        overlay.child.wait().unwrap();
+        let start = Instant::now();
+        assert!(!overlay.is_running().unwrap());
+        assert!(overlay.exit_status().unwrap().is_none());
+        assert!(start.elapsed() < Duration::from_millis(100));
+        overlay.stop().unwrap();
+        assert!(path.with_extension("sh.done").exists());
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

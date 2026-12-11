@@ -6,33 +6,10 @@ use crate::{
     settings::{LayoutReport, OverlayConfig, Settings},
 };
 use std::{
-    io::{self, BufRead, BufReader, BufWriter, Read, Write},
+    io::{self, BufWriter, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex, PoisonError},
-    thread::{self, JoinHandle},
-    time::{Duration, Instant},
 };
-
-/// How long Stop waits for the overlay's last `layout` line once the overlay is gone.
-const LAYOUT_DRAIN: Duration = Duration::from_secs(2);
-/// Brief drain when polling detects an unexpected exit, so stderr diagnostics are captured.
-const EXIT_DRAIN: Duration = Duration::from_millis(200);
-
-fn drain(handle: &mut Option<JoinHandle<()>>, timeout: Duration) {
-    let Some(worker) = handle.as_ref() else {
-        return;
-    };
-    let deadline = Instant::now() + timeout;
-    while !worker.is_finished() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(10));
-    }
-    if worker.is_finished()
-        && let Some(worker) = handle.take()
-    {
-        let _ = worker.join();
-    }
-}
 
 const COLLECTOR_EXE: &str = "arknights-damage-collector.exe";
 
@@ -56,9 +33,7 @@ pub struct Overlay {
     child: Child,
     /// Last edit command accepted by this process's pipe; never carried into the next run.
     pub editing: bool,
-    layout_reader: Option<JoinHandle<()>>,
-    stderr_reader: Option<JoinHandle<()>>,
-    last_line: Arc<Mutex<Option<String>>>,
+    readers: live::Readers,
     /// Which of this GUI's overlays this is.
     id: u64,
     /// Where the overlay looks for the collector it runs: next to itself.
@@ -140,50 +115,13 @@ impl Overlay {
             command.spawn().map_err(Error::start)?
         };
         let generation = feed.begin();
-        let last_line = Arc::new(Mutex::new(None));
-        let stderr_reader = child.stderr.take().map(|stderr| {
-            // The overlay writes why it exits to stderr; keep the latest line until the pipe closes.
-            let last_line = Arc::clone(&last_line);
-            thread::spawn(move || {
-                let mut reader = BufReader::new(stderr);
-                loop {
-                    let mut line = String::new();
-                    match reader.by_ref().take(4096).read_line(&mut line) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            let trimmed = line.trim();
-                            if !trimmed.is_empty() {
-                                *last_line.lock().unwrap_or_else(PoisonError::into_inner) =
-                                    Some(trimmed.to_owned());
-                            }
-                        }
-                    }
-                }
-            })
-        });
+        let readers = live::Readers::start(&mut child, feed.clone(), generation, on_layout);
         let input = Input(BufWriter::new(child.stdin.take().expect("stdin is piped")));
-        let stdout = child.stdout.take().expect("stdout is piped");
-        let live_feed = feed.clone();
-        let layout_reader = thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            loop {
-                match live::read(&mut reader) {
-                    Ok(Some(live::Message::Snapshot(snapshot))) => {
-                        live_feed.publish(generation, *snapshot)
-                    }
-                    Ok(Some(live::Message::Layout(layout))) => on_layout(layout),
-                    Ok(None) => break,
-                    Err(_) => break,
-                }
-            }
-        });
         Ok((
             Self {
                 child,
                 editing: false,
-                layout_reader: Some(layout_reader),
-                stderr_reader,
-                last_line,
+                readers,
                 id,
                 collector: overlay.with_file_name(COLLECTOR_EXE),
                 program,
@@ -197,27 +135,25 @@ impl Overlay {
         ))
     }
 
-    /// `Some` once the overlay has exited on its own.
-    pub fn exit_status(&mut self) -> io::Result<Option<ExitStatus>> {
-        let status = self.child.try_wait()?;
-        if let Some(status) = status {
-            drain(&mut self.stderr_reader, EXIT_DRAIN);
-            drain(&mut self.layout_reader, EXIT_DRAIN);
-            let failure = (!status.success()).then(|| {
-                self.last_message()
-                    .unwrap_or_else(|| format!("Overlay exited: {status}"))
-            });
-            self.feed.stop(self.generation, failure);
-        }
-        Ok(status)
+    pub fn is_running(&mut self) -> io::Result<bool> {
+        Ok(self.child.try_wait()?.is_none())
     }
 
-    /// The overlay's latest stderr line, which states why it exited.
+    pub fn exit_status(&mut self) -> io::Result<Option<ExitStatus>> {
+        let Some(status) = self.child.try_wait()? else {
+            return Ok(None);
+        };
+        if !self.readers.ready_to_report() {
+            return Ok(None);
+        }
+        let failure =
+            (!status.success()).then(|| self.last_message().unwrap_or_else(|| status.to_string()));
+        self.feed.stop(self.generation, failure);
+        Ok(Some(status))
+    }
+
     pub fn last_message(&self) -> Option<String> {
-        self.last_line
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.readers.last_message()
     }
 
     pub fn id(&self) -> u64 {
@@ -249,8 +185,7 @@ impl Overlay {
         self.child.wait().map_err(Error::stop)?;
         // Save the last move before another overlay can start with the saved layout. The pipe
         // closes once no process holds it; an inherited copy left open must not hold up Stop.
-        drain(&mut self.layout_reader, LAYOUT_DRAIN);
-        drain(&mut self.stderr_reader, EXIT_DRAIN);
+        self.readers.drain();
         self.feed.stop(self.generation, None);
         Ok(())
     }

@@ -58,6 +58,7 @@ pub enum Error {
     Clipboard {
         detail: String,
     },
+    LiveStopped,
     LiveAction {
         detail: String,
     },
