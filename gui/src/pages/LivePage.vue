@@ -2,7 +2,11 @@
 import {
   mdiArrowDown,
   mdiArrowUp,
+  mdiChartTimelineVariant,
+  mdiChevronDown,
+  mdiChevronRight,
   mdiClockOutline,
+  mdiContentCopy,
   mdiHeartPulse,
   mdiOpenInNew,
   mdiPause,
@@ -10,23 +14,19 @@ import {
   mdiSwordCross,
   mdiTune,
 } from '@mdi/js';
-import { computed, ref, watch } from 'vue';
+import { computed, ref, shallowRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useTheme } from 'vuetify';
-import type { LiveRow } from '../api';
+import { copyText, type LiveRow, type OverlayExit } from '../api';
+import { errorText } from '../i18n';
+import { reportText } from '../report';
 import { useLiveStore, type LiveTrendPoint } from '../stores/live';
 import { useOverlayStore } from '../stores/overlay';
 
 type MetricTab = 'damage' | 'healing';
-type DamageSortKey =
-  | 'total'
-  | 'share'
-  | 'averageDps'
-  | 'recentDps'
-  | 'physical'
-  | 'arts'
-  | 'trueDamage'
-  | 'elemental';
+type TrendMode = 'team' | 'operators';
+type DamageTypeKey = 'physical' | 'arts' | 'trueDamage' | 'elemental';
+type DamageSortKey = 'total' | 'share' | 'averageDps' | 'recentDps' | DamageTypeKey;
 type HealingSortKey = 'healing' | 'share' | 'averageHps' | 'recentHps';
 type SortKey = DamageSortKey | HealingSortKey;
 
@@ -34,6 +34,18 @@ interface SparklineGeometry {
   strokes: string[];
   areas: string[];
   dot: { x: number; y: number } | null;
+  peak: number | null;
+}
+
+interface TrendSeries {
+  id: string;
+  label: string;
+  color: string;
+  areaFill?: boolean;
+  strokes: string[];
+  areas: string[];
+  points: { index: number; x: number; y: number; value: number }[];
+  peak: number;
 }
 
 const { t, locale } = useI18n();
@@ -45,11 +57,39 @@ const metric = ref<MetricTab>('damage');
 const activeOnly = ref(false);
 const sortKey = ref<SortKey>('total');
 const sortDesc = ref(true);
+const expandedId = ref<string | null>(null);
+const showTrend = ref(false);
+const trendMode = ref<TrendMode>('team');
+const hoveredIndex = ref<number | null>(null);
+const summaryNotice = ref<string | null>(null);
+const summarySnackbar = ref(false);
+const copiedReport = shallowRef<{ exit: OverlayExit; error: unknown } | null>(null);
 
 watch(metric, (next) => {
   sortKey.value = next === 'damage' ? 'total' : 'healing';
   sortDesc.value = true;
 });
+
+watch(
+  () => live.snapshot.rows,
+  (next) => {
+    if (expandedId.value && !next.some((row) => row.id === expandedId.value)) {
+      expandedId.value = null;
+    }
+  },
+);
+
+watch(
+  () => live.trend.length,
+  (len) => {
+    if (len < 2) {
+      showTrend.value = false;
+      hoveredIndex.value = null;
+    } else if (hoveredIndex.value !== null && hoveredIndex.value >= len) {
+      hoveredIndex.value = null;
+    }
+  },
+);
 
 function toggleSort(key: SortKey) {
   if (sortKey.value === key) {
@@ -60,7 +100,45 @@ function toggleSort(key: SortKey) {
   }
 }
 
+function focusDamageType(key: DamageTypeKey) {
+  metric.value = 'damage';
+  if (sortKey.value === key && sortDesc.value) {
+    sortKey.value = 'total';
+  } else {
+    sortKey.value = key;
+    sortDesc.value = true;
+  }
+}
+
+function focusHealer(id: string) {
+  if (id === '__other__') return;
+  metric.value = 'healing';
+  expandedId.value = expandedId.value === id ? null : id;
+}
+
+function toggleExpand(id: string) {
+  expandedId.value = expandedId.value === id ? null : id;
+}
+
 const resume = computed(() => ['paused', 'error'].includes(live.snapshot.phase));
+
+const phaseDotClass = computed(() => {
+  switch (live.snapshot.phase) {
+    case 'live':
+      return 'phase-dot--live';
+    case 'error':
+      return 'phase-dot--error';
+    case 'paused':
+    case 'delayed':
+    case 'stalled':
+      return 'phase-dot--warn';
+    case 'starting':
+    case 'syncing':
+      return 'phase-dot--sync';
+    default:
+      return 'phase-dot--idle';
+  }
+});
 
 const intFormat = computed(() => new Intl.NumberFormat(locale.value, { maximumFractionDigits: 0 }));
 const oneDecimalFormat = computed(
@@ -116,6 +194,20 @@ function formatExactShare(ratio: number | null): string | undefined {
   return `${exactFormat.value.format(ratio * 100)}%`;
 }
 
+function niceCeiling(maxValue: number): number {
+  const safe = Math.max(1, maxValue);
+  const magnitude = Math.pow(10, Math.floor(Math.log10(safe)));
+  const factor = [1, 2, 5, 10].find((step) => step * magnitude >= safe) ?? 10;
+  return factor * magnitude;
+}
+
+function formatAxisRate(value: number): string {
+  if (!Number.isFinite(value)) return '—';
+  if (value === 0) return '0';
+  if (value % 1 !== 0) return `${oneDecimalFormat.value.format(value)}/s`;
+  return `${intFormat.value.format(value)}/s`;
+}
+
 function healingShare(row: LiveRow): number | null {
   const total = live.snapshot.totalHealing;
   if (row.healing === null || total === null) return null;
@@ -143,7 +235,7 @@ const healingActiveCount = computed(
   () => live.snapshot.rows.filter((row) => (row.healing ?? 0) > 0).length,
 );
 
-/** Team damage composition by type for the stacked bar and legend. */
+/** Team damage composition by type for the stacked bar and interactive legend. */
 const composition = computed(() => {
   const sums = { physical: 0, arts: 0, trueDamage: 0, elemental: 0 };
   for (const row of live.snapshot.rows) {
@@ -156,11 +248,21 @@ const composition = computed(() => {
   if (total <= 0) return [];
   return (
     [
-      { key: 'physical', label: t('live.physical'), value: sums.physical, cls: 'type-physical' },
-      { key: 'arts', label: t('live.arts'), value: sums.arts, cls: 'type-arts' },
-      { key: 'trueDamage', label: t('live.trueDamage'), value: sums.trueDamage, cls: 'type-true' },
       {
-        key: 'elemental',
+        key: 'physical' as DamageTypeKey,
+        label: t('live.physical'),
+        value: sums.physical,
+        cls: 'type-physical',
+      },
+      { key: 'arts' as DamageTypeKey, label: t('live.arts'), value: sums.arts, cls: 'type-arts' },
+      {
+        key: 'trueDamage' as DamageTypeKey,
+        label: t('live.trueDamage'),
+        value: sums.trueDamage,
+        cls: 'type-true',
+      },
+      {
+        key: 'elemental' as DamageTypeKey,
         label: t('live.elemental'),
         value: sums.elemental,
         cls: 'type-elemental',
@@ -173,7 +275,7 @@ const composition = computed(() => {
 
 const healerClasses = ['heal-tier-1', 'heal-tier-2', 'heal-tier-3', 'heal-tier-4'] as const;
 
-/** Top healers breakdown for the symmetric healing distribution bar and legend. */
+/** Top healers breakdown for the symmetric healing distribution bar and clickable legend. */
 const healingComposition = computed(() => {
   const total = live.snapshot.totalHealing;
   if (total === null || total <= 0) return [];
@@ -204,18 +306,19 @@ const healingComposition = computed(() => {
 function buildSparkline(
   points: LiveTrendPoint[],
   pick: (point: LiveTrendPoint) => number | null,
+  width = 104,
+  height = 28,
 ): SparklineGeometry {
-  const width = 104;
-  const height = 28;
   const padY = 3;
   const usableHeight = height - padY * 2;
   const validValues = points
     .map(pick)
     .filter((value): value is number => value !== null && Number.isFinite(value));
-  if (validValues.length < 2) return { strokes: [], areas: [], dot: null };
+  if (validValues.length < 2) return { strokes: [], areas: [], dot: null, peak: null };
   const start = points[0].seconds;
   const span = Math.max(1, points[points.length - 1].seconds - start);
-  const ceiling = Math.max(...validValues, 1);
+  const peak = Math.max(...validValues);
+  const ceiling = Math.max(peak, 1);
 
   const segments: { x: number; y: number }[][] = [];
   let current: { x: number; y: number }[] = [];
@@ -245,11 +348,184 @@ function buildSparkline(
     }
     if (seg.length > 0) dot = seg[seg.length - 1];
   }
-  return { strokes, areas, dot };
+  return { strokes, areas, dot, peak };
 }
 
 const dpsSparkline = computed(() => buildSparkline(live.trend, (point) => point.recentDps));
 const hpsSparkline = computed(() => buildSparkline(live.trend, (point) => point.recentHps));
+const hasTrend = computed(
+  () => dpsSparkline.value.strokes.length > 0 || hpsSparkline.value.strokes.length > 0,
+);
+
+const CHART_WIDTH = 820;
+const CHART_HEIGHT = 152;
+const PLOT_LEFT = 58;
+const PLOT_RIGHT = 810;
+const PLOT_TOP = 10;
+const PLOT_BOTTOM = 128;
+const PLOT_WIDTH = PLOT_RIGHT - PLOT_LEFT;
+const PLOT_HEIGHT = PLOT_BOTTOM - PLOT_TOP;
+
+const operatorPaletteLight = ['#3949ab', '#e65100', '#00897b', '#8e24aa', '#d81b60'];
+const operatorPaletteDark = ['#8c9eff', '#ffb74d', '#4db6ac', '#ce93d8', '#f06292'];
+
+const trendChart = computed(() => {
+  const points = live.trend;
+  if (points.length < 2) return null;
+  const start = points[0].seconds;
+  const end = points[points.length - 1].seconds;
+  const span = Math.max(1, end - start);
+
+  type RawSeries = {
+    id: string;
+    label: string;
+    color: string;
+    areaFill?: boolean;
+    pick: (point: LiveTrendPoint) => number | null;
+  };
+  let defs: RawSeries[];
+  if (trendMode.value === 'team') {
+    defs = [
+      {
+        id: 'team-dps',
+        label: t('live.recent'),
+        color: isDark.value ? '#8c9eff' : '#3d5afe',
+        areaFill: true,
+        pick: (p) => p.recentDps,
+      },
+      {
+        id: 'team-hps',
+        label: t('live.recentHps'),
+        color: isDark.value ? '#66bb6a' : '#2e7d32',
+        areaFill: true,
+        pick: (p) => p.recentHps,
+      },
+    ];
+  } else {
+    const palette = isDark.value ? operatorPaletteDark : operatorPaletteLight;
+    const topRows = [...live.snapshot.rows]
+      .filter((row) => (metric.value === 'damage' ? row.total > 0 : (row.healing ?? 0) > 0))
+      .sort((a, b) =>
+        metric.value === 'damage'
+          ? b.total - a.total || a.id.localeCompare(b.id)
+          : (b.healing ?? 0) - (a.healing ?? 0) || a.id.localeCompare(b.id),
+      )
+      .slice(0, 5);
+    defs = topRows.map((row, idx) => ({
+      id: row.id,
+      label: row.name,
+      color: palette[idx % palette.length],
+      pick: (p) => {
+        const entry = p.operators[row.id];
+        return entry ? (metric.value === 'damage' ? entry.dps : entry.hps) : null;
+      },
+    }));
+  }
+
+  let globalMax = 0;
+  for (const def of defs) {
+    for (const point of points) {
+      const value = def.pick(point);
+      if (value !== null && Number.isFinite(value) && value > globalMax) globalMax = value;
+    }
+  }
+  const ceiling = niceCeiling(globalMax);
+
+  const series: TrendSeries[] = defs
+    .map((def) => {
+      const segments: { x: number; y: number }[][] = [];
+      const plotted: { index: number; x: number; y: number; value: number }[] = [];
+      let current: { x: number; y: number }[] = [];
+      let peak = 0;
+      points.forEach((point, index) => {
+        const val = def.pick(point);
+        if (val !== null && Number.isFinite(val)) {
+          if (val > peak) peak = val;
+          const x = PLOT_LEFT + ((point.seconds - start) / span) * PLOT_WIDTH;
+          const y = PLOT_BOTTOM - (Math.max(0, val) / ceiling) * PLOT_HEIGHT;
+          const rx = Number(x.toFixed(1));
+          const ry = Number(y.toFixed(1));
+          current.push({ x: rx, y: ry });
+          plotted.push({ index, x: rx, y: ry, value: val });
+        } else if (current.length > 0) {
+          segments.push(current);
+          current = [];
+        }
+      });
+      if (current.length > 0) segments.push(current);
+      const strokes: string[] = [];
+      const areas: string[] = [];
+      for (const seg of segments) {
+        if (seg.length >= 2) {
+          const d = seg.map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt.x} ${pt.y}`).join(' ');
+          strokes.push(d);
+          if (def.areaFill) {
+            areas.push(
+              `${d} L${seg[seg.length - 1].x} ${PLOT_BOTTOM} L${seg[0].x} ${PLOT_BOTTOM} Z`,
+            );
+          }
+        }
+      }
+      return {
+        id: def.id,
+        label: def.label,
+        color: def.color,
+        areaFill: def.areaFill,
+        strokes,
+        areas,
+        points: plotted,
+        peak,
+      };
+    })
+    .filter((item) => item.points.length > 0);
+
+  return {
+    start,
+    end,
+    midSeconds: (start + end) / 2,
+    ceiling,
+    series,
+    xs: points.map((p) =>
+      Number((PLOT_LEFT + ((p.seconds - start) / span) * PLOT_WIDTH).toFixed(1)),
+    ),
+  };
+});
+
+function onChartMove(event: MouseEvent) {
+  const chart = trendChart.value;
+  if (!chart) return;
+  const svg = event.currentTarget as SVGSVGElement;
+  const rect = svg.getBoundingClientRect();
+  if (rect.width <= 0) return;
+  const svgX = ((event.clientX - rect.left) / rect.width) * CHART_WIDTH;
+  let nearest = 0;
+  let bestDist = Infinity;
+  for (let i = 0; i < chart.xs.length; i++) {
+    const dist = Math.abs(chart.xs[i] - svgX);
+    if (dist < bestDist) {
+      bestDist = dist;
+      nearest = i;
+    }
+  }
+  hoveredIndex.value = nearest;
+}
+
+const hoveredReadout = computed(() => {
+  const chart = trendChart.value;
+  const idx = hoveredIndex.value;
+  if (!chart || idx === null || !live.trend[idx]) return null;
+  const point = live.trend[idx];
+  return {
+    x: chart.xs[idx],
+    secondsLabel: t('live.secondsValue', {
+      seconds: oneDecimalFormat.value.format(point.seconds),
+    }),
+    entries: chart.series.map((s) => {
+      const hit = s.points.find((pt) => pt.index === idx);
+      return { id: s.id, label: s.label, color: s.color, value: hit ? hit.value : null, y: hit?.y };
+    }),
+  };
+});
 
 function sortValue(row: LiveRow, key: SortKey): number | null {
   if (key === 'share') return metric.value === 'damage' ? row.share : healingShare(row);
@@ -314,6 +590,120 @@ function healingBarWidth(row: LiveRow): number {
   return (row.healing / maxMetric.value) * 100;
 }
 
+function operatorDamageBreakdown(row: LiveRow) {
+  if (row.total <= 0) return [];
+  return [
+    {
+      key: 'physical',
+      label: t('live.physical'),
+      value: row.physical,
+      cls: 'type-physical',
+      textCls: 'text-physical',
+    },
+    { key: 'arts', label: t('live.arts'), value: row.arts, cls: 'type-arts', textCls: 'text-arts' },
+    {
+      key: 'trueDamage',
+      label: t('live.trueDamage'),
+      value: row.trueDamage,
+      cls: 'type-true',
+      textCls: 'text-true',
+    },
+    {
+      key: 'elemental',
+      label: t('live.elemental'),
+      value: row.elemental,
+      cls: 'type-elemental',
+      textCls: 'text-elemental',
+    },
+  ]
+    .filter((item) => item.value > 0)
+    .map((item) => ({ ...item, percent: (item.value / row.total) * 100 }));
+}
+
+function operatorSparkline(id: string, kind: 'dps' | 'hps'): SparklineGeometry {
+  return buildSparkline(
+    live.trend,
+    (point) => {
+      const entry = point.operators[id];
+      return entry ? entry[kind] : null;
+    },
+    176,
+    38,
+  );
+}
+
+const expandedSparkline = computed(() =>
+  expandedId.value
+    ? operatorSparkline(expandedId.value, metric.value === 'damage' ? 'dps' : 'hps')
+    : null,
+);
+
+async function copyBattleSummary() {
+  const snap = live.snapshot;
+  if (snap.rows.length === 0) return;
+  const headerParts: string[] = [];
+  if (snap.round !== null) {
+    headerParts.push(
+      t('live.group', { number: snap.round }) +
+        (snap.groupState ? ` · ${t(`live.groups.${snap.groupState}`)}` : ''),
+    );
+  }
+  if (snap.gameSeconds !== null) headerParts.push(secondsLabel.value);
+  const lines = [
+    headerParts.join(' | '),
+    `${t('live.damageSummary')}: ${formatAmount(snap.total)} (${t('live.average')} ${formatRate(snap.averageDps)}, ${t('live.recent')} ${formatRate(snap.recentDps)})`,
+  ];
+  if (snap.totalHealing !== null) {
+    lines.push(
+      `${t('live.healingSummary')}: ${formatAmount(snap.totalHealing)} (${t('live.averageHps')} ${formatRate(snap.averageHps)}, ${t('live.recentHps')} ${formatRate(snap.recentHps)})`,
+    );
+  }
+  lines.push('');
+  const list = rows.value.slice(0, 12);
+  list.forEach((row, index) => {
+    if (metric.value === 'damage') {
+      lines.push(
+        `${index + 1}. ${row.name} — ${formatAmount(row.total)} (${formatShare(row.share)}, ${formatRate(row.averageDps)})`,
+      );
+    } else {
+      lines.push(
+        `${index + 1}. ${row.name} — ${formatAmount(row.healing)} (${formatShare(healingShare(row))}, ${formatRate(row.averageHps)})`,
+      );
+    }
+  });
+  try {
+    await copyText(lines.join('\n'));
+    summaryNotice.value = t('live.summaryCopied');
+    summarySnackbar.value = true;
+  } catch (cause) {
+    summaryNotice.value = errorText(cause);
+    summarySnackbar.value = true;
+  }
+}
+
+function isCurrentExit(exit: OverlayExit) {
+  const current = overlay.exit;
+  return current?.id === exit.id && current.message === exit.message;
+}
+
+const reportCopyNote = computed(() => {
+  const result = copiedReport.value;
+  if (result === null || !isCurrentExit(result.exit)) return null;
+  return result.error === null ? t('report.copied') : errorText(result.error);
+});
+
+async function copyExitReport() {
+  const exit = overlay.exit;
+  if (exit === null) return;
+  let error: unknown = null;
+  try {
+    await copyText(reportText(exit));
+  } catch (cause) {
+    error = cause;
+  }
+  if (isCurrentExit(exit)) copiedReport.value = { exit, error };
+}
+
 const errorBanner = computed(() => {
   if (live.error) return live.error;
   if (overlay.error) return overlay.error;
@@ -329,6 +719,7 @@ const errorBanner = computed(() => {
       <v-card-text class="py-3 px-4">
         <div class="command-bar mb-3">
           <div class="d-flex align-center flex-wrap ga-2">
+            <span :class="['phase-dot', phaseDotClass]" :title="live.label" />
             <v-chip v-if="live.snapshot.round !== null" size="small" variant="outlined">
               {{ t('live.group', { number: live.snapshot.round })
               }}<template v-if="live.snapshot.groupState">
@@ -413,33 +804,43 @@ const errorBanner = computed(() => {
               >
                 {{ formatAmount(live.snapshot.total) }}
               </div>
-              <svg
+              <button
                 v-if="dpsSparkline.strokes.length > 0"
-                class="sparkline sparkline--damage"
-                viewBox="0 0 104 28"
-                preserveAspectRatio="none"
-                aria-hidden="true"
+                type="button"
+                class="sparkline-btn"
+                :title="`${t('live.trendChart')} · ${t('live.peak')} ${formatRate(dpsSparkline.peak)}`"
+                @click="
+                  trendMode = 'team';
+                  showTrend = !showTrend;
+                "
               >
-                <path
-                  v-for="(area, idx) in dpsSparkline.areas"
-                  :key="`da-${idx}`"
-                  :d="area"
-                  class="sparkline-area"
-                />
-                <path
-                  v-for="(stroke, idx) in dpsSparkline.strokes"
-                  :key="`ds-${idx}`"
-                  :d="stroke"
-                  class="sparkline-stroke"
-                />
-                <circle
-                  v-if="dpsSparkline.dot"
-                  :cx="dpsSparkline.dot.x"
-                  :cy="dpsSparkline.dot.y"
-                  r="2.2"
-                  class="sparkline-dot"
-                />
-              </svg>
+                <svg
+                  class="sparkline sparkline--damage"
+                  viewBox="0 0 104 28"
+                  preserveAspectRatio="none"
+                  aria-hidden="true"
+                >
+                  <path
+                    v-for="(area, idx) in dpsSparkline.areas"
+                    :key="`da-${idx}`"
+                    :d="area"
+                    class="sparkline-area"
+                  />
+                  <path
+                    v-for="(stroke, idx) in dpsSparkline.strokes"
+                    :key="`ds-${idx}`"
+                    :d="stroke"
+                    class="sparkline-stroke"
+                  />
+                  <circle
+                    v-if="dpsSparkline.dot"
+                    :cx="dpsSparkline.dot.x"
+                    :cy="dpsSparkline.dot.y"
+                    r="2.2"
+                    class="sparkline-dot"
+                  />
+                </svg>
+              </button>
             </div>
 
             <div class="sub-metrics mt-2">
@@ -476,10 +877,17 @@ const errorBanner = computed(() => {
                 />
               </div>
               <div class="composition-legend mt-1">
-                <span v-for="item in composition" :key="item.key" class="legend-item tabular">
+                <button
+                  v-for="item in composition"
+                  :key="item.key"
+                  type="button"
+                  class="legend-item legend-btn tabular"
+                  :class="{ 'legend-btn--active': metric === 'damage' && sortKey === item.key }"
+                  @click="focusDamageType(item.key)"
+                >
                   <span :class="['legend-dot', item.cls]" />
                   {{ item.label }} {{ oneDecimalFormat.format(item.percent) }}%
-                </span>
+                </button>
               </div>
             </div>
           </div>
@@ -503,33 +911,43 @@ const errorBanner = computed(() => {
               >
                 {{ formatAmount(live.snapshot.totalHealing) }}
               </div>
-              <svg
+              <button
                 v-if="hpsSparkline.strokes.length > 0"
-                class="sparkline sparkline--healing"
-                viewBox="0 0 104 28"
-                preserveAspectRatio="none"
-                aria-hidden="true"
+                type="button"
+                class="sparkline-btn"
+                :title="`${t('live.trendChart')} · ${t('live.peak')} ${formatRate(hpsSparkline.peak)}`"
+                @click="
+                  trendMode = 'team';
+                  showTrend = !showTrend;
+                "
               >
-                <path
-                  v-for="(area, idx) in hpsSparkline.areas"
-                  :key="`ha-${idx}`"
-                  :d="area"
-                  class="sparkline-area"
-                />
-                <path
-                  v-for="(stroke, idx) in hpsSparkline.strokes"
-                  :key="`hs-${idx}`"
-                  :d="stroke"
-                  class="sparkline-stroke"
-                />
-                <circle
-                  v-if="hpsSparkline.dot"
-                  :cx="hpsSparkline.dot.x"
-                  :cy="hpsSparkline.dot.y"
-                  r="2.2"
-                  class="sparkline-dot"
-                />
-              </svg>
+                <svg
+                  class="sparkline sparkline--healing"
+                  viewBox="0 0 104 28"
+                  preserveAspectRatio="none"
+                  aria-hidden="true"
+                >
+                  <path
+                    v-for="(area, idx) in hpsSparkline.areas"
+                    :key="`ha-${idx}`"
+                    :d="area"
+                    class="sparkline-area"
+                  />
+                  <path
+                    v-for="(stroke, idx) in hpsSparkline.strokes"
+                    :key="`hs-${idx}`"
+                    :d="stroke"
+                    class="sparkline-stroke"
+                  />
+                  <circle
+                    v-if="hpsSparkline.dot"
+                    :cx="hpsSparkline.dot.x"
+                    :cy="hpsSparkline.dot.y"
+                    r="2.2"
+                    class="sparkline-dot"
+                  />
+                </svg>
+              </button>
             </div>
 
             <div class="sub-metrics mt-2">
@@ -566,15 +984,21 @@ const errorBanner = computed(() => {
                 />
               </div>
               <div class="composition-legend mt-1">
-                <span
+                <button
                   v-for="item in healingComposition"
                   :key="item.key"
-                  class="legend-item tabular"
+                  type="button"
+                  class="legend-item legend-btn tabular"
+                  :class="{
+                    'legend-btn--active': expandedId === item.key,
+                    'legend-btn--static': item.key === '__other__',
+                  }"
+                  @click="focusHealer(item.key)"
                 >
                   <span :class="['legend-dot', item.cls]" />
                   <span class="legend-name">{{ item.label }}</span>
                   {{ oneDecimalFormat.format(item.percent) }}%
-                </span>
+                </button>
               </div>
             </div>
           </div>
@@ -588,11 +1012,158 @@ const errorBanner = computed(() => {
           class="mt-3"
           >{{ live.snapshot.detail }}</v-alert
         >
-        <v-alert v-if="errorBanner" type="error" variant="tonal" density="compact" class="mt-3">
-          {{ errorBanner }}
+        <v-alert
+          v-if="errorBanner || overlay.failed"
+          type="error"
+          variant="tonal"
+          density="compact"
+          class="mt-3"
+        >
+          <div>{{ errorBanner ?? t('control.exitedSilently') }}</div>
+          <div
+            v-if="overlay.failed && overlay.exit"
+            class="d-flex align-center flex-wrap ga-2 mt-1"
+          >
+            <v-btn
+              :prepend-icon="mdiContentCopy"
+              variant="text"
+              size="small"
+              @click="copyExitReport"
+            >
+              {{ t('report.copy') }}
+            </v-btn>
+            <span v-if="reportCopyNote" class="text-caption">{{ reportCopyNote }}</span>
+          </div>
         </v-alert>
       </v-card-text>
     </v-card>
+
+    <v-expand-transition>
+      <v-card v-if="showTrend && trendChart" class="mb-3">
+        <v-card-text class="py-3 px-4">
+          <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-2">
+            <div class="d-flex align-center flex-wrap ga-2">
+              <v-btn-toggle
+                v-model="trendMode"
+                mandatory
+                density="compact"
+                variant="tonal"
+                color="primary"
+              >
+                <v-btn value="team" size="x-small">{{ t('live.trendTeam') }}</v-btn>
+                <v-btn value="operators" size="x-small">{{ t('live.trendOperators') }}</v-btn>
+              </v-btn-toggle>
+              <span v-if="hoveredReadout" class="text-caption font-weight-medium tabular">
+                {{ hoveredReadout.secondsLabel }}
+              </span>
+            </div>
+            <div class="d-flex align-center flex-wrap ga-3 text-caption tabular">
+              <template v-if="hoveredReadout">
+                <span v-for="entry in hoveredReadout.entries" :key="entry.id" class="legend-item">
+                  <span class="legend-dot" :style="{ backgroundColor: entry.color }" />
+                  <span>{{ entry.label }}</span>
+                  <strong>{{ formatRate(entry.value) }}</strong>
+                </span>
+              </template>
+              <template v-else>
+                <span v-for="s in trendChart.series" :key="s.id" class="legend-item">
+                  <span class="legend-dot" :style="{ backgroundColor: s.color }" />
+                  <span>{{ s.label }}</span>
+                  <span class="text-medium-emphasis"
+                    >{{ t('live.peak') }} {{ formatRate(s.peak) }}</span
+                  >
+                </span>
+              </template>
+            </div>
+          </div>
+
+          <svg
+            class="trend-svg tabular"
+            :viewBox="`0 0 ${CHART_WIDTH} ${CHART_HEIGHT}`"
+            @mousemove="onChartMove"
+            @mouseleave="hoveredIndex = null"
+          >
+            <line
+              v-for="step in 4"
+              :key="`grid-${step}`"
+              :x1="PLOT_LEFT"
+              :x2="PLOT_RIGHT"
+              :y1="PLOT_TOP + ((step - 1) / 3) * PLOT_HEIGHT"
+              :y2="PLOT_TOP + ((step - 1) / 3) * PLOT_HEIGHT"
+              class="trend-grid"
+            />
+            <text :x="PLOT_LEFT - 8" :y="PLOT_TOP + 4" text-anchor="end" class="trend-axis">
+              {{ formatAxisRate(trendChart.ceiling) }}
+            </text>
+            <text
+              :x="PLOT_LEFT - 8"
+              :y="PLOT_TOP + PLOT_HEIGHT / 2 + 4"
+              text-anchor="end"
+              class="trend-axis"
+            >
+              {{ formatAxisRate(trendChart.ceiling / 2) }}
+            </text>
+            <text :x="PLOT_LEFT - 8" :y="PLOT_BOTTOM + 4" text-anchor="end" class="trend-axis">
+              0
+            </text>
+            <text :x="PLOT_LEFT" :y="CHART_HEIGHT - 4" text-anchor="start" class="trend-axis">
+              {{ t('live.secondsValue', { seconds: oneDecimalFormat.format(trendChart.start) }) }}
+            </text>
+            <text
+              :x="PLOT_LEFT + PLOT_WIDTH / 2"
+              :y="CHART_HEIGHT - 4"
+              text-anchor="middle"
+              class="trend-axis"
+            >
+              {{
+                t('live.secondsValue', {
+                  seconds: oneDecimalFormat.format(trendChart.midSeconds),
+                })
+              }}
+            </text>
+            <text :x="PLOT_RIGHT" :y="CHART_HEIGHT - 4" text-anchor="end" class="trend-axis">
+              {{ t('live.secondsValue', { seconds: oneDecimalFormat.format(trendChart.end) }) }}
+            </text>
+
+            <g v-for="s in trendChart.series" :key="`series-${s.id}`">
+              <path
+                v-for="(area, idx) in s.areas"
+                :key="`ta-${idx}`"
+                :d="area"
+                :fill="s.color"
+                class="trend-area"
+              />
+              <path
+                v-for="(stroke, idx) in s.strokes"
+                :key="`ts-${idx}`"
+                :d="stroke"
+                :stroke="s.color"
+                class="trend-line"
+              />
+            </g>
+
+            <g v-if="hoveredReadout">
+              <line
+                :x1="hoveredReadout.x"
+                :x2="hoveredReadout.x"
+                :y1="PLOT_TOP"
+                :y2="PLOT_BOTTOM"
+                class="trend-crosshair"
+              />
+              <circle
+                v-for="entry in hoveredReadout.entries.filter((item) => item.y !== undefined)"
+                :key="`dot-${entry.id}`"
+                :cx="hoveredReadout.x"
+                :cy="entry.y"
+                r="3.5"
+                :fill="entry.color"
+                class="trend-hover-dot"
+              />
+            </g>
+          </svg>
+        </v-card-text>
+      </v-card>
+    </v-expand-transition>
 
     <v-card>
       <div class="d-flex align-center justify-space-between flex-wrap pr-3">
@@ -620,14 +1191,33 @@ const errorBanner = computed(() => {
             </v-chip>
           </v-tab>
         </v-tabs>
-        <v-switch
-          v-model="activeOnly"
-          :label="t('live.activeOnly')"
-          density="compact"
-          color="primary"
-          hide-details
-          class="my-0 ms-3"
-        />
+        <div class="d-flex align-center flex-wrap ga-2 ms-3 my-1">
+          <v-btn
+            size="x-small"
+            :prepend-icon="mdiChartTimelineVariant"
+            :variant="showTrend ? 'flat' : 'tonal'"
+            :color="showTrend ? 'primary' : undefined"
+            :disabled="!hasTrend"
+            @click="showTrend = !showTrend"
+            >{{ t('live.trendChart') }}</v-btn
+          >
+          <v-btn
+            size="x-small"
+            :prepend-icon="mdiContentCopy"
+            variant="tonal"
+            :disabled="live.snapshot.rows.length === 0"
+            @click="copyBattleSummary"
+            >{{ t('live.copySummary') }}</v-btn
+          >
+          <v-switch
+            v-model="activeOnly"
+            :label="t('live.activeOnly')"
+            density="compact"
+            color="primary"
+            hide-details
+            class="ms-1"
+          />
+        </div>
       </div>
       <v-divider />
       <v-alert
@@ -692,7 +1282,11 @@ const errorBanner = computed(() => {
               />
             </th>
             <template v-if="metric === 'damage'">
-              <th class="sortable" @click="toggleSort('physical')">
+              <th
+                class="sortable"
+                :class="{ 'col-active': sortKey === 'physical' }"
+                @click="toggleSort('physical')"
+              >
                 <span>{{ t('live.physical') }}</span>
                 <v-icon
                   v-if="sortKey === 'physical'"
@@ -701,7 +1295,11 @@ const errorBanner = computed(() => {
                   class="ms-1"
                 />
               </th>
-              <th class="sortable" @click="toggleSort('arts')">
+              <th
+                class="sortable"
+                :class="{ 'col-active': sortKey === 'arts' }"
+                @click="toggleSort('arts')"
+              >
                 <span>{{ t('live.arts') }}</span>
                 <v-icon
                   v-if="sortKey === 'arts'"
@@ -710,7 +1308,11 @@ const errorBanner = computed(() => {
                   class="ms-1"
                 />
               </th>
-              <th class="sortable" @click="toggleSort('trueDamage')">
+              <th
+                class="sortable"
+                :class="{ 'col-active': sortKey === 'trueDamage' }"
+                @click="toggleSort('trueDamage')"
+              >
                 <span>{{ t('live.trueDamage') }}</span>
                 <v-icon
                   v-if="sortKey === 'trueDamage'"
@@ -719,7 +1321,11 @@ const errorBanner = computed(() => {
                   class="ms-1"
                 />
               </th>
-              <th class="sortable" @click="toggleSort('elemental')">
+              <th
+                class="sortable"
+                :class="{ 'col-active': sortKey === 'elemental' }"
+                @click="toggleSort('elemental')"
+              >
                 <span>{{ t('live.elemental') }}</span>
                 <v-icon
                   v-if="sortKey === 'elemental'"
@@ -732,83 +1338,193 @@ const errorBanner = computed(() => {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="({ row, share }, index) in displayRows" :key="row.id">
-            <td class="rank-col sticky-rank">
-              <span :class="['rank-badge', rankBadgeClass(row, index)]">
-                {{ index + 1 }}
-              </span>
-            </td>
-            <td class="operator-col sticky-operator" :title="row.id">
-              <div class="operator-name">{{ row.name }}</div>
-              <div class="row-bar">
-                <template v-if="metric === 'damage'">
-                  <span
-                    v-for="seg in damageSegments(row)"
-                    :key="seg.key"
-                    :class="['row-bar-segment', seg.cls]"
-                    :style="{ width: `${seg.width}%` }"
+          <template v-for="({ row, share }, index) in displayRows" :key="row.id">
+            <tr
+              class="operator-row"
+              :class="{ 'operator-row--expanded': expandedId === row.id }"
+              @click="toggleExpand(row.id)"
+            >
+              <td class="rank-col sticky-rank">
+                <span :class="['rank-badge', rankBadgeClass(row, index)]">
+                  {{ index + 1 }}
+                </span>
+              </td>
+              <td class="operator-col sticky-operator" :title="row.id">
+                <div class="operator-name-line">
+                  <span class="operator-name">{{ row.name }}</span>
+                  <v-icon
+                    :icon="expandedId === row.id ? mdiChevronDown : mdiChevronRight"
+                    size="14"
+                    class="row-chevron"
                   />
-                </template>
-                <span
-                  v-else-if="healingBarWidth(row) > 0"
-                  class="row-bar-segment type-healing"
-                  :style="{ width: `${healingBarWidth(row)}%` }"
-                />
-              </div>
-            </td>
-            <td
-              class="primary-cell"
-              :class="{
-                'cell-muted':
-                  metric === 'damage' ? row.total === 0 : !row.healing || row.healing === 0,
-              }"
-              :title="formatExact(metric === 'damage' ? row.total : row.healing)"
-            >
-              {{ formatAmount(metric === 'damage' ? row.total : row.healing) }}
-            </td>
-            <td :class="{ 'cell-muted': !share }" :title="formatExactShare(share)">
-              {{ formatShare(share) }}
-            </td>
-            <td
-              :class="{
-                'cell-muted': metric === 'damage' ? !row.averageDps : !row.averageHps,
-              }"
-              :title="formatExact(metric === 'damage' ? row.averageDps : row.averageHps, '/s')"
-            >
-              {{ formatRate(metric === 'damage' ? row.averageDps : row.averageHps) }}
-            </td>
-            <td
-              :class="{
-                'cell-muted': metric === 'damage' ? !row.recentDps : !row.recentHps,
-              }"
-              :title="formatExact(metric === 'damage' ? row.recentDps : row.recentHps, '/s')"
-            >
-              {{ formatRate(metric === 'damage' ? row.recentDps : row.recentHps) }}
-            </td>
-            <template v-if="metric === 'damage'">
-              <td
-                :class="row.physical > 0 ? 'text-physical' : 'cell-muted'"
-                :title="formatExact(row.physical)"
-              >
-                {{ formatAmount(row.physical) }}
-              </td>
-              <td :class="row.arts > 0 ? 'text-arts' : 'cell-muted'" :title="formatExact(row.arts)">
-                {{ formatAmount(row.arts) }}
+                </div>
+                <div class="row-bar">
+                  <template v-if="metric === 'damage'">
+                    <span
+                      v-for="seg in damageSegments(row)"
+                      :key="seg.key"
+                      :class="['row-bar-segment', seg.cls]"
+                      :style="{ width: `${seg.width}%` }"
+                    />
+                  </template>
+                  <span
+                    v-else-if="healingBarWidth(row) > 0"
+                    class="row-bar-segment type-healing"
+                    :style="{ width: `${healingBarWidth(row)}%` }"
+                  />
+                </div>
               </td>
               <td
-                :class="row.trueDamage > 0 ? 'text-true' : 'cell-muted'"
-                :title="formatExact(row.trueDamage)"
+                class="primary-cell"
+                :class="{
+                  'cell-muted':
+                    metric === 'damage' ? row.total === 0 : !row.healing || row.healing === 0,
+                }"
+                :title="formatExact(metric === 'damage' ? row.total : row.healing)"
               >
-                {{ formatAmount(row.trueDamage) }}
+                {{ formatAmount(metric === 'damage' ? row.total : row.healing) }}
+              </td>
+              <td :class="{ 'cell-muted': !share }" :title="formatExactShare(share)">
+                {{ formatShare(share) }}
               </td>
               <td
-                :class="row.elemental > 0 ? 'text-elemental' : 'cell-muted'"
-                :title="formatExact(row.elemental)"
+                :class="{
+                  'cell-muted': metric === 'damage' ? !row.averageDps : !row.averageHps,
+                }"
+                :title="formatExact(metric === 'damage' ? row.averageDps : row.averageHps, '/s')"
               >
-                {{ formatAmount(row.elemental) }}
+                {{ formatRate(metric === 'damage' ? row.averageDps : row.averageHps) }}
               </td>
-            </template>
-          </tr>
+              <td
+                :class="{
+                  'cell-muted': metric === 'damage' ? !row.recentDps : !row.recentHps,
+                }"
+                :title="formatExact(metric === 'damage' ? row.recentDps : row.recentHps, '/s')"
+              >
+                {{ formatRate(metric === 'damage' ? row.recentDps : row.recentHps) }}
+              </td>
+              <template v-if="metric === 'damage'">
+                <td
+                  :class="row.physical > 0 ? 'text-physical' : 'cell-muted'"
+                  :title="formatExact(row.physical)"
+                >
+                  {{ formatAmount(row.physical) }}
+                </td>
+                <td
+                  :class="row.arts > 0 ? 'text-arts' : 'cell-muted'"
+                  :title="formatExact(row.arts)"
+                >
+                  {{ formatAmount(row.arts) }}
+                </td>
+                <td
+                  :class="row.trueDamage > 0 ? 'text-true' : 'cell-muted'"
+                  :title="formatExact(row.trueDamage)"
+                >
+                  {{ formatAmount(row.trueDamage) }}
+                </td>
+                <td
+                  :class="row.elemental > 0 ? 'text-elemental' : 'cell-muted'"
+                  :title="formatExact(row.elemental)"
+                >
+                  {{ formatAmount(row.elemental) }}
+                </td>
+              </template>
+            </tr>
+            <tr v-if="expandedId === row.id" class="detail-row">
+              <td :colspan="metric === 'damage' ? 10 : 6" class="detail-cell">
+                <div class="detail-panel">
+                  <div class="detail-metrics">
+                    <div class="detail-group">
+                      <span class="detail-tag detail-tag--damage">{{
+                        t('live.operatorDamage')
+                      }}</span>
+                      <span class="tabular font-weight-medium">{{ formatAmount(row.total) }}</span>
+                      <span class="text-medium-emphasis tabular"
+                        >{{ formatShare(row.share) }} · {{ t('live.averageShort') }}
+                        {{ formatRate(row.averageDps) }} · {{ t('live.recentShort') }}
+                        {{ formatRate(row.recentDps) }}</span
+                      >
+                      <div
+                        v-if="operatorDamageBreakdown(row).length > 0"
+                        class="d-flex flex-wrap ga-3 mt-1"
+                      >
+                        <span
+                          v-for="part in operatorDamageBreakdown(row)"
+                          :key="part.key"
+                          class="legend-item tabular"
+                        >
+                          <span :class="['legend-dot', part.cls]" />
+                          <span>{{ part.label }}</span>
+                          <strong :class="part.textCls">{{ formatAmount(part.value) }}</strong>
+                          <span class="text-medium-emphasis"
+                            >({{ oneDecimalFormat.format(part.percent) }}%)</span
+                          >
+                        </span>
+                      </div>
+                    </div>
+
+                    <div class="detail-group">
+                      <span class="detail-tag detail-tag--healing">{{
+                        t('live.operatorHealing')
+                      }}</span>
+                      <span class="tabular font-weight-medium">{{
+                        formatAmount(row.healing)
+                      }}</span>
+                      <span class="text-medium-emphasis tabular"
+                        >{{ formatShare(healingShare(row)) }} · {{ t('live.averageShort') }}
+                        {{ formatRate(row.averageHps) }} · {{ t('live.recentShort') }}
+                        {{ formatRate(row.recentHps) }}</span
+                      >
+                      <span class="detail-id ms-2">{{ t('live.codename') }}: {{ row.id }}</span>
+                    </div>
+                  </div>
+
+                  <div
+                    v-if="expandedSparkline && expandedSparkline.strokes.length > 0"
+                    class="detail-spark"
+                  >
+                    <div class="d-flex align-center justify-space-between ga-3 text-caption mb-1">
+                      <span class="text-medium-emphasis">{{
+                        t(metric === 'damage' ? 'live.recent' : 'live.recentHps')
+                      }}</span>
+                      <span class="tabular font-weight-medium">
+                        {{ t('live.peak') }} {{ formatRate(expandedSparkline.peak) }}
+                      </span>
+                    </div>
+                    <svg
+                      :class="[
+                        'detail-spark-svg',
+                        metric === 'damage' ? 'sparkline--damage' : 'sparkline--healing',
+                      ]"
+                      viewBox="0 0 176 38"
+                      preserveAspectRatio="none"
+                      aria-hidden="true"
+                    >
+                      <path
+                        v-for="(area, idx) in expandedSparkline.areas"
+                        :key="`oa-${idx}`"
+                        :d="area"
+                        class="sparkline-area"
+                      />
+                      <path
+                        v-for="(stroke, idx) in expandedSparkline.strokes"
+                        :key="`os-${idx}`"
+                        :d="stroke"
+                        class="sparkline-stroke"
+                      />
+                      <circle
+                        v-if="expandedSparkline.dot"
+                        :cx="expandedSparkline.dot.x"
+                        :cy="expandedSparkline.dot.y"
+                        r="2.4"
+                        class="sparkline-dot"
+                      />
+                    </svg>
+                  </div>
+                </div>
+              </td>
+            </tr>
+          </template>
           <tr v-if="rows.length === 0">
             <td
               :colspan="metric === 'damage' ? 10 : 6"
@@ -824,6 +1540,8 @@ const errorBanner = computed(() => {
         t('live.note')
       }}</v-card-text>
     </v-card>
+
+    <v-snackbar v-model="summarySnackbar" timeout="2200">{{ summaryNotice }}</v-snackbar>
   </div>
 </template>
 
@@ -869,6 +1587,50 @@ const errorBanner = computed(() => {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px 12px;
+}
+
+.phase-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+}
+
+.phase-dot--live {
+  background: #2e7d32;
+  box-shadow: 0 0 0 3px rgba(46, 125, 50, 0.22);
+  animation: pulse-live 2s ease-in-out infinite;
+}
+
+.live-page--dark .phase-dot--live {
+  background: #4caf50;
+  box-shadow: 0 0 0 3px rgba(76, 175, 80, 0.28);
+}
+
+.phase-dot--warn {
+  background: #f57c00;
+}
+
+.phase-dot--error {
+  background: #d32f2f;
+}
+
+.phase-dot--sync {
+  background: rgb(var(--v-theme-primary));
+}
+
+.phase-dot--idle {
+  background: rgba(var(--v-theme-on-surface), 0.35);
+}
+
+@keyframes pulse-live {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
 }
 
 .summary-grid {
@@ -918,10 +1680,24 @@ const errorBanner = computed(() => {
   letter-spacing: -0.02em;
 }
 
+.sparkline-btn {
+  padding: 2px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  cursor: pointer;
+  line-height: 0;
+  transition: background-color 140ms ease;
+}
+
+.sparkline-btn:hover {
+  background: rgba(var(--v-theme-on-surface), 0.06);
+}
+
 .sparkline {
   width: 104px;
   height: 28px;
-  flex: 0 0 auto;
+  display: block;
   overflow: visible;
 }
 
@@ -999,7 +1775,7 @@ const errorBanner = computed(() => {
 .composition-legend {
   display: flex;
   flex-wrap: wrap;
-  gap: 3px 10px;
+  gap: 2px 6px;
   font-size: 0.72rem;
   line-height: 1.3;
   color: rgba(var(--v-theme-on-surface), 0.72);
@@ -1010,6 +1786,39 @@ const errorBanner = computed(() => {
   align-items: center;
   gap: 4px;
   white-space: nowrap;
+}
+
+.legend-btn {
+  border: 0;
+  border-radius: 5px;
+  padding: 1px 5px;
+  margin-inline: -3px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease;
+}
+
+.legend-btn:hover {
+  background: rgba(var(--v-theme-on-surface), 0.07);
+  color: rgb(var(--v-theme-on-surface));
+}
+
+.legend-btn--active {
+  background: rgba(var(--v-theme-primary), 0.14);
+  color: rgb(var(--v-theme-on-surface));
+  font-weight: 600;
+}
+
+.legend-btn--static {
+  cursor: default;
+}
+
+.legend-btn--static:hover {
+  background: transparent;
 }
 
 .legend-name {
@@ -1023,6 +1832,45 @@ const errorBanner = computed(() => {
   height: 7px;
   border-radius: 50%;
   flex: 0 0 auto;
+}
+
+.trend-svg {
+  width: 100%;
+  height: 152px;
+  display: block;
+  cursor: crosshair;
+}
+
+.trend-grid {
+  stroke: rgba(var(--v-theme-on-surface), 0.1);
+  stroke-width: 1;
+}
+
+.trend-axis {
+  fill: rgba(var(--v-theme-on-surface), 0.58);
+  font-size: 10.5px;
+}
+
+.trend-line {
+  fill: none;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.trend-area {
+  opacity: 0.12;
+}
+
+.trend-crosshair {
+  stroke: rgba(var(--v-theme-on-surface), 0.35);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+
+.trend-hover-dot {
+  stroke: rgb(var(--v-theme-surface));
+  stroke-width: 1.5;
 }
 
 .type-physical {
@@ -1080,7 +1928,11 @@ const errorBanner = computed(() => {
   padding-inline: 8px !important;
 }
 
-.live-table tbody td {
+.live-table tbody tr.operator-row {
+  cursor: pointer;
+}
+
+.live-table tbody tr.operator-row td {
   padding-block: 6px !important;
 }
 
@@ -1089,11 +1941,12 @@ const errorBanner = computed(() => {
   user-select: none;
 }
 
-.live-table th.sortable:hover {
+.live-table th.sortable:hover,
+.live-table th.col-active {
   color: rgb(var(--v-theme-primary));
 }
 
-.live-table td:not(.rank-col):not(.operator-col),
+.live-table td:not(.rank-col):not(.operator-col):not(.detail-cell),
 .live-table th:not(.rank-col):not(.operator-col) {
   text-align: right;
 }
@@ -1156,9 +2009,26 @@ const errorBanner = computed(() => {
   min-width: 112px;
 }
 
+.operator-name-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
 .operator-name {
   font-weight: 500;
   line-height: 1.25;
+}
+
+.row-chevron {
+  opacity: 0.25;
+  transition: opacity 140ms ease;
+}
+
+.operator-row:hover .row-chevron,
+.operator-row--expanded .row-chevron {
+  opacity: 0.85;
 }
 
 .row-bar {
@@ -1176,6 +2046,80 @@ const errorBanner = computed(() => {
 
 .cell-muted {
   color: rgba(var(--v-theme-on-surface), 0.38);
+}
+
+.detail-row:hover {
+  background: transparent !important;
+}
+
+.detail-cell {
+  white-space: normal !important;
+  padding: 0 12px 10px 44px !important;
+  background: rgb(var(--v-theme-surface-container-low));
+}
+
+.detail-panel {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(var(--v-theme-outline-variant), 0.5);
+  background: rgb(var(--v-theme-surface));
+}
+
+.detail-metrics {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 0.78rem;
+}
+
+.detail-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.detail-tag {
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+
+.detail-tag--damage {
+  background: rgba(var(--v-theme-primary), 0.14);
+  color: rgb(var(--v-theme-primary));
+}
+
+.detail-tag--healing {
+  background: rgba(46, 125, 50, 0.14);
+  color: var(--color-healing);
+}
+
+.live-page--dark .detail-tag--healing {
+  background: rgba(102, 187, 106, 0.16);
+}
+
+.detail-id {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.7rem;
+  color: rgba(var(--v-theme-on-surface), 0.52);
+}
+
+.detail-spark {
+  min-width: 176px;
+}
+
+.detail-spark-svg {
+  width: 176px;
+  height: 38px;
+  display: block;
+  overflow: visible;
 }
 
 @media (max-width: 660px) {

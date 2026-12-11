@@ -160,7 +160,8 @@ do {
     try expect(picture.size.width > 0 && picture.size.height > 0 && picture.size.width < 2000,
                "Native font measurement produces bounded, nonempty widgets")
     let text = picture.operations.compactMap { op -> String? in if case let .text(value, _, _, _) = op { return value }; return nil }
-    try expect(text.contains("char_guard") && text.contains("DPS"), "The meter draws the current operators and selected columns")
+    try expect(text.contains("char_guard") && text.contains("DPS") && text.contains("260"),
+               "The meter draws the current operators, selected columns, and team total summary")
     let emptyMeterText = overlayMeter(LivePresentation(phase: "waitingBattle"), widget: config.widget("meter"), chinese: true).operations.compactMap { op -> String? in
         if case let .text(value, _, _, _) = op { return value }; return nil
     }

@@ -116,11 +116,26 @@ func overlayMeter(_ snapshot: LivePresentation, widget: OverlayWidget, chinese: 
     }
     let result = ["waitingBattle", "waitingDamage", "ended"].contains(snapshot.phase) && !snapshot.rows.isEmpty
     let heading = overlayLabel(result ? "lastBattle" : "damage", chinese: chinese) + (snapshot.gameSeconds.map { String(format: " · %.1f", $0) + overlayLabel("seconds", chinese: chinese) } ?? "")
+    let teamTotal = snapshot.total ?? (rows.isEmpty ? nil : snapshot.rows.reduce(0) { $0 + $1.total })
+    let teamSummary: String? = teamTotal.map { total in
+        let base = overlayGrouped(total)
+        if let dps = snapshot.recentDps, dps.isFinite {
+            return base + " · " + overlayRate(dps, suffix: true)
+        }
+        return base
+    }
+    var summarySource = widget.object("value")
+    summarySource["size"] = (overlayNumber(summarySource["size"]) ?? 16) * 0.82
+    summarySource["bold"] = true
+    let baseSummary = OverlayTextStyle(summarySource, scale: scale, monospacedDigits: true)
+    let summaryStyle = OverlayTextStyle(font: baseSummary.font, color: value.color.withAlphaComponent(value.color.alphaComponent * 0.8))
+    let summaryWidth = teamSummary.map { summaryStyle.width($0) + gap } ?? 0
     let rowHeight = max(name.line, value.line)
     let headerHeight = rows.isEmpty || fields.isEmpty ? 0 : header.line
     let dividerGap = rows.isEmpty ? 0 : 4 * scale
     let body = pad + title.line + headerHeight + dividerGap
-    let width = max(2 * pad + inset * 2 + nameWidth + widths.reduce(0, +) + gap * Double(fields.count), title.width(heading) + 2 * pad)
+    let width = max(2 * pad + inset * 2 + nameWidth + widths.reduce(0, +) + gap * Double(fields.count),
+                    title.width(heading) + summaryWidth + 2 * pad)
     var picture = OverlayPicture(size: NSSize(width: width, height: body + rowHeight * Double(rows.count) + pad))
     let bar = overlayColor(widget.text("barColor"))
     let track = NSColor.white.withAlphaComponent(0.04)
@@ -144,7 +159,10 @@ func overlayMeter(_ snapshot: LivePresentation, widget: OverlayWidget, chinese: 
         }
         picture.text(row.name, NSRect(x: pad + inset, y: top, width: nameWidth, height: rowHeight), row.total > 0 ? name : mutedName)
     }
-    picture.text(heading, NSRect(x: pad, y: pad, width: width - 2 * pad, height: title.line), title)
+    picture.text(heading, NSRect(x: pad, y: pad, width: max(0, width - 2 * pad - summaryWidth), height: title.line), title)
+    if let teamSummary = teamSummary {
+        picture.text(teamSummary, NSRect(x: pad, y: pad, width: width - 2 * pad, height: title.line), summaryStyle, .right)
+    }
     if headerHeight > 0 {
         var x = pad + inset + nameWidth
         for (index, field) in fields.enumerated() {
@@ -208,7 +226,8 @@ func overlayCurve(_ history: OverlayHistory, widget: OverlayWidget, chinese: Boo
     let legendValWidth = latestValues.map { axis.width($0) }.max() ?? 0
     let legendWidth = labels.isEmpty ? 0 : gap + swatch + gap / 2 + legendNameWidth + gap / 2 + legendValWidth
     let plotTop = pad + title.line + 4 * scale
-    let contentHeight = max(plotHeight + axis.line * 0.4, axis.line * Double(labels.count))
+    let timeAxisHeight = plotWidth >= 140 * scale ? axis.line * 0.9 : 0
+    let contentHeight = max(plotHeight + axis.line * 0.35 + timeAxisHeight, axis.line * Double(labels.count))
     var picture = OverlayPicture(size: NSSize(width: pad * 2 + yAxisWidth + yAxisGap + plotWidth + legendWidth,
                                               height: plotTop + contentHeight + pad))
     let plot = NSRect(x: pad + yAxisWidth + yAxisGap, y: plotTop, width: plotWidth, height: plotHeight)
@@ -253,6 +272,15 @@ func overlayCurve(_ history: OverlayHistory, widget: OverlayWidget, chinese: Boo
         let zeroStyle = OverlayTextStyle(font: axis.font, color: axis.color.withAlphaComponent(axis.color.alphaComponent * 0.65))
         picture.text(zeroLabel,
                      NSRect(x: pad, y: plot.maxY - axis.line * 0.65, width: yAxisWidth, height: axis.line), zeroStyle, .right)
+    }
+    if timeAxisHeight > 0 {
+        let timeStyle = OverlayTextStyle(font: axis.font, color: axis.color.withAlphaComponent(axis.color.alphaComponent * 0.6))
+        let unit = overlayLabel("seconds", chinese: chinese)
+        let startTick = "\(Int(start.rounded()))" + unit
+        let endTick = "\(Int((start + window).rounded()))" + unit
+        let tickY = plot.maxY + 2 * scale
+        picture.text(startTick, NSRect(x: plot.minX, y: tickY, width: plot.width / 2, height: axis.line), timeStyle, .left)
+        picture.text(endTick, NSRect(x: plot.minX + plot.width / 2, y: tickY, width: plot.width / 2, height: axis.line), timeStyle, .right)
     }
     return picture
 }

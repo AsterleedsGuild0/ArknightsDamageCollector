@@ -9,6 +9,7 @@ export interface LiveTrendPoint {
   seconds: number;
   recentDps: number | null;
   recentHps: number | null;
+  operators: Record<string, { dps: number | null; hps: number | null }>;
 }
 
 export const useLiveStore = defineStore('live', () => {
@@ -55,9 +56,13 @@ export const useLiveStore = defineStore('live', () => {
     const seconds = next.gameSeconds;
     const current = trend.value;
     if (current.length > 0 && current[current.length - 1].seconds === seconds) return;
+    const operators: Record<string, { dps: number | null; hps: number | null }> = {};
+    for (const row of next.rows) {
+      operators[row.id] = { dps: row.recentDps, hps: row.recentHps };
+    }
     const updated = [
       ...current.filter((point) => point.seconds >= seconds - 60),
-      { seconds, recentDps: next.recentDps, recentHps: next.recentHps },
+      { seconds, recentDps: next.recentDps, recentHps: next.recentHps, operators },
     ];
     trend.value = updated.length > 130 ? updated.slice(updated.length - 130) : updated;
   }
