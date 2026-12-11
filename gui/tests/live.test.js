@@ -72,12 +72,15 @@ for (const os of ['windows', 'linux', 'macos']) {
         rows: [{ id: 'char_test', recentDps: 10, recentHps: 5 }],
       };
       deliver(active);
+      deliver({ ...active, revision: 2, round: 2 });
+      expect(live.history[0].snapshot.groupState).toBe('lastObserved');
+      expect(live.snapshot.groupState).toBe('active');
       for (const [round, groupState] of [
         [2, 'ended'],
         [3, 'carriedForward'],
         [4, 'active'],
       ]) {
-        deliver({ ...active, revision: round, round, groupState });
+        deliver({ ...active, revision: round + 1, round, groupState });
       }
       expect(live.history.map((item) => item.snapshot.groupState)).toEqual([
         'carriedForward',

@@ -78,7 +78,7 @@ final class DamageHistory {
     private var previous: Sample?
     private var nextNumber = 1
     private var recent: [Sample] = []
-    // An emptied table can still receive a settlement for this identity.
+    // Preparation or a cleared counter set may precede a late settlement.
     private var pendingNumber: Int?
     private var preparation: Sample?
     private(set) var waitingForBattle = false
@@ -131,6 +131,13 @@ final class DamageHistory {
             }
         }
         previous = sample
+        if sample.ended == 0 && sample.operators!.isEmpty {
+            // Keep this tick for reset detection, but leave the last measured
+            // counters and their timestamp intact until observations resume.
+            suspendRecent()
+            current?.last.board = sample.board
+            return false
+        }
         let pending = completed.last.flatMap { $0.number == pendingNumber ? $0 : nil }
         var value = sample
         let carried = sample.operators!.isEmpty && sample.ended == 1

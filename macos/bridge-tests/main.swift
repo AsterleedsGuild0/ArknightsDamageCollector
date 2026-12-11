@@ -73,6 +73,48 @@ do {
     let recorded = try JSONDecoder().decode(CaptureEntry.self, from: Data(contentsOf: recorder.url))
     try expect(recorded.schema_version == 2 && recorded.operators["char_test_medic"]?.healing == 300,
                "Healing is recorded as JSONL v2")
+    // Exercise the same accept -> append path as the live reader, including
+    // what the GUI receives and the group markers actually written to JSONL.
+    var gapState = LivePresentation()
+    let gapSession = LiveSession(resources: directory, captureDirectory: captureDirectory, names: names,
+                                 clock: { now }, publish: { gapState = $0 })
+    gapSession.connected = true
+    let gapRecorder = CaptureRecorder(directory: captureDirectory)
+    func sendCounters(_ second: Int, _ amount: Double?, ended: Int = 0) throws {
+        var value = healingSample(30 * second, Double(second), (amount ?? 0) * 2, ended: ended)
+        value.battle_active = true
+        if let amount = amount { value.operators?["char_test_medic"]?.physical = amount }
+        else { value.operators = [:] }
+        if let round = try gapSession.accept(value) { try gapRecorder.append(round) }
+    }
+    try sendCounters(1, 100); try sendCounters(2, 200)
+    let observed = gapState.observedAt
+    try expect(gapState.recentDps == 100 && gapState.recentHps == 200, "Both rates have a live baseline")
+    try sendCounters(3, nil)
+    try expect(gapState.round == 1 && gapState.groupState == "active" && gapState.phase == "live" &&
+               gapState.observedAt == observed && gapState.gameSeconds == 2 &&
+               gapState.total == 200 && gapState.totalHealing == 400 &&
+               gapState.recentDps == nil && gapState.recentHps == nil,
+               "An empty frame keeps the last observation active and invalidates both rates")
+    try sendCounters(4, 350)
+    try expect(gapState.round == 1 && gapState.total == 350 && gapState.totalHealing == 700 &&
+               gapState.recentDps == nil && gapState.recentHps == nil,
+               "Recovered counters stay in the original group without averaging across the gap")
+    try sendCounters(5, 400)
+    try expect(gapState.recentDps == 50 && gapState.recentHps == 100,
+               "The first full second after recovery restores DPS and HPS")
+    try sendCounters(6, nil); try sendCounters(7, nil, ended: 1)
+    let entries = try Data(contentsOf: gapRecorder.url).split(separator: 10).map {
+        try JSONDecoder().decode(CaptureEntry.self, from: $0)
+    }
+    try expect(entries.map(\.frame) == [30, 60, 120, 150, 210] && entries.allSatisfy { $0.round_marker == 1 },
+               "Temporary gaps write no rows and recovery does not split JSONL groups")
+    try expect(entries.last?.ended == true && entries.last?.counters_carried_forward == true &&
+               entries.last?.operators["char_test_medic"]?.total == 400 &&
+               entries.last?.operators["char_test_medic"]?.healing == 800 &&
+               gapState.groupState == "carriedForward" && gapSession.history.completed.count == 1,
+               "An empty settlement after a gap carries the last real damage and healing exactly once")
+
     let old = try JSONDecoder().decode(Damage.self, from: Data(#"{"physical":5,"arts":0,"true_damage":0,"elemental":0}"#.utf8))
     try expect(old.healing == nil && old.valid, "Missing legacy healing remains unknown")
     var negativeHealing = healingSample(90, 3, -1)

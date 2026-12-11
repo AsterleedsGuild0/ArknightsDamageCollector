@@ -13,7 +13,14 @@ func runLiveTests() throws {
     try expect(h.averageDPS(for: "char_example") == 100, "Game-time average DPS")
     try expect(h.recentDPS(for: "char_example") == 100, "Recent DPS")
     h.observe(sample(20, 2, 200)); try expect(h.completed.isEmpty, "Duplicate frame")
-    h.observe(sample(21, 2.1, -1)); try expect(h.current == nil && h.display?.last.operators?["char_example"]?.total == 200, "Cleared table preserves observed total")
+    try expect(!h.observe(sample(21, 2.1, -1)) && h.current?.number == 1 && h.completed.isEmpty &&
+               h.display?.last.operators?["char_example"]?.total == 200 && h.recentDPS() == nil,
+               "A missing table clears recent rates without completing the current round")
+    h.observe(sample(22, 2.2, -1))
+    try expect(h.observe(sample(30, 3, 300)) && h.current?.number == 1 && h.completed.isEmpty &&
+               h.averageDPS(for: "char_example") == 100 && h.recentDPS() == nil,
+               "Recovery after repeated empty frames preserves the round and starts a new rate baseline")
+    h.observe(sample(31, 3.1, -1))
     h.observe(sample(1, 0.5, 50)); try expect(h.current?.number == 2, "Clock reset starts a new round")
     h.observe(sample(2, 1, 30)); try expect(h.current?.number == 3, "Counter reset cannot be a negative hit")
     h.observe(sample(3, 1.5, 90, "b")); try expect(h.current?.number == 4, "Identity change")
@@ -49,6 +56,16 @@ func runLiveTests() throws {
                clearing.display?.last.operators?["char_example"]?.total == 95, "Lower authoritative totals correct the carried round")
     clearing.observe(sample(14, 1.4, 10))
     try expect(clearing.current == nil && clearing.completed.count == 1, "A lower stale active row cannot reopen settlement")
+    let resetAfterGap = DamageHistory()
+    resetAfterGap.observe(sample(10, 1, 100))
+    resetAfterGap.observe(sample(11, 1.1, -1))
+    resetAfterGap.observe(sample(12, 1.2, 20))
+    try expect(resetAfterGap.current?.number == 2 && resetAfterGap.completed.count == 1,
+               "A real counter reset after a gap still starts a new group")
+    resetAfterGap.observe(sample(13, 1.3, -1))
+    try expect(!resetAfterGap.observe(sample(14, 1.4, -1, "b", ended: 1)) &&
+               resetAfterGap.completed.last?.last.ended == 0,
+               "An empty settlement cannot inherit counters from a different battle")
     let transition = DamageHistory()
     var active = sample(100, 20, 150); active.battle_active = true
     transition.observe(active)
