@@ -144,7 +144,7 @@ final class NativeOverlay {
                 default:
                     let status = examples ? overlayLabel("preview", chinese: chinese) :
                         overlayLabel(history.latest.phase, chinese: chinese) + (history.latest.detail.map { " · " + $0 } ?? "")
-                    picture = overlayStatus(status, widget: widget)
+                    picture = overlayStatus(status, widget: widget, phase: examples ? "live" : history.latest.phase)
                 }
                 window.canvas.picture = picture
                 window.canvas.background = overlayColor(widget.text("background"))

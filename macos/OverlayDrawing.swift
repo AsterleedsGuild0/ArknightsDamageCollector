@@ -9,12 +9,14 @@ struct OverlayTextStyle {
         self.font = font; self.color = color
     }
 
-    init(_ source: [String: Any], scale: Double, fallbackSize: Double = 13) {
+    init(_ source: [String: Any], scale: Double, fallbackSize: Double = 13, monospacedDigits: Bool = false) {
         let size = max(1, (overlayNumber(source["size"]) ?? fallbackSize) * scale)
         let bold = source["bold"] as? Bool == true
         let face = (source["font"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let base = (!face.isEmpty ? NSFont(name: face, size: size) : nil)
-            ?? NSFont.systemFont(ofSize: size, weight: bold ? .bold : .regular)
+        let fallback = monospacedDigits
+            ? NSFont.monospacedDigitSystemFont(ofSize: size, weight: bold ? .bold : .regular)
+            : NSFont.systemFont(ofSize: size, weight: bold ? .bold : .regular)
+        let base = (!face.isEmpty ? NSFont(name: face, size: size) : nil) ?? fallback
         font = bold ? NSFontManager.shared.convert(base, toHaveTrait: .boldFontMask) : base
         color = overlayColor(source["color"] as? String ?? "#ECEEF0")
     }
@@ -84,15 +86,26 @@ private func overlayCell(_ row: LiveRow, _ field: String, suffix: Bool = true) -
     }
 }
 
+private func overlayPhaseColor(_ phase: String) -> NSColor {
+    switch phase {
+    case "live": return overlayColor("#2EE59D")
+    case "error": return overlayColor("#FF6B6B")
+    case "paused", "stalled", "delayed": return overlayColor("#FFB74D")
+    case "starting", "syncing": return overlayColor("#4FC3F7")
+    default: return overlayColor("#90A4AE")
+    }
+}
+
 func overlayMeter(_ snapshot: LivePresentation, widget: OverlayWidget, chinese: Bool) -> OverlayPicture {
-    let scale = widget.scale, pad = 8 * scale, gap = 12 * scale, inset = 4 * scale
+    let scale = widget.scale, pad = 8 * scale, gap = 12 * scale, inset = 5 * scale
     let title = OverlayTextStyle(widget.object("title"), scale: scale)
     let name = OverlayTextStyle(widget.object("name"), scale: scale)
-    let value = OverlayTextStyle(widget.object("value"), scale: scale)
+    let value = OverlayTextStyle(widget.object("value"), scale: scale, monospacedDigits: true)
     var headerSource = widget.object("value")
-    headerSource["size"] = (overlayNumber(headerSource["size"]) ?? 16) * 0.75
-    headerSource["bold"] = true; headerSource["color"] = widget.object("title")["color"]
-    let header = OverlayTextStyle(headerSource, scale: scale)
+    headerSource["size"] = (overlayNumber(headerSource["size"]) ?? 16) * 0.72
+    headerSource["bold"] = true
+    let baseHeader = OverlayTextStyle(headerSource, scale: scale)
+    let header = OverlayTextStyle(font: baseHeader.font, color: value.color.withAlphaComponent(value.color.alphaComponent * 0.62))
     let rows = Array(snapshot.rows.prefix(max(0, Int(widget.number("maxRows")))))
     let fields = widget.fields("columns")
     let nameWidth = max(80 * scale, min(240 * scale, rows.map { name.width($0.name) }.max() ?? 0))
@@ -105,25 +118,31 @@ func overlayMeter(_ snapshot: LivePresentation, widget: OverlayWidget, chinese: 
     let heading = overlayLabel(result ? "lastBattle" : "damage", chinese: chinese) + (snapshot.gameSeconds.map { String(format: " · %.1f", $0) + overlayLabel("seconds", chinese: chinese) } ?? "")
     let rowHeight = max(name.line, value.line)
     let headerHeight = rows.isEmpty || fields.isEmpty ? 0 : header.line
-    let body = pad + title.line + headerHeight
+    let dividerGap = rows.isEmpty ? 0 : 4 * scale
+    let body = pad + title.line + headerHeight + dividerGap
     let width = max(2 * pad + inset * 2 + nameWidth + widths.reduce(0, +) + gap * Double(fields.count), title.width(heading) + 2 * pad)
     var picture = OverlayPicture(size: NSSize(width: width, height: body + rowHeight * Double(rows.count) + pad))
     let bar = overlayColor(widget.text("barColor"))
-    let barInset = 2 * scale
-    let barRadius = 3 * scale
-    let mutedValue = OverlayTextStyle(font: value.font, color: value.color.withAlphaComponent(value.color.alphaComponent * 0.5))
+    let track = NSColor.white.withAlphaComponent(0.04)
+    let barInset = 2.5 * scale
+    let barRadius = 4 * scale
+    let mutedName = OverlayTextStyle(font: name.font, color: name.color.withAlphaComponent(name.color.alphaComponent * 0.52))
+    let mutedValue = OverlayTextStyle(font: value.font, color: value.color.withAlphaComponent(value.color.alphaComponent * 0.45))
+    let peak = rows.map(\.total).max() ?? 0
     if !rows.isEmpty {
-        picture.operations.append(.fill(NSRect(x: pad, y: body - 1, width: width - 2 * pad, height: 1),
+        picture.operations.append(.fill(NSRect(x: pad, y: body - dividerGap / 2, width: width - 2 * pad, height: 1),
                                         NSColor.white.withAlphaComponent(0.12), 0))
     }
     for (index, row) in rows.enumerated() {
         let top = body + Double(index) * rowHeight
-        let barWidth = (width - 2 * pad) * min(1, max(0, row.share))
+        let barHeight = max(2, rowHeight - barInset * 2)
+        picture.operations.append(.fill(NSRect(x: pad, y: top + barInset, width: width - 2 * pad, height: barHeight), track, barRadius))
+        let ratio = peak > 0 ? min(1, max(0, row.total / peak)) : 0
+        let barWidth = (width - 2 * pad) * ratio
         if barWidth > 0 {
-            let barHeight = max(2, rowHeight - barInset * 2)
             picture.operations.append(.fill(NSRect(x: pad, y: top + barInset, width: barWidth, height: barHeight), bar, barRadius))
         }
-        picture.text(row.name, NSRect(x: pad + inset, y: top, width: nameWidth, height: rowHeight), name)
+        picture.text(row.name, NSRect(x: pad + inset, y: top, width: nameWidth, height: rowHeight), row.total > 0 ? name : mutedName)
     }
     picture.text(heading, NSRect(x: pad, y: pad, width: width - 2 * pad, height: title.line), title)
     if headerHeight > 0 {
@@ -134,9 +153,9 @@ func overlayMeter(_ snapshot: LivePresentation, widget: OverlayWidget, chinese: 
                              width: widths[index], height: headerHeight), header, .right)
             for (rowIndex, row) in rows.enumerated() {
                 let cellText = overlayCell(row, field)
-                let cellStyle = cellText == "—" ? mutedValue : value
+                let muted = row.total <= 0 || cellText == "—" || cellText == "0" || cellText == "0/s" || cellText == "0.0%"
                 picture.text(cellText, NSRect(x: x, y: body + Double(rowIndex) * rowHeight,
-                                 width: widths[index], height: rowHeight), cellStyle, .right)
+                                 width: widths[index], height: rowHeight), muted ? mutedValue : value, .right)
             }
             x += widths[index]
         }
@@ -144,37 +163,61 @@ func overlayMeter(_ snapshot: LivePresentation, widget: OverlayWidget, chinese: 
     return picture
 }
 
-func overlayStatus(_ text: String, widget: OverlayWidget) -> OverlayPicture {
+func overlayStatus(_ text: String, widget: OverlayWidget, phase: String? = nil) -> OverlayPicture {
     let style = OverlayTextStyle(widget.object("text"), scale: widget.scale)
     let pad = 8 * widget.scale, vertical = 4 * widget.scale
-    var picture = OverlayPicture(size: NSSize(width: min(style.width(text), style.font.pointSize * 60) + 2 * pad,
+    let dot = phase != nil ? 7 * widget.scale : 0
+    let dotGap = phase != nil ? 6 * widget.scale : 0
+    let textWidth = min(style.width(text), style.font.pointSize * 60)
+    var picture = OverlayPicture(size: NSSize(width: textWidth + dot + dotGap + 2 * pad,
                                               height: style.line + 2 * vertical))
-    picture.text(text, NSRect(x: pad, y: vertical, width: picture.size.width - 2 * pad, height: style.line), style)
+    if let phase = phase {
+        picture.operations.append(.fill(NSRect(x: pad, y: vertical + (style.line - dot) / 2, width: dot, height: dot),
+                                        overlayPhaseColor(phase), dot / 2))
+    }
+    picture.text(text, NSRect(x: pad + dot + dotGap, y: vertical, width: textWidth, height: style.line), style)
     return picture
 }
 
 func overlayCurve(_ history: OverlayHistory, widget: OverlayWidget, chinese: Bool) -> OverlayPicture {
     let scale = widget.scale, pad = 8 * scale, gap = 8 * scale
     let title = OverlayTextStyle(widget.object("title"), scale: scale)
-    let axis = OverlayTextStyle(widget.object("axis"), scale: scale)
+    let axis = OverlayTextStyle(widget.object("axis"), scale: scale, monospacedDigits: true)
+    let legendName = OverlayTextStyle(widget.object("axis"), scale: scale)
     let plotWidth = max(1, widget.number("width") * scale), plotHeight = max(1, widget.number("height") * scale)
     let window = max(1, widget.number("windowSeconds")), metric = widget.text("metric")
     let rawPalette = (widget.values["palette"] as? [String]).flatMap { $0.isEmpty ? nil : $0 } ?? ["#49CFF5"]
     let palette = rawPalette.map(overlayColor)
     let (start, series) = history.series(metric: metric, total: widget.text("series") == "total", window: window, limit: palette.count)
     let labels = series.map { $0.id == "total" ? overlayLabel("total", chinese: chinese) : $0.name }
-    let swatch = axis.font.pointSize * 2 / 3
-    let legendWidth = labels.isEmpty ? 0 : gap + swatch + gap / 2 + min(axis.font.pointSize * 10, labels.map { axis.width($0) }.max() ?? 0)
-    var picture = OverlayPicture(size: NSSize(width: pad * 2 + plotWidth + legendWidth,
-                           height: pad * 2 + title.line + max(plotHeight, axis.line * Double(labels.count))))
-    let plot = NSRect(x: pad, y: pad + title.line, width: plotWidth, height: plotHeight)
+    let suffix = metric == "damage" ? "" : "/s"
     let maximum = series.flatMap { $0.points.compactMap { $0.1 } }.max() ?? 1
     let magnitude = pow(10, floor(log10(max(1, maximum))))
     let ceiling = ([1.0, 2, 5, 10].first { $0 * magnitude >= maximum } ?? 10) * magnitude
-    for step in 0...4 {
-        picture.operations.append(.fill(NSRect(x: plot.minX, y: plot.minY + plot.height * Double(step) / 4,
-                                              width: plot.width, height: 1), axis.color.withAlphaComponent(0.25)))
+    let topLabel = overlayGrouped(ceiling) + suffix
+    let midLabel = overlayAxisValue(ceiling / 2) + suffix
+    let zeroLabel = "0" + suffix
+    let yAxisGap = 6 * scale
+    let yAxisWidth = max(axis.width(topLabel), max(axis.width(midLabel), axis.width(zeroLabel)))
+    let latestValues: [String] = series.map { line in
+        let lastValue = line.points.last?.1
+        return metric == "damage" ? overlayGrouped(lastValue) : overlayRate(lastValue, suffix: true)
     }
+    let swatch = axis.font.pointSize * 2 / 3
+    let legendNameWidth = min(axis.font.pointSize * 8.5, labels.map { legendName.width($0) }.max() ?? 0)
+    let legendValWidth = latestValues.map { axis.width($0) }.max() ?? 0
+    let legendWidth = labels.isEmpty ? 0 : gap + swatch + gap / 2 + legendNameWidth + gap / 2 + legendValWidth
+    let plotTop = pad + title.line + 4 * scale
+    let contentHeight = max(plotHeight + axis.line * 0.4, axis.line * Double(labels.count))
+    var picture = OverlayPicture(size: NSSize(width: pad * 2 + yAxisWidth + yAxisGap + plotWidth + legendWidth,
+                                              height: plotTop + contentHeight + pad))
+    let plot = NSRect(x: pad + yAxisWidth + yAxisGap, y: plotTop, width: plotWidth, height: plotHeight)
+    for step in 0...4 {
+        let alpha: CGFloat = step == 4 ? 0.30 : 0.16
+        picture.operations.append(.fill(NSRect(x: plot.minX, y: plot.minY + plot.height * Double(step) / 4,
+                                              width: plot.width, height: 1), axis.color.withAlphaComponent(alpha)))
+    }
+    let legendValStyle = OverlayTextStyle(font: axis.font, color: axis.color.withAlphaComponent(min(1, axis.color.alphaComponent * 1.15)))
     for (index, line) in series.enumerated() {
         let color = palette[index % palette.count]
         var segment: [NSPoint] = []
@@ -191,19 +234,25 @@ func overlayCurve(_ history: OverlayHistory, widget: OverlayWidget, chinese: Boo
         let top = plot.minY + Double(index) * axis.line, left = plot.maxX + gap
         picture.operations.append(.fill(NSRect(x: left, y: top + (axis.line - swatch) / 2, width: swatch, height: swatch), color, max(1, 2 * scale)))
         picture.text(labels[index], NSRect(x: left + swatch + gap / 2, y: top,
-                         width: legendWidth - gap - swatch - gap / 2, height: axis.line), axis)
+                         width: legendNameWidth, height: axis.line), legendName)
+        picture.text(latestValues[index], NSRect(x: left + swatch + gap / 2 + legendNameWidth + gap / 2, y: top,
+                         width: legendValWidth, height: axis.line), legendValStyle, .right)
     }
     picture.text(overlayLabel(metric, chinese: chinese), NSRect(x: pad, y: pad,
                      width: picture.size.width - 2 * pad, height: title.line), title)
     picture.text("\(Int(window)) " + overlayLabel("seconds", chinese: chinese), NSRect(x: pad, y: pad,
                      width: picture.size.width - 2 * pad, height: title.line), title, .right)
-    let suffix = metric == "damage" ? "" : "/s"
-    picture.text(overlayGrouped(ceiling) + suffix,
-                 NSRect(x: plot.minX + 2 * scale, y: plot.minY, width: max(0, plot.width - 4 * scale), height: axis.line), axis)
+    picture.text(topLabel,
+                 NSRect(x: pad, y: max(pad + title.line, plot.minY - axis.line * 0.35), width: yAxisWidth, height: axis.line), axis, .right)
     if plot.height >= axis.line * 3 {
         let midStyle = OverlayTextStyle(font: axis.font, color: axis.color.withAlphaComponent(axis.color.alphaComponent * 0.72))
-        picture.text(overlayAxisValue(ceiling / 2) + suffix,
-                     NSRect(x: plot.minX + 2 * scale, y: plot.minY + plot.height / 2, width: max(0, plot.width - 4 * scale), height: axis.line), midStyle)
+        picture.text(midLabel,
+                     NSRect(x: pad, y: plot.minY + plot.height / 2 - axis.line / 2, width: yAxisWidth, height: axis.line), midStyle, .right)
+    }
+    if plot.height >= axis.line * 2 {
+        let zeroStyle = OverlayTextStyle(font: axis.font, color: axis.color.withAlphaComponent(axis.color.alphaComponent * 0.65))
+        picture.text(zeroLabel,
+                     NSRect(x: pad, y: plot.maxY - axis.line * 0.65, width: yAxisWidth, height: axis.line), zeroStyle, .right)
     }
     return picture
 }
@@ -211,18 +260,22 @@ func overlayCurve(_ history: OverlayHistory, widget: OverlayWidget, chinese: Boo
 func overlayHead(_ row: LiveRow, widget: OverlayWidget, scale: Double, chinese: Bool) -> OverlayPicture? {
     let fields = widget.fields("fields")
     guard !fields.isEmpty else { return nil }
-    let style = OverlayTextStyle(widget.object("text"), scale: scale)
-    let pad = 6 * scale, vertical = 2 * scale, gap = 6 * scale
+    let baseStyle = OverlayTextStyle(widget.object("text"), scale: scale)
+    let labelStyle = OverlayTextStyle(font: baseStyle.font, color: baseStyle.color.withAlphaComponent(baseStyle.color.alphaComponent * 0.78))
+    let valueStyle = OverlayTextStyle(widget.object("text"), scale: scale, monospacedDigits: true)
+    let mutedStyle = OverlayTextStyle(font: valueStyle.font, color: valueStyle.color.withAlphaComponent(valueStyle.color.alphaComponent * 0.5))
+    let pad = 6 * scale, vertical = 3 * scale, gap = 8 * scale
     let names = fields.map { overlayLabel($0, chinese: chinese) }
     let values = fields.map { overlayCell(row, $0, suffix: false) }
-    let nameWidth = names.map { style.width($0) }.max() ?? 0
-    let valueWidth = values.map { style.width($0) }.max() ?? 0
+    let nameWidth = names.map { labelStyle.width($0) }.max() ?? 0
+    let valueWidth = values.map { valueStyle.width($0) }.max() ?? 0
     var picture = OverlayPicture(size: NSSize(width: pad * 2 + nameWidth + gap + valueWidth,
-                                              height: vertical * 2 + style.line * Double(fields.count)))
+                                              height: vertical * 2 + valueStyle.line * Double(fields.count)))
     for index in fields.indices {
-        let top = vertical + Double(index) * style.line
-        picture.text(names[index], NSRect(x: pad, y: top, width: nameWidth, height: style.line), style)
-        picture.text(values[index], NSRect(x: pad + nameWidth + gap, y: top, width: valueWidth, height: style.line), style)
+        let top = vertical + Double(index) * valueStyle.line
+        picture.text(names[index], NSRect(x: pad, y: top, width: nameWidth, height: valueStyle.line), labelStyle)
+        picture.text(values[index], NSRect(x: pad + nameWidth + gap, y: top, width: valueWidth, height: valueStyle.line),
+                     values[index] == "—" ? mutedStyle : valueStyle, .right)
     }
     return picture
 }

@@ -178,8 +178,14 @@ do {
     let lowCurveText = overlayCurve(lowRateHistory, widget: config.widget("curve"), chinese: false).operations.compactMap { op -> String? in
         if case let .text(value, _, _, _) = op { return value }; return nil
     }
-    try expect(lowCurveText.contains("5/s") && lowCurveText.contains("2.5/s"),
-               "Half-integer curve midpoint labels preserve one decimal instead of rounding down")
+    try expect(lowCurveText.contains("5/s") && lowCurveText.contains("2.5/s") && lowCurveText.contains("0/s"),
+               "Curve Y-axis labels include top, half-integer midpoint, and zero baseline")
+    let statusPic = overlayStatus("Collecting", widget: config.widget("status"), phase: "live")
+    let statusDots = statusPic.operations.filter { if case .fill = $0 { return true }; return false }
+    try expect(statusDots.count == 1, "Status pill draws a semantic phase dot when a phase is provided")
+    let headPic = overlayHead(lowSnap.rows[0], widget: config.widget("heads"), scale: 1.0, chinese: false)!
+    let headRightAligned = headPic.operations.contains { if case let .text(_, _, _, align) = $0 { return align == .right }; return false }
+    try expect(headRightAligned, "Operator head labels right-align numeric values")
     var nonFiniteSnap = LivePresentation(phase: "live", gameSeconds: 1, round: 1)
     nonFiniteSnap.rows = [row("char_guard", damage: 100, healing: 0, rate: .nan)]
     let nonFiniteMeterText = overlayMeter(nonFiniteSnap, widget: config.widget("meter"), chinese: false).operations.compactMap { op -> String? in

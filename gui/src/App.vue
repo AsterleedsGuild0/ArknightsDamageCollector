@@ -22,8 +22,15 @@ const pages = [
 type PageId = (typeof pages)[number]['id'];
 
 const visiblePages = computed(() => pages.filter((item) => item.id !== 'live' || live.nativeStats));
-const current = ref<PageId>('control');
-const rail = ref(false);
+const current = ref<PageId>(live.nativeStats ? 'live' : 'control');
+const narrowQuery =
+  live.nativeStats && typeof window !== 'undefined'
+    ? window.matchMedia('(max-width: 1040px)')
+    : null;
+const rail = ref(narrowQuery ? narrowQuery.matches : false);
+const onNarrowChange = (event: MediaQueryListEvent) => {
+  rail.value = event.matches;
+};
 const page = computed(
   () => pages.find((item) => item.id === current.value) ?? visiblePages.value[0],
 );
@@ -53,6 +60,7 @@ async function changeLanguage(language: Language) {
 
 let timer: ReturnType<typeof setInterval> | undefined;
 onMounted(() => {
+  narrowQuery?.addEventListener('change', onNarrowChange);
   if (live.nativeStats) void live.connect();
   else void overlay.refresh();
   // The overlay can exit on its own (game closed, collector failure); keep the status current.
@@ -61,7 +69,10 @@ onMounted(() => {
     if (settings.saved?.autoUpdateOperators) void operators.update();
   });
 });
-onUnmounted(() => clearInterval(timer));
+onUnmounted(() => {
+  clearInterval(timer);
+  narrowQuery?.removeEventListener('change', onNarrowChange);
+});
 </script>
 
 <template>
@@ -94,7 +105,7 @@ onUnmounted(() => clearInterval(timer));
       </template>
       <v-app-bar-title>{{ t(page.title) }}</v-app-bar-title>
       <template #append>
-        <v-chip :color="statusColor" class="mr-2">
+        <v-chip :color="statusColor" :size="live.nativeStats ? 'small' : undefined" class="mr-2">
           {{ live.nativeStats ? live.label : overlay.label }}
         </v-chip>
         <v-menu location="bottom end">
@@ -122,7 +133,7 @@ onUnmounted(() => clearInterval(timer));
     </v-app-bar>
 
     <v-main>
-      <v-container max-width="880">
+      <v-container :max-width="live.nativeStats && current === 'live' ? 1120 : 880">
         <component :is="page.component" />
       </v-container>
     </v-main>

@@ -5,6 +5,12 @@ import { liveAction, runtimeCapabilities, subscribeLive, type LiveSnapshot } fro
 import { errorText, i18n } from '../i18n';
 import { useOverlayStore } from './overlay';
 
+export interface LiveTrendPoint {
+  seconds: number;
+  recentDps: number | null;
+  recentHps: number | null;
+}
+
 export const useLiveStore = defineStore('live', () => {
   const nativeStats = ref(false);
   const snapshot = shallowRef<LiveSnapshot>({
@@ -24,6 +30,7 @@ export const useLiveStore = defineStore('live', () => {
     rows: [],
     board: null,
   });
+  const trend = shallowRef<LiveTrendPoint[]>([]);
   const failure = ref<unknown>(null);
   const busy = ref(false);
   const error = computed(() => (failure.value === null ? null : errorText(failure.value)));
@@ -38,11 +45,32 @@ export const useLiveStore = defineStore('live', () => {
     }
   }
 
+  function recordTrend(prev: LiveSnapshot, next: LiveSnapshot) {
+    const changedRound = next.round !== prev.round;
+    const clockReset = (next.gameSeconds ?? 0) < (prev.gameSeconds ?? 0);
+    if (changedRound || clockReset || next.rows.length === 0) {
+      trend.value = [];
+    }
+    if (next.phase !== 'live' || next.gameSeconds === null) return;
+    const seconds = next.gameSeconds;
+    const current = trend.value;
+    if (current.length > 0 && current[current.length - 1].seconds === seconds) return;
+    const updated = [
+      ...current.filter((point) => point.seconds >= seconds - 60),
+      { seconds, recentDps: next.recentDps, recentHps: next.recentHps },
+    ];
+    trend.value = updated.length > 130 ? updated.slice(updated.length - 130) : updated;
+  }
+
   async function ensureSubscribed(): Promise<boolean> {
     if (!nativeStats.value) return false;
     if (channel) return true;
     const next = new Channel<LiveSnapshot>((value) => {
-      if (value.revision >= snapshot.value.revision) snapshot.value = value;
+      if (value.revision >= snapshot.value.revision) {
+        const previous = snapshot.value;
+        snapshot.value = value;
+        recordTrend(previous, value);
+      }
     });
     channel = next;
     try {
@@ -82,5 +110,5 @@ export const useLiveStore = defineStore('live', () => {
     }
   }
 
-  return { nativeStats, snapshot, error, label, busy, load, connect, start, action };
+  return { nativeStats, snapshot, trend, error, label, busy, load, connect, start, action };
 });
