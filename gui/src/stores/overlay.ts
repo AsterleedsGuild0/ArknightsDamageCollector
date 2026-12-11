@@ -13,6 +13,8 @@ export const useOverlayStore = defineStore('overlay', () => {
   const status = ref<OverlayStatus>({ state: 'stopped' });
   const failure = ref<unknown>(null);
   const busy = ref(false);
+  let refreshRequest = 0;
+  let acceptedRefresh = 0;
 
   const running = computed(() => status.value.state === 'running');
   /** The overlay's exit, once it has exited on its own. */
@@ -35,11 +37,21 @@ export const useOverlayStore = defineStore('overlay', () => {
     }
   });
 
+  // Polls can overlap the refresh after Start or Stop. A late response must not roll back
+  // the status or report an error from a refresh we have already passed.
+  function acceptRefresh(request: number) {
+    if (request < acceptedRefresh) return false;
+    acceptedRefresh = request;
+    return true;
+  }
+
   async function refresh() {
+    const request = ++refreshRequest;
     try {
-      status.value = await overlayStatus();
+      const next = await overlayStatus();
+      if (acceptRefresh(request)) status.value = next;
     } catch (cause) {
-      failure.value = cause;
+      if (acceptRefresh(request)) failure.value = cause;
     }
   }
 
