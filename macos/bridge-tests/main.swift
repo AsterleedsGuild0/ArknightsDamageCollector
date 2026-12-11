@@ -18,14 +18,15 @@ do {
     session.connected = true
     try session.accept(sample(30, 1, 100)); now = 2
     try session.accept(sample(60, 2, 250))
-    try expect(states.last?.total == 250 && states.last?.averageDps == 125, "Cumulative snapshots and game-time average reach the presentation")
+    try expect(states.last?.total == 250 && states.last?.averageDps == 125 && states.last?.recentDps == 150,
+               "Cumulative snapshots, game-time average, and team recent DPS reach the presentation")
     try expect(states.last?.rows.first?.recentDps == 150 && states.last?.phase == "live", "Recent DPS is streamed while live")
     try expect(states.last?.rows.first?.name == "摆渡人", "The bridge reads bundled operator names")
     let json = try JSONEncoder().encode(states.last!)
     let decoded = try JSONDecoder().decode(LivePresentation.self, from: json)
-    try expect(decoded.total == 250 && decoded.observedAt == 1002000, "The presentation survives the wire format")
+    try expect(decoded.total == 250 && decoded.recentDps == 150 && decoded.observedAt == 1002000, "The presentation survives the wire format")
     session.pause()
-    try expect(states.last?.phase == "paused" && states.last?.total == 250 && states.last?.rows.first?.recentDps == nil, "Pause preserves totals without a stale recent DPS")
+    try expect(states.last?.phase == "paused" && states.last?.total == 250 && states.last?.recentDps == nil && states.last?.rows.first?.recentDps == nil, "Pause preserves totals without a stale recent DPS")
     session.monitoring = true; session.connected = true; now = 10
     try session.accept(sample(300, 10, 1000))
     try expect(states.last?.round == 1 && states.last?.rows.first?.recentDps == nil, "Resume keeps the round and does not count the unobserved gap")

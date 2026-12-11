@@ -26,6 +26,7 @@ struct LivePresentation: Codable {
     var groupState: String?
     var total: Double?
     var averageDps: Double?
+    var recentDps: Double?
     var totalHealing: Double?
     var averageHps: Double?
     var recentHps: Double?
@@ -92,6 +93,7 @@ func livePresentation(history: DamageHistory, phase: String, detail: String?, re
     if phase == "live", let board = round.last.board, board.valid { value.board = board }
     value.total = total
     value.averageDps = seconds > 0 ? total / seconds : nil
+    value.recentDps = phase == "live" ? history.recentDPS() : nil
     value.totalHealing = totalHealing(operators)
     value.averageHps = seconds > 0 ? value.totalHealing.map { $0 / seconds } : nil
     value.recentHps = phase == "live" ? history.recentHPS() : nil

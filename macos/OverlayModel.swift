@@ -32,6 +32,7 @@ final class OverlayHistory {
                 if value.rows[index].recentDps == nil { value.rows[index].recentDps = row?.recentDps }
                 if value.rows[index].recentHps == nil { value.rows[index].recentHps = row?.recentHps }
             }
+            if value.recentDps == nil { value.recentDps = latest.recentDps }
             if value.recentHps == nil { value.recentHps = latest.recentHps }
         }
         if value.phase == "live" {

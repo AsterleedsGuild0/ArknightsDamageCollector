@@ -17,6 +17,7 @@ export const useLiveStore = defineStore('live', () => {
     groupState: null,
     total: null,
     averageDps: null,
+    recentDps: null,
     totalHealing: null,
     averageHps: null,
     recentHps: null,

@@ -161,12 +161,20 @@ final class DamageHistory {
         guard let s = display?.last, let damage = s.operators?[id], let seconds = s.game_seconds, seconds > 0 else { return 0 }
         return damage.total / seconds
     }
-    func recentDPS(for id: String) -> Double? {
+    func recentDPS(for id: String? = nil) -> Double? {
         guard current != nil, let first = recent.first, let last = recent.last,
-              let end = last.operators?[id], let start = first.operators?[id],
               let t0 = first.game_seconds, let t1 = last.game_seconds, t1 - t0 >= 1,
-              end.contains(start) else { return nil }
-        return (end.total-start.total)/(t1-t0)
+              let startRows = first.operators, let endRows = last.operators else { return nil }
+        if let id = id {
+            guard let end = endRows[id], let start = startRows[id], end.contains(start) else { return nil }
+            return (end.total - start.total) / (t1 - t0)
+        }
+        // A newly appearing operator needs its own observed baseline before contributing.
+        guard !endRows.isEmpty, Set(startRows.keys) == Set(endRows.keys) else { return nil }
+        let start = startRows.values.reduce(0) { $0 + $1.total }
+        let end = endRows.values.reduce(0) { $0 + $1.total }
+        guard end >= start else { return nil }
+        return (end - start) / (t1 - t0)
     }
 
     func averageHPS(for id: String) -> Double? {

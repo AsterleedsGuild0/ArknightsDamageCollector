@@ -21,6 +21,8 @@ pub struct Snapshot {
     pub group_state: Option<String>,
     pub total: Option<f64>,
     pub average_dps: Option<f64>,
+    #[serde(default)]
+    pub recent_dps: Option<f64>,
     pub total_healing: Option<f64>,
     pub average_hps: Option<f64>,
     pub recent_hps: Option<f64>,
@@ -105,6 +107,7 @@ impl Snapshot {
                 self.game_seconds,
                 self.total,
                 self.average_dps,
+                self.recent_dps,
                 self.total_healing,
                 self.average_hps,
                 self.recent_hps,
@@ -229,6 +232,7 @@ impl Feed {
         state.snapshot.phase = "starting".into();
         state.snapshot.detail = None;
         state.snapshot.revision += 1;
+        state.snapshot.recent_dps = None;
         state.snapshot.recent_hps = None;
         state.snapshot.board = None;
         for row in &mut state.snapshot.rows {
@@ -274,6 +278,7 @@ impl Feed {
         .into();
         state.snapshot.detail = failure;
         state.snapshot.revision += 1;
+        state.snapshot.recent_dps = None;
         state.snapshot.recent_hps = None;
         state.snapshot.board = None;
         for row in &mut state.snapshot.rows {
@@ -366,7 +371,7 @@ mod tests {
     #[test]
     fn healing_is_validated_and_legacy_messages_keep_unknown_values() {
         let mut value = serde_json::json!({
-            "phase": "live", "revision": 1, "totalHealing": 300, "averageHps": 150,
+            "phase": "live", "revision": 1, "recentDps": 120, "totalHealing": 300, "averageHps": 150,
             "recentHps": 200, "rows": [{
                 "id": "char_medic", "name": "Medic", "total": 0, "physical": 0,
                 "arts": 0, "trueDamage": 0, "elemental": 0, "share": 0,

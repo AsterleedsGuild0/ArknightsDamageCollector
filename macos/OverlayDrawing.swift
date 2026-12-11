@@ -5,6 +5,10 @@ struct OverlayTextStyle {
     let color: NSColor
     var line: CGFloat { ceil(font.pointSize * 1.5) }
 
+    init(font: NSFont, color: NSColor) {
+        self.font = font; self.color = color
+    }
+
     init(_ source: [String: Any], scale: Double, fallbackSize: Double = 13) {
         let size = max(1, (overlayNumber(source["size"]) ?? fallbackSize) * scale)
         let bold = source["bold"] as? Bool == true
@@ -32,7 +36,7 @@ func overlayColor(_ value: String) -> NSColor {
 }
 
 enum OverlayDraw {
-    case fill(NSRect, NSColor)
+    case fill(NSRect, NSColor, CGFloat = 0)
     case text(String, NSRect, OverlayTextStyle, NSTextAlignment)
     case line([NSPoint], NSColor, CGFloat)
 }
@@ -91,11 +95,19 @@ func overlayMeter(_ snapshot: LivePresentation, widget: OverlayWidget, chinese: 
     let width = max(2 * pad + inset * 2 + nameWidth + widths.reduce(0, +) + gap * Double(fields.count), title.width(heading) + 2 * pad)
     var picture = OverlayPicture(size: NSSize(width: width, height: body + rowHeight * Double(rows.count) + pad))
     let bar = overlayColor(widget.text("barColor"))
+    let barInset = 2 * scale
+    let barRadius = 3 * scale
+    let mutedValue = OverlayTextStyle(font: value.font, color: value.color.withAlphaComponent(value.color.alphaComponent * 0.5))
+    if !rows.isEmpty {
+        picture.operations.append(.fill(NSRect(x: pad, y: body - 1, width: width - 2 * pad, height: 1),
+                                        NSColor.white.withAlphaComponent(0.12), 0))
+    }
     for (index, row) in rows.enumerated() {
         let top = body + Double(index) * rowHeight
         let barWidth = (width - 2 * pad) * min(1, max(0, row.share))
         if barWidth > 0 {
-            picture.operations.append(.fill(NSRect(x: pad, y: top, width: barWidth, height: rowHeight), bar))
+            let barHeight = max(2, rowHeight - barInset * 2)
+            picture.operations.append(.fill(NSRect(x: pad, y: top + barInset, width: barWidth, height: barHeight), bar, barRadius))
         }
         picture.text(row.name, NSRect(x: pad + inset, y: top, width: nameWidth, height: rowHeight), name)
     }
@@ -107,8 +119,10 @@ func overlayMeter(_ snapshot: LivePresentation, widget: OverlayWidget, chinese: 
             picture.text(overlayLabel(field, chinese: chinese), NSRect(x: x, y: pad + title.line,
                              width: widths[index], height: headerHeight), header, .right)
             for (rowIndex, row) in rows.enumerated() {
-                picture.text(overlayCell(row, field), NSRect(x: x, y: body + Double(rowIndex) * rowHeight,
-                                 width: widths[index], height: rowHeight), value, .right)
+                let cellText = overlayCell(row, field)
+                let cellStyle = cellText == "—" ? mutedValue : value
+                picture.text(cellText, NSRect(x: x, y: body + Double(rowIndex) * rowHeight,
+                                 width: widths[index], height: rowHeight), cellStyle, .right)
             }
             x += widths[index]
         }
@@ -161,7 +175,7 @@ func overlayCurve(_ history: OverlayHistory, widget: OverlayWidget, chinese: Boo
         }
         if segment.count > 1 { picture.operations.append(.line(segment, color, widget.number("lineWidth") * scale)) }
         let top = plot.minY + Double(index) * axis.line, left = plot.maxX + gap
-        picture.operations.append(.fill(NSRect(x: left, y: top + (axis.line - swatch) / 2, width: swatch, height: swatch), color))
+        picture.operations.append(.fill(NSRect(x: left, y: top + (axis.line - swatch) / 2, width: swatch, height: swatch), color, max(1, 2 * scale)))
         picture.text(labels[index], NSRect(x: left + swatch + gap / 2, y: top,
                          width: legendWidth - gap - swatch - gap / 2, height: axis.line), axis)
     }
@@ -169,8 +183,14 @@ func overlayCurve(_ history: OverlayHistory, widget: OverlayWidget, chinese: Boo
                      width: picture.size.width - 2 * pad, height: title.line), title)
     picture.text("\(Int(window)) " + overlayLabel("seconds", chinese: chinese), NSRect(x: pad, y: pad,
                      width: picture.size.width - 2 * pad, height: title.line), title, .right)
-    picture.text(overlayGrouped(ceiling) + (metric == "damage" ? "" : "/s"),
+    let suffix = metric == "damage" ? "" : "/s"
+    picture.text(overlayGrouped(ceiling) + suffix,
                  NSRect(x: plot.minX + 2 * scale, y: plot.minY, width: max(0, plot.width - 4 * scale), height: axis.line), axis)
+    if plot.height >= axis.line * 3 {
+        let midStyle = OverlayTextStyle(font: axis.font, color: axis.color.withAlphaComponent(axis.color.alphaComponent * 0.72))
+        picture.text(overlayGrouped(ceiling / 2) + suffix,
+                     NSRect(x: plot.minX + 2 * scale, y: plot.minY + plot.height / 2, width: max(0, plot.width - 4 * scale), height: axis.line), midStyle)
+    }
     return picture
 }
 
@@ -213,18 +233,31 @@ final class OverlayCanvas: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        let radius: CGFloat = 6
+        let container = NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius)
+        NSGraphicsContext.saveGraphicsState()
+        container.addClip()
         background.setFill(); bounds.fill()
         let header: CGFloat = editTitle == nil ? 0 : 22
         NSGraphicsContext.saveGraphicsState()
         NSAffineTransform.translate(y: header)
         for operation in picture.operations {
             switch operation {
-            case let .fill(rect, color): color.setFill(); rect.fill()
+            case let .fill(rect, color, corner):
+                color.setFill()
+                if corner > 0 {
+                    let clamped = min(corner, min(rect.width, rect.height) / 2)
+                    NSBezierPath(roundedRect: rect, xRadius: clamped, yRadius: clamped).fill()
+                } else {
+                    rect.fill()
+                }
             case let .line(points, color, width):
                 guard let first = points.first else { continue }
                 let path = NSBezierPath(); path.move(to: first)
                 points.dropFirst().forEach { path.line(to: $0) }
-                path.lineWidth = max(0.5, width); color.setStroke(); path.stroke()
+                path.lineWidth = max(0.5, width)
+                path.lineCapStyle = .round; path.lineJoinStyle = .round
+                color.setStroke(); path.stroke()
             case let .text(text, rect, style, alignment):
                 let paragraph = NSMutableParagraphStyle()
                 paragraph.alignment = alignment; paragraph.lineBreakMode = .byTruncatingTail
@@ -241,13 +274,17 @@ final class OverlayCanvas: NSView {
             NSRect(x: 0, y: 0, width: bounds.width, height: 22).fill()
             let paragraph = NSMutableParagraphStyle()
             paragraph.lineBreakMode = .byTruncatingTail
-            (title as NSString).draw(with: NSRect(x: 6, y: 3, width: max(0, bounds.width - 12), height: 18),
+            (title as NSString).draw(with: NSRect(x: 8, y: 3, width: max(0, bounds.width - 16), height: 18),
                 options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
                 attributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold),
                              .foregroundColor: NSColor.white, .paragraphStyle: paragraph])
-            NSColor.systemGreen.setStroke()
-            let border = NSBezierPath(rect: bounds.insetBy(dx: 0.5, dy: 0.5)); border.lineWidth = 1; border.stroke()
         }
+        NSGraphicsContext.restoreGraphicsState()
+        let borderRect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let border = NSBezierPath(roundedRect: borderRect, xRadius: max(0, radius - 0.5), yRadius: max(0, radius - 0.5))
+        border.lineWidth = 1
+        (editTitle != nil ? NSColor.systemGreen : NSColor.white.withAlphaComponent(0.12)).setStroke()
+        border.stroke()
     }
 }
 

@@ -1,23 +1,87 @@
 <script setup lang="ts">
-import { mdiPause, mdiPlay, mdiOpenInNew } from '@mdi/js';
-import { computed, ref } from 'vue';
+import {
+  mdiArrowDown,
+  mdiArrowUp,
+  mdiClockOutline,
+  mdiHeartPulse,
+  mdiOpenInNew,
+  mdiPause,
+  mdiPlay,
+  mdiSwordCross,
+} from '@mdi/js';
+import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { useTheme } from 'vuetify';
+import type { LiveRow } from '../api';
 import { useLiveStore } from '../stores/live';
 import { useOverlayStore } from '../stores/overlay';
 
+type MetricTab = 'damage' | 'healing';
+type DamageSortKey =
+  | 'total'
+  | 'share'
+  | 'averageDps'
+  | 'recentDps'
+  | 'physical'
+  | 'arts'
+  | 'trueDamage'
+  | 'elemental';
+type HealingSortKey = 'healing' | 'share' | 'averageHps' | 'recentHps';
+type SortKey = DamageSortKey | HealingSortKey;
+
 const { t, locale } = useI18n();
+const theme = useTheme();
+const isDark = computed(() => theme.global.current.value.dark);
 const live = useLiveStore();
 const overlay = useOverlayStore();
-const metric = ref<'damage' | 'healing'>('damage');
-const rows = computed(() =>
-  metric.value === 'damage'
-    ? live.snapshot.rows
-    : [...live.snapshot.rows].sort(
-        (a, b) => (b.healing ?? -1) - (a.healing ?? -1) || a.id.localeCompare(b.id),
-      ),
-);
+const metric = ref<MetricTab>('damage');
+const activeOnly = ref(false);
+const sortKey = ref<SortKey>('total');
+const sortDesc = ref(true);
+
+watch(metric, (next) => {
+  sortKey.value = next === 'damage' ? 'total' : 'healing';
+  sortDesc.value = true;
+});
+
+function toggleSort(key: SortKey) {
+  if (sortKey.value === key) {
+    sortDesc.value = !sortDesc.value;
+  } else {
+    sortKey.value = key;
+    sortDesc.value = true;
+  }
+}
+
+const phaseColor = computed(() => {
+  switch (live.snapshot.phase) {
+    case 'live':
+      return 'success';
+    case 'error':
+      return 'error';
+    case 'paused':
+    case 'delayed':
+    case 'stalled':
+      return 'warning';
+    case 'starting':
+    case 'syncing':
+      return 'primary';
+    default:
+      return undefined;
+  }
+});
+
 const resume = computed(() => ['paused', 'error'].includes(live.snapshot.phase));
-const numberFormat = computed(
+
+const intFormat = computed(() => new Intl.NumberFormat(locale.value, { maximumFractionDigits: 0 }));
+const oneDecimalFormat = computed(
+  () =>
+    new Intl.NumberFormat(locale.value, {
+      minimumFractionDigits: 1,
+      maximumFractionDigits: 1,
+    }),
+);
+const exactFormat = computed(
   () =>
     new Intl.NumberFormat(locale.value, {
       minimumFractionDigits: 2,
@@ -33,10 +97,130 @@ const timeFormat = computed(
       hour12: false,
     }),
 );
-const number = (value: number | null) => (value === null ? '—' : numberFormat.value.format(value));
+
+/** Readable value: grouped integer for >= 100, 1 decimal for small positives, 0 for zero, — for null. */
+function formatAmount(value: number | null | undefined): string {
+  if (value === null || value === undefined) return '—';
+  if (value === 0) return '0';
+  return Math.abs(value) >= 100
+    ? intFormat.value.format(value)
+    : oneDecimalFormat.value.format(value);
+}
+
+function formatRate(value: number | null | undefined): string {
+  if (value === null || value === undefined) return '—';
+  return `${formatAmount(value)}/s`;
+}
+
+function formatExact(value: number | null | undefined, suffix = ''): string | undefined {
+  if (value === null || value === undefined) return undefined;
+  return `${exactFormat.value.format(value)}${suffix}`;
+}
+
+function formatShare(ratio: number | null): string {
+  if (ratio === null) return '—';
+  return `${oneDecimalFormat.value.format(ratio * 100)}%`;
+}
+
+function healingShare(row: LiveRow): number | null {
+  const total = live.snapshot.totalHealing;
+  if (row.healing === null || total === null) return null;
+  return total > 0 ? row.healing / total : 0;
+}
+
+const secondsLabel = computed(() =>
+  live.snapshot.gameSeconds === null
+    ? '—'
+    : t('live.secondsValue', { seconds: oneDecimalFormat.value.format(live.snapshot.gameSeconds) }),
+);
+
 const observed = computed(() =>
   live.snapshot.observedAt === null ? '—' : timeFormat.value.format(live.snapshot.observedAt),
 );
+
+const damageActiveCount = computed(() => live.snapshot.rows.filter((row) => row.total > 0).length);
+const healingActiveCount = computed(
+  () => live.snapshot.rows.filter((row) => (row.healing ?? 0) > 0).length,
+);
+
+/** Team damage composition by type for the stacked bar and legend. */
+const composition = computed(() => {
+  const sums = { physical: 0, arts: 0, trueDamage: 0, elemental: 0 };
+  for (const row of live.snapshot.rows) {
+    sums.physical += row.physical;
+    sums.arts += row.arts;
+    sums.trueDamage += row.trueDamage;
+    sums.elemental += row.elemental;
+  }
+  const total = sums.physical + sums.arts + sums.trueDamage + sums.elemental;
+  if (total <= 0) return [];
+  return (
+    [
+      { key: 'physical', label: t('live.physical'), value: sums.physical, cls: 'type-physical' },
+      { key: 'arts', label: t('live.arts'), value: sums.arts, cls: 'type-arts' },
+      { key: 'trueDamage', label: t('live.trueDamage'), value: sums.trueDamage, cls: 'type-true' },
+      {
+        key: 'elemental',
+        label: t('live.elemental'),
+        value: sums.elemental,
+        cls: 'type-elemental',
+      },
+    ] as const
+  )
+    .filter((item) => item.value > 0)
+    .map((item) => ({ ...item, percent: (item.value / total) * 100 }));
+});
+
+function sortValue(row: LiveRow, key: SortKey): number | null {
+  if (key === 'share') return metric.value === 'damage' ? row.share : healingShare(row);
+  return row[key];
+}
+
+const rows = computed(() => {
+  const source = activeOnly.value
+    ? live.snapshot.rows.filter((row) =>
+        metric.value === 'damage' ? row.total > 0 : (row.healing ?? 0) > 0,
+      )
+    : live.snapshot.rows;
+  const key = sortKey.value;
+  const dir = sortDesc.value ? -1 : 1;
+  return [...source].sort((a, b) => {
+    const left = sortValue(a, key);
+    const right = sortValue(b, key);
+    // Keep missing values at the bottom regardless of sort direction.
+    if (left === null && right === null) return a.id.localeCompare(b.id);
+    if (left === null) return 1;
+    if (right === null) return -1;
+    if (left !== right) return (left - right) * dir;
+    return a.id.localeCompare(b.id);
+  });
+});
+
+const maxMetric = computed(() => {
+  let peak = 0;
+  for (const row of rows.value) {
+    const val = metric.value === 'damage' ? row.total : (row.healing ?? 0);
+    if (val > peak) peak = val;
+  }
+  return peak;
+});
+
+function damageSegments(row: LiveRow) {
+  if (maxMetric.value <= 0 || row.total <= 0) return [];
+  const scale = (row.total / maxMetric.value) * 100;
+  return [
+    { key: 'physical', cls: 'type-physical', width: (row.physical / row.total) * scale },
+    { key: 'arts', cls: 'type-arts', width: (row.arts / row.total) * scale },
+    { key: 'trueDamage', cls: 'type-true', width: (row.trueDamage / row.total) * scale },
+    { key: 'elemental', cls: 'type-elemental', width: (row.elemental / row.total) * scale },
+  ].filter((seg) => seg.width > 0);
+}
+
+function healingBarWidth(row: LiveRow): number {
+  if (maxMetric.value <= 0 || !row.healing || row.healing <= 0) return 0;
+  return (row.healing / maxMetric.value) * 100;
+}
+
 const errorBanner = computed(() => {
   if (live.error) return live.error;
   if (overlay.error) return overlay.error;
@@ -47,169 +231,659 @@ const errorBanner = computed(() => {
 </script>
 
 <template>
-  <v-card :title="t('live.title')" class="mb-4">
-    <v-card-text>
-      <div class="d-flex align-center flex-wrap ga-3 mb-5">
-        <v-chip :color="live.snapshot.phase === 'live' ? 'success' : undefined">{{
-          live.label
-        }}</v-chip>
-        <span v-if="live.snapshot.round !== null" class="text-medium-emphasis">
-          {{ t('live.group', { number: live.snapshot.round })
-          }}<template v-if="live.snapshot.groupState">
-            · {{ t(`live.groups.${live.snapshot.groupState}`) }}</template
-          >
-        </span>
-        <span class="text-medium-emphasis">{{ t('live.updated', { time: observed }) }}</span>
+  <div class="live-page" :class="{ 'live-page--dark': isDark }">
+    <v-card class="mb-4">
+      <v-card-text class="pb-3">
+        <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-4">
+          <div class="d-flex align-center flex-wrap ga-2">
+            <v-chip :color="phaseColor" size="small" variant="tonal" class="font-weight-medium">
+              {{ live.label }}
+            </v-chip>
+            <v-chip v-if="live.snapshot.round !== null" size="small" variant="outlined">
+              {{ t('live.group', { number: live.snapshot.round })
+              }}<template v-if="live.snapshot.groupState">
+                · {{ t(`live.groups.${live.snapshot.groupState}`) }}</template
+              >
+            </v-chip>
+            <v-chip
+              size="small"
+              variant="tonal"
+              :prepend-icon="mdiClockOutline"
+              :title="formatExact(live.snapshot.gameSeconds, ' s')"
+              class="tabular"
+            >
+              {{ secondsLabel }}
+            </v-chip>
+          </div>
+          <span class="text-caption text-medium-emphasis tabular">
+            {{ t('live.updated', { time: observed }) }}
+          </span>
+        </div>
+
+        <div class="summary-grid">
+          <div class="summary-panel summary-panel--damage">
+            <div class="d-flex align-center justify-space-between mb-1">
+              <span class="summary-heading">
+                <v-icon :icon="mdiSwordCross" size="16" class="mr-1" />
+                {{ t('live.damageSummary') }}
+              </span>
+              <span class="text-caption text-medium-emphasis">{{ t('live.total') }}</span>
+            </div>
+            <div
+              class="hero-value tabular"
+              :class="{ 'text-medium-emphasis': live.snapshot.total === null }"
+              :title="formatExact(live.snapshot.total)"
+            >
+              {{ formatAmount(live.snapshot.total) }}
+            </div>
+            <div class="sub-metrics mt-3">
+              <div>
+                <div class="sub-label">{{ t('live.average') }}</div>
+                <div
+                  class="sub-value tabular"
+                  :class="{ 'text-medium-emphasis': live.snapshot.averageDps === null }"
+                  :title="formatExact(live.snapshot.averageDps, '/s')"
+                >
+                  {{ formatRate(live.snapshot.averageDps) }}
+                </div>
+              </div>
+              <div>
+                <div class="sub-label">{{ t('live.recent') }}</div>
+                <div
+                  class="sub-value tabular"
+                  :class="{
+                    'text-medium-emphasis':
+                      live.snapshot.recentDps === null || live.snapshot.recentDps === undefined,
+                  }"
+                  :title="formatExact(live.snapshot.recentDps, '/s')"
+                >
+                  {{ formatRate(live.snapshot.recentDps) }}
+                </div>
+              </div>
+            </div>
+            <div v-if="composition.length > 0" class="mt-3">
+              <div class="composition-bar">
+                <span
+                  v-for="item in composition"
+                  :key="item.key"
+                  :class="['composition-segment', item.cls]"
+                  :style="{ width: `${item.percent}%` }"
+                  :title="`${item.label}: ${formatExact(item.value)} (${oneDecimalFormat.format(item.percent)}%)`"
+                />
+              </div>
+              <div class="composition-legend mt-1">
+                <span v-for="item in composition" :key="item.key" class="legend-item tabular">
+                  <span :class="['legend-dot', item.cls]" />
+                  {{ item.label }} {{ oneDecimalFormat.format(item.percent) }}%
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div class="summary-panel summary-panel--healing">
+            <div class="d-flex align-center justify-space-between mb-1">
+              <span class="summary-heading summary-heading--healing">
+                <v-icon :icon="mdiHeartPulse" size="16" class="mr-1" />
+                {{ t('live.healingSummary') }}
+              </span>
+              <span class="text-caption text-medium-emphasis">{{ t('live.healing') }}</span>
+            </div>
+            <div
+              class="hero-value tabular"
+              :class="{ 'text-medium-emphasis': live.snapshot.totalHealing === null }"
+              :title="formatExact(live.snapshot.totalHealing)"
+            >
+              {{ formatAmount(live.snapshot.totalHealing) }}
+            </div>
+            <div class="sub-metrics mt-3">
+              <div>
+                <div class="sub-label">{{ t('live.averageHps') }}</div>
+                <div
+                  class="sub-value tabular"
+                  :class="{ 'text-medium-emphasis': live.snapshot.averageHps === null }"
+                  :title="formatExact(live.snapshot.averageHps, '/s')"
+                >
+                  {{ formatRate(live.snapshot.averageHps) }}
+                </div>
+              </div>
+              <div>
+                <div class="sub-label">{{ t('live.recentHps') }}</div>
+                <div
+                  class="sub-value tabular"
+                  :class="{ 'text-medium-emphasis': live.snapshot.recentHps === null }"
+                  :title="formatExact(live.snapshot.recentHps, '/s')"
+                >
+                  {{ formatRate(live.snapshot.recentHps) }}
+                </div>
+              </div>
+            </div>
+            <div v-if="healingActiveCount > 0" class="text-caption text-medium-emphasis mt-3">
+              {{ t('live.healingOperators', { count: healingActiveCount }) }}
+            </div>
+          </div>
+        </div>
+
+        <v-alert
+          v-if="live.snapshot.detail"
+          :type="live.snapshot.phase === 'error' ? 'error' : 'warning'"
+          variant="tonal"
+          density="compact"
+          class="mt-4"
+          >{{ live.snapshot.detail }}</v-alert
+        >
+        <v-alert v-if="errorBanner" type="error" variant="tonal" density="compact" class="mt-4">
+          {{ errorBanner }}
+        </v-alert>
+      </v-card-text>
+
+      <v-card-actions class="px-4 pb-4 pt-1">
+        <v-btn
+          v-if="!overlay.running"
+          :prepend-icon="mdiPlay"
+          variant="flat"
+          color="primary"
+          :disabled="overlay.busy"
+          :loading="overlay.busy"
+          @click="live.start"
+          >{{ t('live.start') }}</v-btn
+        >
+        <v-btn
+          v-else
+          :prepend-icon="resume ? mdiPlay : mdiPause"
+          variant="flat"
+          color="primary"
+          :loading="live.busy"
+          @click="live.action(resume ? 'resume' : 'pause')"
+        >
+          {{ t(resume ? 'live.resume' : 'live.pause') }}
+        </v-btn>
+        <v-btn
+          :prepend-icon="mdiOpenInNew"
+          variant="tonal"
+          :disabled="!overlay.running || live.busy"
+          @click="live.action('showGame')"
+          >{{ t('live.showGame') }}</v-btn
+        >
+      </v-card-actions>
+    </v-card>
+
+    <v-card>
+      <div class="d-flex align-center justify-space-between flex-wrap pr-4">
+        <v-tabs v-model="metric">
+          <v-tab value="damage">
+            {{ t('live.damageTab') }}
+            <v-chip
+              v-if="damageActiveCount > 0"
+              size="x-small"
+              class="ms-2 tabular"
+              variant="tonal"
+            >
+              {{ damageActiveCount }}
+            </v-chip>
+          </v-tab>
+          <v-tab value="healing">
+            {{ t('live.healingTab') }}
+            <v-chip
+              v-if="healingActiveCount > 0"
+              size="x-small"
+              class="ms-2 tabular"
+              variant="tonal"
+            >
+              {{ healingActiveCount }}
+            </v-chip>
+          </v-tab>
+        </v-tabs>
+        <v-switch
+          v-model="activeOnly"
+          :label="t('live.activeOnly')"
+          density="compact"
+          color="primary"
+          hide-details
+          class="my-1 ms-4"
+        />
       </div>
-      <div class="live-metrics">
-        <div>
-          <div class="text-medium-emphasis">{{ t('live.total') }}</div>
-          <div class="text-h4 metric-value">{{ number(live.snapshot.total) }}</div>
-        </div>
-        <div>
-          <div class="text-medium-emphasis">{{ t('live.average') }}</div>
-          <div class="text-h4 metric-value">{{ number(live.snapshot.averageDps) }}</div>
-        </div>
-        <div>
-          <div class="text-medium-emphasis">{{ t('live.seconds') }}</div>
-          <div class="text-h4 metric-value">{{ number(live.snapshot.gameSeconds) }}</div>
-        </div>
-        <div>
-          <div class="text-medium-emphasis">{{ t('live.healing') }}</div>
-          <div class="text-h4 metric-value">{{ number(live.snapshot.totalHealing) }}</div>
-        </div>
-        <div>
-          <div class="text-medium-emphasis">{{ t('live.averageHps') }}</div>
-          <div class="text-h4 metric-value">{{ number(live.snapshot.averageHps) }}</div>
-        </div>
-        <div>
-          <div class="text-medium-emphasis">{{ t('live.recentHps') }}</div>
-          <div class="text-h4 metric-value">{{ number(live.snapshot.recentHps) }}</div>
-        </div>
-      </div>
+      <v-divider />
       <v-alert
-        v-if="live.snapshot.detail"
-        :type="live.snapshot.phase === 'error' ? 'error' : 'warning'"
+        v-if="
+          metric === 'healing' &&
+          live.snapshot.rows.length > 0 &&
+          live.snapshot.totalHealing === null
+        "
+        type="info"
         variant="tonal"
-        class="mt-4"
-        >{{ live.snapshot.detail }}</v-alert
+        density="compact"
+        class="ma-4"
+        >{{ t('live.healingUnavailable') }}</v-alert
       >
-      <v-alert v-if="errorBanner" type="error" variant="tonal" class="mt-4">
-        {{ errorBanner }}
-      </v-alert>
-    </v-card-text>
-    <v-card-actions class="px-4 pb-4">
-      <v-btn
-        v-if="!overlay.running"
-        :prepend-icon="mdiPlay"
-        variant="flat"
-        color="primary"
-        :disabled="overlay.busy"
-        :loading="overlay.busy"
-        @click="live.start"
-        >{{ t('live.start') }}</v-btn
-      >
-      <v-btn
-        v-else
-        :prepend-icon="resume ? mdiPlay : mdiPause"
-        variant="flat"
-        color="primary"
-        :loading="live.busy"
-        @click="live.action(resume ? 'resume' : 'pause')"
-      >
-        {{ t(resume ? 'live.resume' : 'live.pause') }}
-      </v-btn>
-      <v-btn
-        :prepend-icon="mdiOpenInNew"
-        variant="tonal"
-        :disabled="!overlay.running || live.busy"
-        @click="live.action('showGame')"
-        >{{ t('live.showGame') }}</v-btn
-      >
-    </v-card-actions>
-  </v-card>
-  <v-card>
-    <v-tabs v-model="metric">
-      <v-tab value="damage">{{ t('live.damageTab') }}</v-tab>
-      <v-tab value="healing">{{ t('live.healingTab') }}</v-tab>
-    </v-tabs>
-    <v-divider />
-    <v-alert
-      v-if="
-        metric === 'healing' && live.snapshot.rows.length > 0 && live.snapshot.totalHealing === null
-      "
-      type="info"
-      variant="tonal"
-      class="ma-4"
-      >{{ t('live.healingUnavailable') }}</v-alert
-    >
-    <v-table hover density="comfortable" class="live-table">
-      <thead>
-        <tr>
-          <th>{{ t('live.operator') }}</th>
-          <th>{{ t(metric === 'damage' ? 'live.total' : 'live.healing') }}</th>
-          <th>{{ t(metric === 'damage' ? 'live.average' : 'live.averageHps') }}</th>
-          <th>{{ t(metric === 'damage' ? 'live.recent' : 'live.recentHps') }}</th>
-          <template v-if="metric === 'damage'">
-            <th>{{ t('live.physical') }}</th>
-            <th>{{ t('live.arts') }}</th>
-            <th>{{ t('live.trueDamage') }}</th>
-            <th>{{ t('live.elemental') }}</th>
-          </template>
-        </tr>
-      </thead>
-      <tbody>
-        <tr v-for="row in rows" :key="row.id">
-          <td :title="row.id">{{ row.name }}</td>
-          <td>{{ number(metric === 'damage' ? row.total : row.healing) }}</td>
-          <td>{{ number(metric === 'damage' ? row.averageDps : row.averageHps) }}</td>
-          <td>{{ number(metric === 'damage' ? row.recentDps : row.recentHps) }}</td>
-          <template v-if="metric === 'damage'">
-            <td>{{ number(row.physical) }}</td>
-            <td>{{ number(row.arts) }}</td>
-            <td>{{ number(row.trueDamage) }}</td>
-            <td>{{ number(row.elemental) }}</td>
-          </template>
-        </tr>
-        <tr v-if="live.snapshot.rows.length === 0">
-          <td :colspan="metric === 'damage' ? 8 : 4" class="text-center text-medium-emphasis py-10">
-            {{ t('live.empty') }}
-          </td>
-        </tr>
-      </tbody>
-    </v-table>
-    <v-divider />
-    <v-card-text class="text-medium-emphasis">{{ t('live.note') }}</v-card-text>
-  </v-card>
+      <v-table hover density="comfortable" class="live-table">
+        <thead>
+          <tr>
+            <th class="rank-col">#</th>
+            <th class="operator-col">{{ t('live.operator') }}</th>
+            <th class="sortable" @click="toggleSort(metric === 'damage' ? 'total' : 'healing')">
+              <span>{{ t(metric === 'damage' ? 'live.total' : 'live.healing') }}</span>
+              <v-icon
+                v-if="sortKey === (metric === 'damage' ? 'total' : 'healing')"
+                :icon="sortDesc ? mdiArrowDown : mdiArrowUp"
+                size="14"
+                class="ms-1"
+              />
+            </th>
+            <th class="sortable" @click="toggleSort('share')">
+              <span>{{ t('live.share') }}</span>
+              <v-icon
+                v-if="sortKey === 'share'"
+                :icon="sortDesc ? mdiArrowDown : mdiArrowUp"
+                size="14"
+                class="ms-1"
+              />
+            </th>
+            <th
+              class="sortable"
+              @click="toggleSort(metric === 'damage' ? 'averageDps' : 'averageHps')"
+            >
+              <span>{{ t(metric === 'damage' ? 'live.average' : 'live.averageHps') }}</span>
+              <v-icon
+                v-if="sortKey === (metric === 'damage' ? 'averageDps' : 'averageHps')"
+                :icon="sortDesc ? mdiArrowDown : mdiArrowUp"
+                size="14"
+                class="ms-1"
+              />
+            </th>
+            <th
+              class="sortable"
+              @click="toggleSort(metric === 'damage' ? 'recentDps' : 'recentHps')"
+            >
+              <span>{{ t(metric === 'damage' ? 'live.recent' : 'live.recentHps') }}</span>
+              <v-icon
+                v-if="sortKey === (metric === 'damage' ? 'recentDps' : 'recentHps')"
+                :icon="sortDesc ? mdiArrowDown : mdiArrowUp"
+                size="14"
+                class="ms-1"
+              />
+            </th>
+            <template v-if="metric === 'damage'">
+              <th class="sortable" @click="toggleSort('physical')">
+                <span>{{ t('live.physical') }}</span>
+                <v-icon
+                  v-if="sortKey === 'physical'"
+                  :icon="sortDesc ? mdiArrowDown : mdiArrowUp"
+                  size="14"
+                  class="ms-1"
+                />
+              </th>
+              <th class="sortable" @click="toggleSort('arts')">
+                <span>{{ t('live.arts') }}</span>
+                <v-icon
+                  v-if="sortKey === 'arts'"
+                  :icon="sortDesc ? mdiArrowDown : mdiArrowUp"
+                  size="14"
+                  class="ms-1"
+                />
+              </th>
+              <th class="sortable" @click="toggleSort('trueDamage')">
+                <span>{{ t('live.trueDamage') }}</span>
+                <v-icon
+                  v-if="sortKey === 'trueDamage'"
+                  :icon="sortDesc ? mdiArrowDown : mdiArrowUp"
+                  size="14"
+                  class="ms-1"
+                />
+              </th>
+              <th class="sortable" @click="toggleSort('elemental')">
+                <span>{{ t('live.elemental') }}</span>
+                <v-icon
+                  v-if="sortKey === 'elemental'"
+                  :icon="sortDesc ? mdiArrowDown : mdiArrowUp"
+                  size="14"
+                  class="ms-1"
+                />
+              </th>
+            </template>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="(row, index) in rows" :key="row.id">
+            <td class="rank-col">
+              <span :class="['rank-badge', index < 3 ? `rank-badge--top-${index + 1}` : '']">
+                {{ index + 1 }}
+              </span>
+            </td>
+            <td class="operator-col" :title="row.id">
+              <div class="operator-name">{{ row.name }}</div>
+              <div class="row-bar">
+                <template v-if="metric === 'damage'">
+                  <span
+                    v-for="seg in damageSegments(row)"
+                    :key="seg.key"
+                    :class="['row-bar-segment', seg.cls]"
+                    :style="{ width: `${seg.width}%` }"
+                  />
+                </template>
+                <span
+                  v-else-if="healingBarWidth(row) > 0"
+                  class="row-bar-segment type-healing"
+                  :style="{ width: `${healingBarWidth(row)}%` }"
+                />
+              </div>
+            </td>
+            <td
+              class="primary-cell"
+              :class="{
+                'cell-muted':
+                  metric === 'damage' ? row.total === 0 : !row.healing || row.healing === 0,
+              }"
+              :title="formatExact(metric === 'damage' ? row.total : row.healing)"
+            >
+              {{ formatAmount(metric === 'damage' ? row.total : row.healing) }}
+            </td>
+            <td
+              :class="{
+                'cell-muted': metric === 'damage' ? row.share === 0 : !healingShare(row),
+              }"
+            >
+              {{ formatShare(metric === 'damage' ? row.share : healingShare(row)) }}
+            </td>
+            <td
+              :class="{
+                'cell-muted': metric === 'damage' ? !row.averageDps : !row.averageHps,
+              }"
+              :title="formatExact(metric === 'damage' ? row.averageDps : row.averageHps, '/s')"
+            >
+              {{ formatRate(metric === 'damage' ? row.averageDps : row.averageHps) }}
+            </td>
+            <td
+              :class="{
+                'cell-muted': metric === 'damage' ? !row.recentDps : !row.recentHps,
+              }"
+              :title="formatExact(metric === 'damage' ? row.recentDps : row.recentHps, '/s')"
+            >
+              {{ formatRate(metric === 'damage' ? row.recentDps : row.recentHps) }}
+            </td>
+            <template v-if="metric === 'damage'">
+              <td
+                :class="row.physical > 0 ? 'text-physical' : 'cell-muted'"
+                :title="formatExact(row.physical)"
+              >
+                {{ formatAmount(row.physical) }}
+              </td>
+              <td :class="row.arts > 0 ? 'text-arts' : 'cell-muted'" :title="formatExact(row.arts)">
+                {{ formatAmount(row.arts) }}
+              </td>
+              <td
+                :class="row.trueDamage > 0 ? 'text-true' : 'cell-muted'"
+                :title="formatExact(row.trueDamage)"
+              >
+                {{ formatAmount(row.trueDamage) }}
+              </td>
+              <td
+                :class="row.elemental > 0 ? 'text-elemental' : 'cell-muted'"
+                :title="formatExact(row.elemental)"
+              >
+                {{ formatAmount(row.elemental) }}
+              </td>
+            </template>
+          </tr>
+          <tr v-if="rows.length === 0">
+            <td
+              :colspan="metric === 'damage' ? 10 : 6"
+              class="text-center text-medium-emphasis py-10"
+            >
+              {{ live.snapshot.rows.length === 0 ? t('live.empty') : t('live.emptyFiltered') }}
+            </td>
+          </tr>
+        </tbody>
+      </v-table>
+      <v-divider />
+      <v-card-text class="text-caption text-medium-emphasis">{{ t('live.note') }}</v-card-text>
+    </v-card>
+  </div>
 </template>
 
 <style scoped>
-.live-metrics {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 24px;
+.live-page {
+  --color-physical: #e65100;
+  --color-arts: #0277bd;
+  --color-true: #7b1fa2;
+  --color-elemental: #c2185b;
+  --color-healing: #2e7d32;
+  --text-physical: #c64800;
+  --text-arts: #026aa7;
+  --text-true: #6a1b9a;
+  --text-elemental: #ad1457;
 }
-.metric-value,
+
+.live-page--dark {
+  --color-physical: #ffb74d;
+  --color-arts: #4fc3f7;
+  --color-true: #ce93d8;
+  --color-elemental: #f06292;
+  --color-healing: #66bb6a;
+  --text-physical: #ffcc80;
+  --text-arts: #81d4fa;
+  --text-true: #e1bee7;
+  --text-elemental: #f48fb1;
+}
+
+.tabular,
 .live-table {
   font-variant-numeric: tabular-nums;
 }
-.metric-value {
-  margin-top: 8px;
+
+.summary-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
 }
+
+.summary-panel {
+  border-radius: 12px;
+  padding: 16px 18px;
+  background: rgb(var(--v-theme-surface-container-low));
+  border: 1px solid rgba(var(--v-theme-outline-variant), 0.55);
+}
+
+.summary-panel--damage {
+  border-inline-start: 3px solid rgb(var(--v-theme-primary));
+}
+
+.summary-panel--healing {
+  border-inline-start: 3px solid var(--color-healing);
+}
+
+.summary-heading {
+  display: inline-flex;
+  align-items: center;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: rgb(var(--v-theme-primary));
+}
+
+.summary-heading--healing {
+  color: var(--color-healing);
+}
+
+.hero-value {
+  font-size: 2rem;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+}
+
+.sub-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.sub-label {
+  font-size: 0.75rem;
+  color: rgba(var(--v-theme-on-surface), 0.65);
+}
+
+.sub-value {
+  font-size: 1.05rem;
+  font-weight: 600;
+  margin-top: 2px;
+}
+
+.composition-bar {
+  display: flex;
+  height: 6px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgba(var(--v-theme-on-surface), 0.08);
+  gap: 1px;
+}
+
+.composition-segment,
+.row-bar-segment {
+  display: block;
+  height: 100%;
+  transition: width 180ms ease;
+}
+
+.composition-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: 0.75rem;
+  color: rgba(var(--v-theme-on-surface), 0.72);
+}
+
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.legend-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.type-physical {
+  background-color: var(--color-physical);
+}
+
+.type-arts {
+  background-color: var(--color-arts);
+}
+
+.type-true {
+  background-color: var(--color-true);
+}
+
+.type-elemental {
+  background-color: var(--color-elemental);
+}
+
+.type-healing {
+  background-color: var(--color-healing);
+}
+
+.text-physical {
+  color: var(--text-physical);
+}
+
+.text-arts {
+  color: var(--text-arts);
+}
+
+.text-true {
+  color: var(--text-true);
+}
+
+.text-elemental {
+  color: var(--text-elemental);
+}
+
 .live-table th,
 .live-table td {
   white-space: nowrap;
+  padding-inline: 10px !important;
 }
-.live-table td:not(:first-child),
-.live-table th:not(:first-child) {
+
+.live-table th.sortable {
+  cursor: pointer;
+  user-select: none;
+}
+
+.live-table th.sortable:hover {
+  color: rgb(var(--v-theme-primary));
+}
+
+.live-table td:not(.rank-col):not(.operator-col),
+.live-table th:not(.rank-col):not(.operator-col) {
   text-align: right;
 }
-@media (max-width: 760px) {
-  .live-metrics {
-    gap: 12px;
+
+.rank-col {
+  width: 36px;
+  text-align: center !important;
+  padding-inline-end: 4px !important;
+}
+
+.rank-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: rgba(var(--v-theme-on-surface), 0.65);
+}
+
+.rank-badge--top-1 {
+  background: rgba(var(--v-theme-primary), 0.16);
+  color: rgb(var(--v-theme-primary));
+}
+
+.rank-badge--top-2 {
+  background: rgba(var(--v-theme-on-surface), 0.1);
+  color: rgb(var(--v-theme-on-surface));
+}
+
+.rank-badge--top-3 {
+  background: rgba(var(--v-theme-on-surface), 0.06);
+  color: rgba(var(--v-theme-on-surface), 0.85);
+}
+
+.operator-col {
+  min-width: 132px;
+}
+
+.operator-name {
+  font-weight: 500;
+  line-height: 1.25;
+}
+
+.row-bar {
+  display: flex;
+  height: 4px;
+  margin-top: 4px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgba(var(--v-theme-on-surface), 0.08);
+}
+
+.primary-cell {
+  font-weight: 600;
+}
+
+.cell-muted {
+  color: rgba(var(--v-theme-on-surface), 0.38);
+}
+
+@media (max-width: 720px) {
+  .summary-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
-  .metric-value {
-    font-size: 1.5rem !important;
+  .hero-value {
+    font-size: 1.6rem;
   }
 }
 </style>

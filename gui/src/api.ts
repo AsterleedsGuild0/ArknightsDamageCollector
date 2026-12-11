@@ -161,6 +161,7 @@ export interface LiveSnapshot {
   groupState: 'active' | 'lastObserved' | 'ended' | 'carriedForward' | null;
   total: number | null;
   averageDps: number | null;
+  recentDps?: number | null;
   rows: LiveRow[];
   totalHealing: number | null;
   averageHps: number | null;
