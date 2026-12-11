@@ -7,7 +7,7 @@ use crate::{
     game::{self, Lookup},
     names,
     options::{self, Options},
-    panel::{self, Layer, Line, Panel, View},
+    panel::{self, Line, Panel, View},
     text::{self, Lang},
     wide,
 };
@@ -23,7 +23,8 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, SetLastError, WPARAM,
+        ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SetLastError,
+        WPARAM,
     },
     Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType},
     System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
@@ -295,10 +296,9 @@ impl App {
         else {
             return;
         };
-        // On Windows the panel shows while the game is on screen, active or not, directly above
-        // the game in the Z order, so every window in front of the game covers it too; topmost
-        // would put it over windows in front of an active game as well. Under Wine it is topmost
-        // and shows only while the game is active: xwayland-satellite attaches a newly mapped
+        // The panel is topmost. On Windows it shows while the game is on screen, active or not,
+        // and leaves transparent the parts that windows in front of the game cover. Under Wine
+        // it shows only while the game is active: xwayland-satellite attaches a newly mapped
         // popup to the X11 window the pointer last entered (else the last focused one), so the
         // panel is mapped only with the pointer on the game; once mapped it stays attached until
         // it is hidden again.
@@ -311,11 +311,6 @@ impl App {
             .then(|| game::client_rect(hwnd))
             .flatten()
             .filter(|client| shown || !self.wine || game::cursor_in(client));
-        let layer = if self.wine {
-            Layer::Topmost
-        } else {
-            Layer::Above(hwnd)
-        };
         let view = client.and_then(|client| {
             let scale = ((client.bottom - client.top) as f32 / 1080.0).clamp(0.75, 3.0)
                 * self.options.scale;
@@ -340,7 +335,20 @@ impl App {
         };
         let x = span(client.left, client.right, self.options.anchor.0, width);
         let y = span(client.top, client.bottom, self.options.anchor.1, height);
-        if let Err(error) = panel.show(view, x, y, layer) {
+        let covered = if self.wine {
+            Vec::new()
+        } else {
+            game::covering(
+                hwnd,
+                &RECT {
+                    left: x,
+                    top: y,
+                    right: x + width,
+                    bottom: y + height,
+                },
+            )
+        };
+        if let Err(error) = panel.show(view, x, y, &covered) {
             fail(&text::cannot_draw_panel(error));
         }
     }
