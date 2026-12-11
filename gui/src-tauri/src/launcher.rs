@@ -32,11 +32,14 @@ pub struct Overlay {
     /// The overlay reads commands from it, such as `lang zh-CN`.
     stdin: ChildStdin,
     last_line: Arc<Mutex<Option<String>>>,
-    /// The collector the overlay runs, next to it.
+    /// Which of this GUI's overlays this is.
+    id: u64,
+    /// Where the overlay looks for the collector it runs: next to itself.
     collector: PathBuf,
-    /// The program and arguments the overlay was started with: under Wine, the runner's `wine`
-    /// with the overlay's Windows path first.
-    command_line: Vec<String>,
+    /// The program the overlay was started with and its arguments: under Wine, the runner's
+    /// `wine`, with the overlay's Windows path as the first argument.
+    program: String,
+    args: Vec<String>,
     /// Kill-on-close job holding the overlay and the collector it starts. Stop ends the job; if
     /// this program dies first, Windows ends it when the handle closes.
     #[cfg(windows)]
@@ -44,15 +47,18 @@ pub struct Overlay {
 }
 
 impl Overlay {
-    /// `operators` is the name table to pass with `--operators`, as a local path.
+    /// `id` numbers this start; `operators` is the name table to pass with `--operators`, as a
+    /// local path.
     pub fn start(
+        id: u64,
         overlay: &Path,
         settings: &Settings,
         operators: Option<&Path>,
     ) -> Result<Self, Error> {
         let mut command = command(overlay, settings, operators)?;
-        let command_line = std::iter::once(command.get_program())
-            .chain(command.get_args())
+        let program = command.get_program().to_string_lossy().into_owned();
+        let args = command
+            .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
         command
@@ -90,8 +96,10 @@ impl Overlay {
             stdin: child.stdin.take().expect("stdin is piped"),
             child,
             last_line,
+            id,
             collector: overlay.with_file_name(COLLECTOR_EXE),
-            command_line,
+            program,
+            args,
             #[cfg(windows)]
             job,
         })
@@ -110,12 +118,20 @@ impl Overlay {
             .clone()
     }
 
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     pub fn collector(&self) -> &Path {
         &self.collector
     }
 
-    pub fn command_line(&self) -> &[String] {
-        &self.command_line
+    pub fn program(&self) -> &str {
+        &self.program
+    }
+
+    pub fn args(&self) -> &[String] {
+        &self.args
     }
 
     /// Switches a running overlay's language; `code` is a `--lang` code.

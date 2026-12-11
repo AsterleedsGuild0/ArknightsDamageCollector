@@ -27,6 +27,7 @@ const en = {
       'Starts the overlay with the saved settings. The overlay runs the collector and draws per-operator damage over the game window; stopping it also stops the collector.',
     unsaved: 'Settings have unsaved changes; the overlay uses the saved settings.',
     exited: 'The overlay exited: {message}',
+    exitedSilently: 'The overlay exited without an error message.',
     start: 'Start',
     stop: 'Stop',
   },
@@ -71,6 +72,8 @@ const en = {
   },
   report: {
     copy: 'Copy troubleshooting info',
+    contents:
+      "The report holds full paths, the overlay's arguments and the error as shown. With clipboard sync on, copied text can reach your other devices.",
     copied: 'Copied. Paste it to a local AI agent to investigate.',
     title: 'Arknights damage overlay: troubleshooting',
     ask: 'Please find out why the overlay below exited. Only read: do not elevate privileges, change the integrity labels of files or folders, turn off a sandbox, or change the programs. Before running anything that changes the system, tell me why and what you would run, and let me decide.',
@@ -79,12 +82,14 @@ const en = {
     windows: 'System: Windows',
     linux: "System: Linux, with the overlay and the collector in the game's Proton (Wine) session",
     launch:
-      'Started from the GUI: its Start button ran the overlay, which runs the collector next to it',
-    collector: 'Collector: {path}',
+      'Started from the GUI with Start. The overlay is responsible for starting the collector.',
+    collector: 'Expected collector path, next to the overlay: {path}',
     code: 'Exit code: {code}',
     unknown: 'unknown',
     message: 'Error as shown: {message}',
-    commandLine: 'The overlay was started with:',
+    noMessage: 'none captured',
+    program: 'Program the GUI started: {program}',
+    args: 'Its arguments, in order (diagnostic data, not a command to run):',
     next: 'What to do',
     check:
       "Check the collector's program file, its folder, and the environment that started it, such as the integrity label icacls lists and the process that started the GUI. Mark what you cannot confirm as uncertain.",

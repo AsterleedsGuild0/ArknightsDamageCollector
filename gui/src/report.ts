@@ -1,21 +1,23 @@
-import type { OverlayReport } from './api';
+import type { OverlayExit } from './api';
 import { i18n } from './i18n';
 
 const ISSUES = 'https://github.com/AsterleedsGuild0/ArknightsDamageCollector/issues';
 
-/** An argument as a shell would need it, so the command line reads back unambiguously. */
-function quote(arg: string) {
-  return /[\s"]/.test(arg) ? `"${arg.replaceAll('"', '\\"')}"` : arg;
+/** `text` as Markdown inline code, which keeps backslashes and spaces as they are. */
+function code(text: string) {
+  const longest = Math.max(0, ...Array.from(text.matchAll(/`+/g), (run) => run[0].length));
+  const fence = '`'.repeat(longest + 1);
+  return longest === 0 ? `${fence}${text}${fence}` : `${fence} ${text} ${fence}`;
 }
 
 /**
  * What "Copy troubleshooting info" puts on the clipboard, in the current language: the facts of
- * the overlay's last start and the request for a local agent, which investigates read-only and,
- * when the cause stays unclear, drafts an issue without personal paths.
+ * the overlay's exit, with the program and each argument listed as data rather than as a command
+ * to run, and the request for a local agent, which investigates read-only and, when the cause
+ * stays unclear, drafts an issue without personal paths.
  */
-export function reportText(report: OverlayReport): string {
+export function reportText(exit: OverlayExit): string {
   const { t } = i18n.global;
-  const unknown = t('report.unknown');
   return [
     `# ${t('report.title')}`,
     '',
@@ -23,18 +25,15 @@ export function reportText(report: OverlayReport): string {
     '',
     `## ${t('report.facts')}`,
     '',
-    `- ${t('report.version', { version: report.version })}`,
-    `- ${report.os === 'windows' ? t('report.windows') : t('report.linux')}`,
+    `- ${t('report.version', { version: exit.version })}`,
+    `- ${exit.os === 'windows' ? t('report.windows') : t('report.linux')}`,
     `- ${t('report.launch')}`,
-    `- ${t('report.collector', { path: report.collector })}`,
-    `- ${t('report.code', { code: report.code ?? unknown })}`,
-    `- ${t('report.message', { message: report.message ?? unknown })}`,
-    '',
-    t('report.commandLine'),
-    '',
-    '```',
-    report.commandLine.map(quote).join(' '),
-    '```',
+    `- ${t('report.collector', { path: code(exit.collector) })}`,
+    `- ${t('report.code', { code: exit.code ?? t('report.unknown') })}`,
+    `- ${t('report.message', { message: exit.message ?? t('report.noMessage') })}`,
+    `- ${t('report.program', { program: code(exit.program) })}`,
+    `- ${t('report.args')}`,
+    ...exit.args.map((arg, index) => `  ${index + 1}. ${code(arg)}`),
     '',
     `## ${t('report.next')}`,
     '',

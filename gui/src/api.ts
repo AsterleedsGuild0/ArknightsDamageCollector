@@ -16,25 +16,29 @@ export interface Settings {
   operatorsUrl: string;
 }
 
-/** Mirrors `OverlayStatus` in `src-tauri/src/main.rs`. */
-export type OverlayStatus =
-  | { state: 'stopped' }
-  | { state: 'running' }
-  | { state: 'exited'; code: number | null; message: string | null };
-
-/** Mirrors `Report` in `src-tauri/src/main.rs`. */
-export interface OverlayReport {
+/** Mirrors `Exit` in `src-tauri/src/main.rs`: everything shown and copied about one exit. */
+export interface OverlayExit {
+  /** Which of this GUI's overlays exited; tells one exit from the next. */
+  id: number;
+  code: number | null;
+  /** The overlay's last error line; `null` if it printed none. */
+  message: string | null;
   /** The programs' version. */
   version: string;
   /** Rust's `std::env::consts::OS`: `windows`, or `linux` with the overlay under Proton. */
   os: string;
-  /** The collector the overlay runs, as a local path. */
+  /** Where the overlay looks for the collector, as a local path: next to itself. */
   collector: string;
-  /** The program and arguments the overlay was started with. */
-  commandLine: string[];
-  code: number | null;
-  message: string | null;
+  /** The program the overlay was started with; under Proton, the runner's `wine`. */
+  program: string;
+  args: string[];
 }
+
+/** Mirrors `OverlayStatus` in `src-tauri/src/main.rs`. */
+export type OverlayStatus =
+  | { state: 'stopped' }
+  | { state: 'running' }
+  | ({ state: 'exited' } & OverlayExit);
 
 /** Mirrors `Table` in `src-tauri/src/operators.rs`: the operator name table the overlay uses. */
 export interface OperatorTable {
@@ -98,9 +102,8 @@ export const saveSettings = (settings: Settings) => invoke<void>('save_settings'
 /** Starts the overlay in `language`, the one the GUI shows. */
 export const startOverlay = (language: Language) => invoke<void>('start_overlay', { language });
 export const stopOverlay = () => invoke<void>('stop_overlay');
+/** Its state, and once it has exited, everything to troubleshoot that exit with. */
 export const overlayStatus = () => invoke<OverlayStatus>('overlay_status');
-/** What to troubleshoot an overlay with once it has exited; `null` while it runs. */
-export const overlayReport = () => invoke<OverlayReport | null>('overlay_report');
 /** Puts `text` on the system clipboard. */
 export const copyText = (text: string) => invoke<void>('copy_text', { text });
 /** Switches a running overlay to `language`, the one the GUI shows. */

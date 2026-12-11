@@ -15,11 +15,10 @@ export const useOverlayStore = defineStore('overlay', () => {
   const busy = ref(false);
 
   const running = computed(() => status.value.state === 'running');
-  const exitMessage = computed(() =>
-    status.value.state === 'exited' ? status.value.message : null,
-  );
+  /** The overlay's exit, once it has exited on its own. */
+  const exit = computed(() => (status.value.state === 'exited' ? status.value : null));
   /** The overlay exited with an error, which its troubleshooting report helps with. */
-  const failed = computed(() => status.value.state === 'exited' && status.value.code !== 0);
+  const failed = computed(() => exit.value !== null && exit.value.code !== 0);
   /** The last failure, in the current language. */
   const error = computed(() => (failure.value === null ? null : errorText(failure.value)));
   const label = computed(() => {
@@ -73,7 +72,7 @@ export const useOverlayStore = defineStore('overlay', () => {
     error,
     busy,
     running,
-    exitMessage,
+    exit,
     failed,
     label,
     refresh,

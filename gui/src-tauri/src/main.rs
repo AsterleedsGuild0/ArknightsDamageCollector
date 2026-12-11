@@ -14,7 +14,10 @@ use serde::Serialize;
 use settings::{Language, Settings};
 use std::{
     path::PathBuf,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tauri::{AppHandle, Manager, RunEvent, State};
 
@@ -30,6 +33,8 @@ struct Session {
     /// applies this latest value, not the one it was called with, so the last switch wins even
     /// when switches wait behind a slow start in any order.
     language: Mutex<Language>,
+    /// Numbers overlay start attempts so identical failures are still distinguishable.
+    started: AtomicU64,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -41,23 +46,23 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 enum OverlayStatus {
     Stopped,
     Running,
-    Exited {
-        code: Option<i32>,
-        message: Option<String>,
-    },
+    Exited(Exit),
 }
 
-/// What the Overlay page copies to troubleshoot an overlay that exited: where the collector is,
-/// how the overlay was started, and why it exited.
+/// Everything the Overlay page shows and copies about one exit, read at once, so its warning, the
+/// troubleshooting report and the note on copying it always describe the same exit.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Report {
+struct Exit {
+    /// Which of this GUI's overlays exited.
+    id: u64,
+    code: Option<i32>,
+    message: Option<String>,
     version: &'static str,
     os: &'static str,
     collector: String,
-    command_line: Vec<String>,
-    code: Option<i32>,
-    message: Option<String>,
+    program: String,
+    args: Vec<String>,
 }
 
 fn settings_path(app: &AppHandle) -> Result<PathBuf, Error> {
@@ -125,7 +130,8 @@ async fn start_overlay(
         ..load_settings(app)?
     };
     settings.validate()?;
-    let overlay = Overlay::start(&launcher::overlay_path()?, &settings, names.as_deref())?;
+    let id = session.started.fetch_add(1, Ordering::Relaxed) + 1;
+    let overlay = Overlay::start(id, &launcher::overlay_path()?, &settings, names.as_deref())?;
     *lock(&session.overlay) = Some(overlay);
     Ok(())
 }
@@ -154,33 +160,17 @@ fn overlay_status(session: State<'_, Session>) -> Result<OverlayStatus, Error> {
         })?;
     Ok(match status {
         None => OverlayStatus::Running,
-        Some(status) => OverlayStatus::Exited {
+        Some(status) => OverlayStatus::Exited(Exit {
+            id: overlay.id(),
             code: status.code(),
             message: overlay.last_message(),
-        },
+            version: env!("CARGO_PKG_VERSION"),
+            os: std::env::consts::OS,
+            collector: overlay.collector().display().to_string(),
+            program: overlay.program().to_owned(),
+            args: overlay.args().to_vec(),
+        }),
     })
-}
-
-/// The troubleshooting report for the overlay this GUI started, once it has exited.
-#[tauri::command]
-fn overlay_report(session: State<'_, Session>) -> Result<Option<Report>, Error> {
-    let mut current = lock(&session.overlay);
-    let Some(overlay) = current.as_mut() else {
-        return Ok(None);
-    };
-    let status = overlay
-        .exit_status()
-        .map_err(|error| Error::OverlayStatus {
-            detail: error.to_string(),
-        })?;
-    Ok(status.map(|status| Report {
-        version: env!("CARGO_PKG_VERSION"),
-        os: std::env::consts::OS,
-        collector: overlay.collector().display().to_string(),
-        command_line: overlay.command_line().to_vec(),
-        code: status.code(),
-        message: overlay.last_message(),
-    }))
 }
 
 /// Puts `text` on the system clipboard. In a live test under niri, the WebView's
@@ -270,7 +260,6 @@ fn main() {
             start_overlay,
             stop_overlay,
             overlay_status,
-            overlay_report,
             copy_text,
             set_overlay_language,
             system_languages,
