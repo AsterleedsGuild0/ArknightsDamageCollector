@@ -336,7 +336,7 @@ impl App {
         let x = span(client.left, client.right, self.options.anchor.0, width);
         let y = span(client.top, client.bottom, self.options.anchor.1, height);
         let covered = if self.wine {
-            Vec::new()
+            Some(Vec::new())
         } else {
             game::covering(
                 hwnd,
@@ -347,6 +347,13 @@ impl App {
                     bottom: y + height,
                 },
             )
+        };
+        let Some(covered) = covered else {
+            // The game window is going away: hide rather than show the panel uncovered, and
+            // build the view again on the next frame.
+            panel.hide();
+            self.rebuild = true;
+            return;
         };
         if let Err(error) = panel.show(view, x, y, &covered) {
             fail(&text::cannot_draw_panel(error));

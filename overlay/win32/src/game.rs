@@ -17,7 +17,7 @@ use windows_sys::{
         UI::WindowsAndMessaging::{
             EnumWindows, GWL_EXSTYLE, GetClassNameW, GetClientRect, GetCursorPos,
             GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-            IsIconic, IsWindow, IsWindowVisible, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+            IsIconic, IsWindow, IsWindowVisible, WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
         },
     },
     core::BOOL,
@@ -120,10 +120,12 @@ pub fn is_on_screen(hwnd: HWND) -> bool {
 
 /// The parts of `area`, in screen pixels, that windows in front of the game cover: normal
 /// windows above it in the Z order that are on screen and not minimized. Click-through windows,
-/// such as overlay panels, are passed over. Other windows are only read: an overlay at normal
-/// integrity cannot stack its panel against the windows of an elevated game, which Windows
-/// refuses with error 5.
-pub fn covering(game: HWND, area: &RECT) -> Vec<RECT> {
+/// layered and transparent to the mouse like overlay panels, are passed over; `WS_EX_TRANSPARENT`
+/// alone does not make a window see-through. `None` when the game is not among the top-level
+/// windows, as while it closes, so the cover cannot be known. Other windows are only read: an
+/// overlay at normal integrity cannot stack its panel against the windows of an elevated game,
+/// which Windows refuses with error 5.
+pub fn covering(game: HWND, area: &RECT) -> Option<Vec<RECT>> {
     let mut front = Front {
         game,
         found: false,
@@ -132,16 +134,18 @@ pub fn covering(game: HWND, area: &RECT) -> Vec<RECT> {
     // SAFETY: The callback only runs during this call, while `front` is alive.
     unsafe { EnumWindows(Some(in_front), (&raw mut front) as LPARAM) };
     if !front.found {
-        return Vec::new();
+        return None;
     }
-    front
+    let click_through = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+    let covered = front
         .windows
         .into_iter()
         .filter_map(|hwnd| {
             // SAFETY: These calls accept any handle and only read; out pointers are valid.
             unsafe {
                 let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-                if style & (WS_EX_TOPMOST | WS_EX_TRANSPARENT) != 0
+                if style & WS_EX_TOPMOST != 0
+                    || style & click_through == click_through
                     || !is_on_screen(hwnd)
                     || IsIconic(hwnd) != 0
                 {
@@ -162,7 +166,8 @@ pub fn covering(game: HWND, area: &RECT) -> Vec<RECT> {
                 (IntersectRect(&mut part, &bounds, area) != 0).then_some(part)
             }
         })
-        .collect()
+        .collect();
+    Some(covered)
 }
 
 /// Top-level windows above `game`, topmost first, as EnumWindows lists them.
