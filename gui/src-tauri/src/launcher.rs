@@ -2,7 +2,7 @@
 //! the overlay runs directly; elsewhere it joins the running game's Wine/Proton session.
 use crate::{
     error::Error,
-    settings::{OverlayConfig, Settings},
+    settings::{LayoutReport, OverlayConfig, Settings},
 };
 use std::{
     io::{self, BufRead, BufReader, BufWriter, Write},
@@ -56,9 +56,14 @@ impl Input {
         self.0.flush()
     }
 
-    pub fn config(&mut self, config: &OverlayConfig) -> io::Result<()> {
-        self.0.write_all(b"config ")?;
-        serde_json::to_writer(&mut self.0, config)?;
+    pub fn update(&mut self, revision: u64, config: &OverlayConfig) -> io::Result<()> {
+        #[derive(serde::Serialize)]
+        struct Update<'a> {
+            revision: u64,
+            config: &'a OverlayConfig,
+        }
+        self.0.write_all(b"update ")?;
+        serde_json::to_writer(&mut self.0, &Update { revision, config })?;
         self.0.write_all(b"\n")?;
         self.0.flush()
     }
@@ -76,7 +81,7 @@ impl Overlay {
         overlay: &Path,
         settings: &Settings,
         operators: Option<&Path>,
-        on_layout: impl Fn(OverlayConfig) + Send + 'static,
+        on_layout: impl Fn(LayoutReport) + Send + 'static,
     ) -> Result<(Self, Input), Error> {
         let mut command = command(overlay, settings, operators)?;
         command

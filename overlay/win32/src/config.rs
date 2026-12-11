@@ -361,18 +361,73 @@ impl Config {
             WidgetId::Curve => &mut w.curve.common,
         }
     }
+}
 
-    /// The `layout` message reporting a widget the user moved or scaled.
-    pub fn layout_message(&self, id: WidgetId) -> String {
-        let common = self.common(id);
-        let mut widget = Map::new();
-        widget.insert("x".into(), round(common.x).into());
-        widget.insert("y".into(), round(common.y).into());
-        widget.insert("scale".into(), round(common.scale).into());
-        let mut layout = Map::new();
-        layout.insert(id.key().into(), Value::Object(widget));
-        format!("layout {}", Value::Object(layout))
+/// A live form save omits placed coordinates the form did not edit.
+#[derive(Debug, PartialEq)]
+pub struct Update {
+    pub revision: u64,
+    config: Config,
+    coordinates: [[bool; 3]; WidgetId::PLACED.len()],
+}
+
+impl Update {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        struct Payload {
+            revision: u64,
+            config: Value,
+        }
+        let Payload { revision, config } =
+            serde_json::from_str(text).map_err(|error| error.to_string())?;
+        if !config.is_object() {
+            return Err("the configuration must be a JSON object".into());
+        }
+        let coordinates = WidgetId::PLACED.map(|id| {
+            let widget = &config["widgets"][id.key()];
+            ["x", "y", "scale"].map(|key| widget.get(key).is_some())
+        });
+        Ok(Self {
+            revision,
+            config: Config::from_value(config)?,
+            coordinates,
+        })
     }
+
+    pub fn apply(mut self, current: &Config) -> Config {
+        for (id, [x, y, scale]) in WidgetId::PLACED.into_iter().zip(self.coordinates) {
+            let previous = current.common(id);
+            let next = self.config.common_mut(id);
+            if !x {
+                next.x = previous.x;
+            }
+            if !y {
+                next.y = previous.y;
+            }
+            if !scale {
+                next.scale = previous.scale;
+            }
+        }
+        self.config
+    }
+}
+
+/// A report carries only the edited coordinates and the last form revision already applied.
+pub fn layout_message(
+    id: WidgetId,
+    revision: u64,
+    changes: impl IntoIterator<Item = (&'static str, f32)>,
+) -> Option<String> {
+    let fields: Map<String, Value> = changes
+        .into_iter()
+        .map(|(key, value)| (key.into(), round(value).into()))
+        .collect();
+    if fields.is_empty() {
+        return None;
+    }
+    let layout = Map::from_iter([(id.key().into(), Value::Object(fields))]);
+    let body = serde_json::json!({"revision": revision, "layout": layout});
+    Some(format!("layout {body}"))
 }
 
 /// Four decimals: a 4K game's pixel is 1/2160 of its height.
@@ -462,13 +517,36 @@ mod tests {
     }
 
     #[test]
-    fn layout_messages_name_the_widget_and_its_place() {
-        let mut config = Config::default();
-        let curve = config.common_mut(WidgetId::Curve);
-        (curve.x, curve.y, curve.scale) = (0.123456, 0.5, 1.25);
+    fn a_layout_report_cannot_restore_an_unedited_coordinate() {
+        let moved = layout_message(WidgetId::Curve, 5, [("x", 0.123456), ("y", 0.5)]);
         assert_eq!(
-            config.layout_message(WidgetId::Curve),
-            r#"layout {"curve":{"scale":1.25,"x":0.1235,"y":0.5}}"#
+            moved.as_deref(),
+            Some(r#"layout {"layout":{"curve":{"x":0.1235,"y":0.5}},"revision":5}"#)
+        );
+        let scaled = layout_message(WidgetId::Curve, 6, [("scale", 1.25)]);
+        assert_eq!(
+            scaled.as_deref(),
+            Some(r#"layout {"layout":{"curve":{"scale":1.25}},"revision":6}"#)
+        );
+        assert_eq!(layout_message(WidgetId::Curve, 7, []), None);
+    }
+
+    #[test]
+    fn a_form_update_retains_a_pending_drag_and_changes_only_the_requested_layout() {
+        let current =
+            Config::parse(r#"{"widgets":{"meter":{"x":0.7,"y":0.4,"scale":1.5,"maxRows":8}}}"#)
+                .unwrap();
+        let saved = Update::parse(
+            r#"{"revision":2,"config":{"widgets":{"meter":{"maxRows":5,"scale":2}}}}"#,
+        )
+        .unwrap()
+        .apply(&current);
+        let meter = saved.common(WidgetId::Meter);
+        assert_eq!((meter.x, meter.y, meter.scale), (0.7, 0.4, 2.0));
+        assert_eq!(saved.widgets.meter.max_rows, 5);
+        assert!(Update::parse(r#"{"revision":2,"config":[]}"#).is_err());
+        assert!(
+            Update::parse(r#"{"revision":2,"config":{"widgets":{"meter":{"x":"left"}}}}"#).is_err()
         );
     }
 }

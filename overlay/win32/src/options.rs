@@ -1,4 +1,7 @@
-use crate::{config::Config, text::Lang};
+use crate::{
+    config::{Config, Update},
+    text::Lang,
+};
 use std::{ffi::OsString, path::PathBuf};
 
 pub const USAGE: &str = "Usage: arknights-damage-overlay [--collector <exe>] [--output-dir <directory>] [--allow-uac]\n\
@@ -22,8 +25,9 @@ pub const USAGE: &str = "Usage: arknights-damage-overlay [--collector <exe>] [--
     be read, operators.json next to this program; without that, operators show their codenames.\n\n\
     Standard input takes commands, one per line: `lang <en|zh-CN>` switches the language,\n\
     `config <json>` replaces the configuration, and `edit on` or `edit off` switches edit mode,\n\
-    in which every enabled widget shows, moves with the mouse and scales with the wheel. Each\n\
-    move or scale is reported on standard output as `layout {\"<widget>\":{\"x\":..,\"y\":..,\"scale\":..}}`.";
+    in which every enabled widget shows, moves with the mouse and scales with the wheel. The\n\
+    GUI uses `update {\"revision\":n,\"config\":{...}}` to preserve omitted placed coordinates.\n\
+    Move and scale reports on standard output are `layout {\"revision\":n,\"layout\":{\"<widget>\":{...}}}`.";
 
 #[derive(Debug)]
 pub struct Options {
@@ -81,6 +85,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
 pub enum Command {
     Lang(Lang),
     Config(Box<Config>),
+    Update(Box<Update>),
     Edit(bool),
 }
 
@@ -92,6 +97,7 @@ pub fn command(line: &str) -> Option<Result<Command, String>> {
     match name {
         "lang" => Lang::from_code(argument).map(|lang| Ok(Command::Lang(lang))),
         "config" => Some(Config::parse(argument).map(|config| Command::Config(Box::new(config)))),
+        "update" => Some(Update::parse(argument).map(|update| Command::Update(Box::new(update)))),
         "edit" => match argument {
             "on" => Some(Ok(Command::Edit(true))),
             "off" => Some(Ok(Command::Edit(false))),

@@ -142,6 +142,7 @@ pub fn main() {
         board: Board::new(keep(&config)),
         sample: Board::sample(),
         config,
+        layout_revision: 0,
         edit: false,
         drag: None,
         painter,
@@ -201,6 +202,7 @@ struct Game {
 struct Drag {
     id: WidgetId,
     offset: (i32, i32),
+    start: (f32, f32),
 }
 
 struct App {
@@ -216,6 +218,7 @@ struct App {
     /// Shown in edit mode while there is no battle to show.
     sample: Board,
     config: Config,
+    layout_revision: u64,
     edit: bool,
     drag: Option<Drag>,
     painter: Painter,
@@ -320,6 +323,11 @@ impl App {
                 self.board.set_keep(keep(&config));
                 self.config = *config;
             }
+            Command::Update(update) => {
+                self.layout_revision = update.revision;
+                self.config = update.apply(&self.config);
+                self.board.set_keep(keep(&self.config));
+            }
             Command::Edit(on) => {
                 self.edit = on;
                 if !on {
@@ -351,21 +359,36 @@ impl App {
             match input {
                 Input::Press(hwnd, offset) if self.edit => {
                     if let Some((id, _)) = find(hwnd) {
-                        self.drag = Some(Drag { id: *id, offset });
+                        let common = self.config.common(*id);
+                        self.drag = Some(Drag {
+                            id: *id,
+                            offset,
+                            start: (common.x, common.y),
+                        });
                     }
                 }
                 Input::Release => {
                     if let Some(drag) = self.drag.take() {
-                        report(&self.config, drag.id);
+                        let common = self.config.common(drag.id);
+                        let changes =
+                            [("x", drag.start.0, common.x), ("y", drag.start.1, common.y)]
+                                .into_iter()
+                                .filter_map(|(key, before, after)| {
+                                    (before != after).then_some((key, after))
+                                });
+                        report(drag.id, self.layout_revision, changes);
                     }
                 }
                 Input::Wheel(hwnd, delta) if self.edit => {
                     if let Some(&(id, _)) = find(hwnd) {
                         let common = self.config.common_mut(id);
-                        common.scale = (common.scale * WHEEL_STEP.powf(delta as f32 / 120.0))
+                        let before = common.scale;
+                        common.scale = (before * WHEEL_STEP.powf(delta as f32 / 120.0))
                             .clamp(config::SCALE.0, config::SCALE.1);
-                        self.rebuild = true;
-                        report(&self.config, id);
+                        if common.scale != before {
+                            self.rebuild = true;
+                            report(id, self.layout_revision, [("scale", common.scale)]);
+                        }
                     }
                 }
                 Input::Press(..) | Input::Wheel(..) => {}
@@ -670,10 +693,12 @@ fn fraction(at: i32, from: i32, to: i32, size: i32) -> f32 {
     (at - from).clamp(0, (length - size).max(0)) as f32 / length as f32
 }
 
-/// Tells the GUI where a widget is now; nothing reads stdout when the overlay runs alone.
-fn report(config: &Config, id: WidgetId) {
-    let mut out = io::stdout().lock();
-    let _ = writeln!(out, "{}", config.layout_message(id)).and_then(|()| out.flush());
+/// Reports only what the gesture changed; nothing reads stdout when the overlay runs alone.
+fn report(id: WidgetId, revision: u64, changes: impl IntoIterator<Item = (&'static str, f32)>) {
+    if let Some(message) = config::layout_message(id, revision, changes) {
+        let mut out = io::stdout().lock();
+        let _ = writeln!(out, "{message}").and_then(|()| out.flush());
+    }
 }
 
 struct Tray(NOTIFYICONDATAW);

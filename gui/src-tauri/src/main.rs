@@ -11,7 +11,7 @@ mod settings;
 use error::Error;
 use launcher::{Input, Overlay};
 use serde::Serialize;
-use settings::{Language, OverlayConfig, Settings};
+use settings::{Language, LayoutOrder, LayoutReport, OverlayConfig, Settings};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -29,8 +29,9 @@ struct Session {
     /// applies this latest value, not the one it was called with, so the last switch wins even
     /// when switches wait behind a slow start in any order.
     language: Mutex<Language>,
-    /// Serializes settings writes. The layout reader never takes `lifecycle`, so Stop can drain it.
-    settings: Mutex<()>,
+    /// Serializes settings writes, layout revisions and GUI notifications. The layout reader
+    /// never takes `lifecycle`, so Stop can drain it.
+    settings: Mutex<LayoutOrder>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -103,8 +104,7 @@ fn load_settings(app: AppHandle) -> Result<Settings, Error> {
     read_settings(&settings_path(&app)?)
 }
 
-/// Saves the form. `base` holds the widget coordinates the form read: one it did not change
-/// keeps the saved value, so a snapshot taken before a move in the game does not undo the move.
+/// Saves the form. Only placed coordinates changed from `base` reach the running overlay.
 #[tauri::command]
 async fn save_settings(
     app: AppHandle,
@@ -115,35 +115,43 @@ async fn save_settings(
     settings.validate()?;
     let path = settings_path(&app)?;
     let mut lifecycle = lock(&session.lifecycle);
-    {
-        let _file = lock(&session.settings);
-        settings.keep_layout(&base, &read_settings(&path)?);
+    let (update, revision) = {
+        let mut order = lock(&session.settings);
+        let (update, edits) = settings.prepare_save(&base, read_settings(&path)?);
         write_settings(&path, &settings)?;
-    }
+        let revision = order.form_saved(&edits);
+        notify_layout(&app, &edits);
+        (update, revision)
+    };
     session
-        .send(&mut lifecycle, |input| input.config(&settings.overlay))
+        .send(&mut lifecycle, |input| input.update(revision, &update))
         .map(drop)
         .map_err(|error| Error::OverlayConfig {
             detail: error.to_string(),
         })
 }
 
-fn record_layout(app: &AppHandle, path: &Path, layout: OverlayConfig) -> Result<(), Error> {
+fn record_layout(app: &AppHandle, path: &Path, report: LayoutReport) -> Result<(), Error> {
     let session = app.state::<Session>();
-    let layout = {
-        let _file = lock(&session.settings);
+    let order = lock(&session.settings);
+    let layout = order.accept(report);
+    if !layout.is_empty() {
         let mut settings = read_settings(path)?;
         let layout = settings.merge_layout(layout);
-        if layout.is_empty() {
-            return Ok(());
+        if !layout.is_empty() {
+            write_settings(path, &settings)?;
+            notify_layout(app, &layout);
         }
-        write_settings(path, &settings)?;
-        layout
-    };
-    if let Err(error) = app.emit("overlay-layout", &layout) {
-        eprintln!("Cannot notify the GUI of the saved layout: {error}");
     }
     Ok(())
+}
+
+fn notify_layout(app: &AppHandle, layout: &OverlayConfig) {
+    if !layout.is_empty()
+        && let Err(error) = app.emit("overlay-layout", layout)
+    {
+        eprintln!("Cannot notify the GUI of the saved layout: {error}");
+    }
 }
 
 /// Starts the overlay with the saved settings, in the language the GUI shows, so that the overlay
@@ -176,9 +184,13 @@ async fn start_overlay(
         .table
         .map(|table| table.path);
     let path = settings_path(&app)?;
-    let settings = Settings {
-        language: *lock(&session.language),
-        ..read_settings(&path)?
+    let (settings, revision) = {
+        let mut order = lock(&session.settings);
+        let settings = Settings {
+            language: *lock(&session.language),
+            ..read_settings(&path)?
+        };
+        (settings, order.start())
     };
     settings.validate()?;
     let (overlay, mut input) = Overlay::start(
@@ -193,7 +205,7 @@ async fn start_overlay(
             }
         },
     )?;
-    if let Err(error) = input.config(&settings.overlay) {
+    if let Err(error) = input.update(revision, &settings.overlay) {
         overlay.stop()?;
         return Err(Error::start(error));
     }

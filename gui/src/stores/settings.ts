@@ -41,9 +41,14 @@ export const useSettingsStore = defineStore('settings', () => {
     if (!saved.value || !draft.value) return;
     for (const id of positionedIds) {
       const coords = layout[id];
-      if (coords) {
-        Object.assign(saved.value.overlay.widgets[id], coords);
-        Object.assign(draft.value.overlay.widgets[id], coords);
+      if (!coords) continue;
+      const current = saved.value.overlay.widgets[id];
+      const form = draft.value.overlay.widgets[id];
+      for (const key of ['x', 'y', 'scale'] as const) {
+        const next = coords[key];
+        if (next === undefined) continue;
+        if (form[key] === current[key]) form[key] = next;
+        current[key] = next;
       }
     }
     layoutFailure.value = null;
@@ -73,13 +78,13 @@ export const useSettingsStore = defineStore('settings', () => {
         base[id] = { x, y, scale };
       }
       await saveSettings(sent, base);
-      // Moves made in the game since the form read the settings stay: each one is reported,
-      // and those reported while the save ran are in `saved` already.
-      const moved = saved.value.overlay.widgets;
-      for (const id of positionedIds)
-        for (const key of ['x', 'y', 'scale'] as const)
-          if (sent.overlay.widgets[id][key] === base[id]?.[key])
-            sent.overlay.widgets[id][key] = moved[id][key];
+      // Layout comes only from the ordered overlay-layout events, even for form edits.
+      // Replacing the save snapshot must not discard events delivered while it was in flight.
+      const current = saved.value.overlay.widgets;
+      for (const id of positionedIds) {
+        const { x, y, scale } = current[id];
+        Object.assign(sent.overlay.widgets[id], { x, y, scale });
+      }
       saved.value = sent;
       failure.value = null;
       return true;
