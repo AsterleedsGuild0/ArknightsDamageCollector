@@ -217,6 +217,7 @@ static NSDictionary *snapshot(void) {
     memcpy(&frame, tick, 4); memcpy(&fixed_time, tick + 4, 8);
     uint32_t state = u32(controller + 552);
     uint32_t side = u32(controller + 24);
+    require(side <= 1, @"invalid player side");
     require(state <= 3 && fixed_time >= 0 && fixed_time < 259200LL * (1LL << 32), @"invalid battle clock or state");
     ResourceList list = read_list(rows, 128);
     uint64_t entries[256] = {0}, current_entries[256] = {0};
@@ -295,6 +296,12 @@ static BOOL known_metadata(NSString *app) {
     return !strcmp(hex, "bb5be8ee6fe7ad3621b17cc5ef990da3c3551c13e7a83af2af6c5125c1dea486");
 }
 
+static int collector_lock(int fd) {
+    if (fd < 0) return 74;
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0) return 0;
+    return errno == EWOULDBLOCK || errno == EAGAIN ? 75 : 74;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc < 3 || argc > 5) return 64;
@@ -324,10 +331,11 @@ int main(int argc, char **argv) {
         if (![[NSFileManager defaultManager] createDirectoryAtPath:lockDirectory withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0700} error:nil]) return 74;
         NSString *lockPath = [lockDirectory stringByAppendingPathComponent:@"collector.lock"];
         int lockFD = open(lockPath.fileSystemRepresentation, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (lockFD < 0 || flock(lockFD, LOCK_EX | LOCK_NB) != 0) { if (lockFD >= 0) close(lockFD); return 75; }
+        int lockStatus = collector_lock(lockFD);
+        if (lockStatus != 0) { if (lockFD >= 0) close(lockFD); return lockStatus; }
         read_port_fn fn = (read_port_fn)dlsym(RTLD_DEFAULT, "task_read_for_pid");
         int rc = fn ? fn(mach_task_self(), pid, &target_port) : -1;
-        if (rc && task_for_pid(mach_task_self(), pid, &target_port) != KERN_SUCCESS) { close(lockFD); return 66; }
+        if (rc != KERN_SUCCESS) { close(lockFD); return 66; }
         if (!same_process(pid, copy_executable, &current) || before.pbi_start_tvsec != current.pbi_start_tvsec ||
             before.pbi_start_tvusec != current.pbi_start_tvusec) { mach_port_deallocate(mach_task_self(), target_port); close(lockFD); return 65; }
         module_base = unity_base(target_port);
@@ -344,7 +352,7 @@ int main(int argc, char **argv) {
                 }
                 result[@"observed_epoch"] = @([NSDate date].timeIntervalSince1970);
                 NSData *json = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingSortedKeys error:nil];
-                if (!json || fwrite(json.bytes, 1, json.length, stdout) != json.length || putchar('\n') == EOF) break;
+                if (!json || fwrite(json.bytes, 1, json.length, stdout) != json.length || putchar('\n') == EOF || ferror(stdout)) break;
             }
             if (samples == 0 || i + 1 < samples) usleep(interval * 1000);
         }

@@ -28,6 +28,9 @@ struct Sample: Codable {
     var observed_epoch: Double
     var board: OverlayPlacement? = nil
     var battle_active: Bool? = nil
+    var positive: Bool {
+        operators?.values.contains { $0.total > 0 || ($0.healing ?? 0) > 0 } == true
+    }
     var isValid: Bool {
         guard status == "live", let frame = frame, frame >= 0,
               let seconds = game_seconds, seconds.isFinite, seconds >= 0,
@@ -75,74 +78,96 @@ final class DamageHistory {
     private var previous: Sample?
     private var nextNumber = 1
     private var recent: [Sample] = []
-    private var settlementNumber: Int?
+    // An emptied table can still receive a settlement for this identity.
+    private var pendingNumber: Int?
+    private var preparation: Sample?
+    private(set) var waitingForBattle = false
     private var awaitingCounters = false
     var display: DamageRound? { awaitingCounters ? nil : (current ?? completed.last) }
 
-    func beginBattle() {
-        finish(); previous = nil; settlementNumber = nil; awaitingCounters = true
+    private func reset(_ sample: Sample, since old: Sample) -> Bool {
+        sample.battle_token != old.battle_token || sample.frame! < old.frame! || sample.game_seconds! < old.game_seconds!
     }
 
     @discardableResult func observe(_ sample: Sample) -> Bool {
         if sample.status == "waiting" {
-            finish()
-            previous = nil
-            settlementNumber = nil
+            disconnect()
+            waitingForBattle = true
             return false
         }
         guard sample.isValid else { return false }
-        var value = sample
+        let hasCounters = sample.positive
+        if sample.battle_active == false && sample.ended != 1 {
+            if let number = current?.number { pendingNumber = number }
+            finish()
+            preparation = sample
+            waitingForBattle = true
+            return false
+        }
+        if sample.battle_active == true && sample.ended != 1 && waitingForBattle {
+            // The active flag can change before the clock and counters reset.
+            if let prep = preparation, hasCounters, !reset(sample, since: prep) {
+                // An empty preparation table can also be followed by the prior
+                // round's last positive snapshot before the clock restarts.
+                let prior = completed.last?.last
+                if prep.operators == sample.operators { return false }
+                if let prior = prior, !reset(sample, since: prior),
+                   prior.operators == sample.operators { return false }
+            }
+            finish()
+            previous = nil; pendingNumber = nil; awaitingCounters = true
+        }
+        waitingForBattle = false
+        preparation = nil
         if let old = previous {
-            if old.battle_token == sample.battle_token && old.frame == sample.frame &&
-                old.game_seconds == sample.game_seconds && old.operators == sample.operators && old.ended == sample.ended { return false }
-            if old.battle_token != sample.battle_token || sample.frame! < old.frame! || sample.game_seconds! < old.game_seconds! {
+            if reset(sample, since: old) {
                 finish()
-                settlementNumber = nil
+                pendingNumber = nil
+            } else if old.frame == sample.frame && old.game_seconds == sample.game_seconds &&
+                        old.operators == sample.operators && old.ended == sample.ended {
+                // Placement is optional and can disappear independently of the counters.
+                current?.last.board = sample.board
+                return false
             }
         }
         previous = sample
-        let settled = completed.last.flatMap { $0.number == settlementNumber ? $0 : nil }
-        let oldRound = current ?? settled
-        var carried = false
-        if sample.operators!.isEmpty, sample.ended == 1, let old = oldRound {
-            value.operators = old.last.operators
-            carried = true
+        let pending = completed.last.flatMap { $0.number == pendingNumber ? $0 : nil }
+        var value = sample
+        let carried = sample.operators!.isEmpty && sample.ended == 1
+        if carried {
+            guard let last = current ?? pending, last.last.ended != 1 else { return false }
+            value.operators = last.last.operators
         }
-        let positive = value.operators!.values.contains { $0.total > 0 || ($0.healing ?? 0) > 0 }
-        if !positive {
-            // A cleared table must never overwrite the last observed totals.
-            if current != nil { finish() }
-            settlementNumber = nil
+        if let pending = pending, sample.ended == 1 {
+            // Settlement is authoritative, including corrections to a lower value.
+            completed[completed.count - 1] = DamageRound(number: pending.number, last: value,
+                completed: true, countersCarriedForward: carried)
+            return true
+        }
+        if pending?.last.ended == 1 { return false }
+        let measuredSettlement = sample.ended == 1 && current != nil && !sample.operators!.isEmpty
+        if !hasCounters && !carried && !measuredSettlement {
+            if let number = current?.number { pendingNumber = number; finish() }
             return false
         }
-        if let old = oldRound?.last {
-            for (key, value) in old.operators! {
-                if sample.operators![key].map({ !$0.contains(value) }) ?? true {
-                    if carried { break }
-                    finish(); settlementNumber = nil; break
-                }
+        pendingNumber = nil
+        if let old = current?.last, sample.ended != 1 {
+            for (key, damage) in old.operators! {
+                if sample.operators![key]?.contains(damage) != true { finish(); break }
             }
-        }
-        if let settled = settled, settlementNumber == settled.number {
-            // A later settlement snapshot corrects the same round. A stale
-            // non-ended snapshot cannot reopen an already settled round.
-            guard sample.ended == 1 else { return false }
-            if carried && !settled.countersCarriedForward { return false }
-            completed[completed.count-1].last = value
-            completed[completed.count-1].countersCarriedForward = carried
-            return true
         }
         if current == nil {
             current = DamageRound(number: nextNumber, last: value, completed: false, countersCarriedForward: carried)
             nextNumber += 1; recent.removeAll(); boundary = false; awaitingCounters = false
         } else { current!.last = value; current!.countersCarriedForward = carried }
+        if let last = recent.last, sample.game_seconds! - last.game_seconds! > 5 { recent.removeAll() }
         recent.append(value)
         // Keep the nearest observation at or before the five-second boundary, as on Windows.
         while recent.count > 2 && recent[1].game_seconds! <= sample.game_seconds! - 5 { recent.removeFirst() }
         if recent.count > 64 { recent.removeFirst(recent.count - 64) }
         if sample.ended == 1 {
             let number = current!.number
-            finish(); settlementNumber = number
+            finish(); pendingNumber = number
         }
         return true
     }
@@ -155,7 +180,9 @@ final class DamageHistory {
         current = nil; recent.removeAll(); boundary = true
     }
 
-    func disconnect() { finish(); previous = nil; settlementNumber = nil }
+    func disconnect() {
+        finish(); previous = nil; pendingNumber = nil; preparation = nil; waitingForBattle = false
+    }
     func suspendRecent() { recent.removeAll() }
     func averageDPS(for id: String) -> Double {
         guard let s = display?.last, let damage = s.operators?[id], let seconds = s.game_seconds, seconds > 0 else { return 0 }

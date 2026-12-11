@@ -202,7 +202,7 @@ final class DPSApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTa
                         let chunk = pipe.fileHandleForReading.availableData
                         if chunk.isEmpty { break }
                         pending.append(chunk)
-                        try checked(pending.count <= 256*1024, "Collector frame exceeds bound")
+                        try checked(pending.count <= 256*1024, .frameSize)
                         while let newline = pending.firstIndex(of: 10) {
                             let line = pending.prefix(upTo: newline); pending.removeSubrange(...newline)
                             let sample = try JSONDecoder().decode(Sample.self, from: line)
@@ -221,7 +221,7 @@ final class DPSApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTa
                             }
                         }
                     }
-                    try checked(pending.isEmpty, "Collector stopped with a truncated frame")
+                    try checked(pending.isEmpty, .truncated)
                 } catch {
                     failure = error.localizedDescription
                     if process.isRunning { process.terminate() }
@@ -235,9 +235,9 @@ final class DPSApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTa
                     self.failures += 1; self.retryAfter = Date().addingTimeInterval(3)
                     if let failure = failure {
                         self.blockedPID = pid; self.status.stringValue = "采集已停止：\(failure)"
-                    } else if [65, 66, 75].contains(code) {
+                    } else if let diagnostic = LiveDiagnostic.readerExit(code) {
                         self.blockedPID = pid
-                        self.status.stringValue = code == 75 ? "已有另一个采集器正在运行" : code == 66 ? "现有采集器无法读取此客户端，已停止连接。" : "客户端校验失败，已停止采集"
+                        self.status.stringValue = diagnostic.message(chinese: true)
                     } else if code == 67 {
                         self.status.stringValue = "游戏启动中；若出现系统资源访问提示，请完成确认。"
                     } else if code != 0 && self.failures >= 3 {
@@ -253,12 +253,17 @@ final class DPSApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTa
         let now = ProcessInfo.processInfo.systemUptime
         sourceStatus = sample.status; lastReceived = now
         if sample.status == "live" {
-            try checked(sample.isValid, "Invalid live damage frame")
+            try checked(sample.isValid, .invalidFrame)
+            let changed = history.observe(sample)
+            if history.waitingForBattle {
+                sourceStatus = "waiting"; lastSample = nil; lastAdvance = nil
+                refreshHealth(); redraw()
+                return nil
+            }
             if lastSample?.battle_token != sample.battle_token || lastSample?.frame != sample.frame || lastSample?.game_seconds != sample.game_seconds {
                 lastAdvance = now
             }
             lastSample = sample
-            let changed = history.observe(sample)
             refreshHealth(); redraw()
             return changed ? history.display : nil
         }

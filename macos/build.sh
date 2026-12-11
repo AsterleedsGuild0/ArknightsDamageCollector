@@ -33,7 +33,7 @@ shutil.copy2(reader,resources/'Payload/DamageCollector')
 PY
 /bin/cp "$BUILD_ROOT/operator-names.json" "$BUILD_ROOT/THIRD-PARTY-NOTICES.txt" "$APP/Contents/Resources/"
 /usr/bin/xcrun swiftc -O -swift-version 5 -target arm64-apple-macos13 -framework AppKit -framework CryptoKit \
-  "$BUILD_ROOT/DamageModel.swift" "$BUILD_ROOT/CaptureRecorder.swift" "$BUILD_ROOT/InstanceLock.swift" \
+  "$BUILD_ROOT/LiveDiagnostic.swift" "$BUILD_ROOT/DamageModel.swift" "$BUILD_ROOT/CaptureRecorder.swift" "$BUILD_ROOT/InstanceLock.swift" \
   "$BUILD_ROOT/RuntimeSupport.swift" "$BUILD_ROOT/DPSApp.swift" "$BUILD_ROOT/LiveTests.swift" "$BUILD_ROOT/main.swift" \
   -o "$APP/Contents/MacOS/ArknightsDPS"
 cat > "$APP/Contents/Info.plist" <<'PLIST'

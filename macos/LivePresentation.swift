@@ -2,7 +2,7 @@ import Foundation
 
 struct LiveRow: Codable {
     let id: String
-    let name: String
+    var name: String
     let total: Double
     let averageDps: Double?
     var recentDps: Double?
@@ -19,6 +19,7 @@ struct LiveRow: Codable {
 struct LivePresentation: Codable {
     var phase = "starting"
     var detail: String?
+    var diagnostic: LiveDiagnostic?
     var revision = 0
     var observedAt: Double?
     var gameSeconds: Double?
@@ -77,14 +78,17 @@ final class LiveNames {
     }
 
     func name(_ id: String) -> String {
-        if let pair = resolved[id] { return language == "en" ? pair.en : pair.zh }
-        return fallback[id] ?? id
+        let name = resolved[id].map { language == "en" ? $0.en : $0.zh } ?? fallback[id] ?? id
+        // Bound the final label (including profession) and JSON escaping overhead.
+        guard !name.isEmpty, name.utf8.count <= 1024,
+              !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return id }
+        return name
     }
 }
 
-func livePresentation(history: DamageHistory, phase: String, detail: String?, revision: Int,
+func livePresentation(history: DamageHistory, phase: String, detail: String?, diagnostic: LiveDiagnostic? = nil, revision: Int,
                       observedAt: Double?, names: LiveNames) -> LivePresentation {
-    var value = LivePresentation(phase: phase, detail: detail, revision: revision, observedAt: observedAt)
+    var value = LivePresentation(phase: phase, detail: detail, diagnostic: diagnostic, revision: revision, observedAt: observedAt)
     guard let round = history.display, let operators = round.last.operators,
           let seconds = round.last.game_seconds else { return value }
     let total = operators.values.reduce(0) { $0 + $1.total }
@@ -151,8 +155,18 @@ final class LiveWriter {
     private var closed = false
     var failed: (() -> Void)?
 
+    static func encodedFrame(_ value: LivePresentation) throws -> Data? {
+        let encoder = JSONEncoder()
+        let data = try encoder.encode(value)
+        if data.count < 256 * 1024 { return data }
+        var compact = value
+        for index in compact.rows.indices { compact.rows[index].name = compact.rows[index].id }
+        let fallback = try encoder.encode(compact)
+        return fallback.count < 256 * 1024 ? fallback : nil
+    }
+
     func send(_ value: LivePresentation) {
-        guard var data = try? JSONEncoder().encode(value), data.count < 256 * 1024 else { return }
+        guard var data = try? Self.encodedFrame(value) else { return }
         data.append(10)
         condition.lock()
         guard !closed else { condition.unlock(); return }

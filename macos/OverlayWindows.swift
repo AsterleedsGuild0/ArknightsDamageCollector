@@ -152,7 +152,9 @@ final class NativeOverlay {
                 case "curve": picture = overlayCurve(source, widget: widget, chinese: chinese)
                 default:
                     let status = examples ? overlayLabel("preview", chinese: chinese) :
-                        overlayLabel(history.latest.phase, chinese: chinese) + (history.latest.detail.map { " · " + $0 } ?? "")
+                        [overlayLabel(history.latest.phase, chinese: chinese),
+                         history.latest.diagnostic?.message(chinese: chinese),
+                         history.latest.detail].compactMap { $0 }.joined(separator: " · ")
                     picture = overlayStatus(status, widget: widget, phase: examples ? "live" : history.latest.phase)
                 }
                 window.canvas.picture = picture

@@ -343,7 +343,7 @@ func overlayCurve(_ history: OverlayHistory, widget: OverlayWidget, chinese: Boo
     let legendName = OverlayTextStyle(widget.object("axis"), scale: scale)
     let plotWidth = max(1, widget.number("width") * scale), plotHeight = max(1, widget.number("height") * scale)
     let window = max(1, widget.number("windowSeconds"))
-    let metric = widget.text("metric")
+    var metric = widget.text("metric")
     let totalMode = widget.text("series") == "total"
     let requestedDual = widget.flag("dualAxis")
     let rawPalette = (widget.values["palette"] as? [String]).flatMap { $0.isEmpty ? nil : $0 } ?? ["#49CFF5"]
@@ -366,9 +366,11 @@ func overlayCurve(_ history: OverlayHistory, widget: OverlayWidget, chinese: Boo
                                                    limit: totalMode ? 1 : 2)
         start = dpsSeries.isEmpty ? hpsStart : (hpsSeries.isEmpty ? dpsStart : min(dpsStart, hpsStart))
         let hasRightValues = hpsSeries.contains { $0.points.contains { $0.1 != nil } }
-        dualAxis = !dpsSeries.isEmpty && hasRightValues
+        let hasLeftValues = dpsSeries.contains { $0.points.contains { $0.1 != nil } }
+        dualAxis = hasLeftValues && hasRightValues
+        metric = !hasLeftValues && hasRightValues ? "hps" : "dps"
 
-        for (idx, line) in dpsSeries.enumerated() {
+        for (idx, line) in dpsSeries.enumerated() where hasLeftValues || !hasRightValues {
             let color = totalMode ? dpsAccent : palette[idx % palette.count]
             let label = totalMode ? "DPS" : line.name
             entries.append(CurveEntry(

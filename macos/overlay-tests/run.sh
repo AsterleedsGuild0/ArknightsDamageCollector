@@ -5,7 +5,7 @@ OVERLAY_TEST_ROOT="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/adc-overlay-tests.XXXXX
 trap '/bin/rm -rf "$OVERLAY_TEST_ROOT"' EXIT
 bun "$MACOS_ROOT/overlay-defaults.ts" > "$OVERLAY_TEST_ROOT/defaults.json"
 /usr/bin/xcrun swiftc -swift-version 5 -target arm64-apple-macos13 -framework AppKit -framework CryptoKit \
-  "$MACOS_ROOT/RuntimeSupport.swift" "$MACOS_ROOT/DamageModel.swift" "$MACOS_ROOT/LivePresentation.swift" \
+  "$MACOS_ROOT/RuntimeSupport.swift" "$MACOS_ROOT/LiveDiagnostic.swift" "$MACOS_ROOT/DamageModel.swift" "$MACOS_ROOT/LivePresentation.swift" \
   "$MACOS_ROOT/OverlayConfiguration.swift" "$MACOS_ROOT/OverlayModel.swift" "$MACOS_ROOT/OverlayDrawing.swift" \
   "$MACOS_ROOT/OverlayCamera.swift" "$MACOS_ROOT/overlay-tests/main.swift" -o "$OVERLAY_TEST_ROOT/tests"
 "$OVERLAY_TEST_ROOT/tests" "$OVERLAY_TEST_ROOT/defaults.json"

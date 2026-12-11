@@ -38,6 +38,27 @@ func runLiveTests() throws {
     try expect(carried.display?.last.frame == 12, "An empty teardown cannot replace confirmed settlement")
     carried.observe(sample(1, 0.1, -1)); carried.observe(sample(2, 0.2, 10))
     try expect(carried.current?.number == 2 && carried.current?.last.operators?["char_example"]?.total == 10, "No counters cross a round reset")
+    let clearing = DamageHistory()
+    clearing.observe(sample(10, 1, 100))
+    clearing.observe(sample(11, 1.1, -1))
+    clearing.observe(sample(12, 1.2, -1, ended: 1))
+    try expect(clearing.completed.count == 1 && clearing.display?.countersCarriedForward == true &&
+               clearing.display?.last.operators?["char_example"]?.total == 100, "An intermediate empty table still settles the same round")
+    clearing.observe(sample(13, 1.3, 95, ended: 1))
+    try expect(clearing.completed.count == 1 && clearing.display?.countersCarriedForward == false &&
+               clearing.display?.last.operators?["char_example"]?.total == 95, "Lower authoritative totals correct the carried round")
+    clearing.observe(sample(14, 1.4, 10))
+    try expect(clearing.current == nil && clearing.completed.count == 1, "A lower stale active row cannot reopen settlement")
+    let transition = DamageHistory()
+    var active = sample(100, 20, 150); active.battle_active = true
+    transition.observe(active)
+    var prep = sample(101, 20.1, -1); prep.battle_active = false
+    transition.observe(prep)
+    active.frame = 102; active.game_seconds = 20.2
+    try expect(!transition.observe(active) && transition.completed.count == 1 && transition.current == nil,
+               "The old positive table cannot become a new round after empty preparation")
+    active.frame = 1; active.game_seconds = 0.5
+    try expect(transition.observe(active) && transition.current?.number == 2, "Clock reset releases the pending transition")
     let gap = DamageHistory()
     gap.observe(sample(1, 1, 100)); gap.observe(sample(100, 20, 1000))
     try expect(gap.recentDPS(for: "char_example") == nil, "Long sampling gaps do not pretend to be five-second DPS")

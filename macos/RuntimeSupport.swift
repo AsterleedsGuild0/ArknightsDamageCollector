@@ -43,17 +43,17 @@ struct ExistingRuntime {
             from: Data(contentsOf: resources.appendingPathComponent("existing-runtime.json")))
         let game = supportRoot.appendingPathComponent("Game/ArknightsDamage.app")
         let collector = resources.appendingPathComponent("Payload/DamageCollector")
-        try checked(FileManager.default.fileExists(atPath: game.path), "未找到已验证的游戏副本；本版本不会创建或修改客户端。")
+        try checked(FileManager.default.fileExists(atPath: game.path), .missingClient)
         try checked(game.resolvingSymlinksInPath().standardizedFileURL == game.standardizedFileURL,
-                    "游戏副本路径发生变化，已停止启动。")
+                    .clientPath)
         let plist = try PropertyListSerialization.propertyList(from: Data(contentsOf: game.appendingPathComponent("Info.plist")), format: nil) as? [String: Any]
         try checked(manifest.clientIdentifier == clientIdentifier && plist?["CFBundleIdentifier"] as? String == clientIdentifier,
-                    "游戏副本标识不匹配。")
+                    .clientIdentifier)
         try checked(plist?["CFBundleShortVersionString"] as? String == manifest.clientVersion,
-                    "游戏副本版本已变化，需要重新验证兼容性。")
+                    .clientVersion)
         try checked(try hashFile(game.appendingPathComponent("Arknights")) == manifest.launcherSHA256,
-                    "游戏副本已变化，已停止启动。")
-        try checked(try hashFile(collector) == manifest.collectorSHA256, "采集器文件校验失败。")
+                    .clientChanged)
+        try checked(try hashFile(collector) == manifest.collectorSHA256, .collectorChanged)
         for url in [game, collector] {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
@@ -62,7 +62,7 @@ struct ExistingRuntime {
             process.standardOutput = FileHandle.nullDevice
             process.standardError = FileHandle.nullDevice
             try process.run(); process.waitUntilExit()
-            try checked(process.terminationStatus == 0, "现有组件签名校验失败；未修改任何客户端文件。")
+            try checked(process.terminationStatus == 0, .signature)
         }
         return ExistingRuntime(gameURL: game, collectorURL: collector)
     }

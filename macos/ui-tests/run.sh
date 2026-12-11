@@ -7,7 +7,7 @@ trap '/bin/rm -rf "$TEST_OUTPUT"' EXIT
 
 /usr/bin/xcrun swiftc -O -swift-version 5 -target arm64-apple-macos13 \
     -framework AppKit \
-    "$SOURCE_ROOT/DamageModel.swift" \
+    "$SOURCE_ROOT/LiveDiagnostic.swift" "$SOURCE_ROOT/DamageModel.swift" \
     "$SOURCE_ROOT/CaptureRecorder.swift" \
     "$SOURCE_ROOT/DPSApp.swift" \
     "$TEST_ROOT/TestSupport.swift" \

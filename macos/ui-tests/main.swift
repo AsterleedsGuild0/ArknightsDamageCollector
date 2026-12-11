@@ -72,6 +72,10 @@ do {
     let sample = Sample(status: "live", reason: nil, layout: "macos-copy-ios-2.8.01", battle_token: "test",
                         frame: 10, game_seconds: 2, ended: 0,
                         operators: ["char_example": Damage(physical: 200, arts: 0, true_damage: 0, elemental: 0)], observed_epoch: 1)
+    var prep = sample; prep.battle_active = false
+    let ignored = try app.accept(prep)
+    try checked(ignored == nil && app.history.current == nil && app.sourceStatus == "waiting",
+                "Preparation rows must not start a round in the fallback UI")
     try app.accept(sample)
     try checked(app.totals.stringValue.contains("200.00") && app.totals.stringValue.contains("100.00"), "Real-time rendering uses cumulative damage and game-time DPS")
     try checked(app.sortedIDs == ["char_example"], "Live rows are displayed")
@@ -82,7 +86,7 @@ do {
     next.operators?["char_example"]?.physical = 50
     try app.accept(next)
     try checked(app.totals.stringValue.contains("第 2 组") && app.totals.stringValue.contains("50.00"), "Next round does not add the previous round")
-    print("UI controls: 21 assertions passed; no game client or memory reader used")
+    print("UI controls: 22 assertions passed; no game client or memory reader used")
 } catch {
     fputs("UI control test failed: \(error.localizedDescription)\n", stderr)
     exit(1)

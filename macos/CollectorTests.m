@@ -48,6 +48,15 @@ static BOOL rejected(void) {
 
 int main(void) {
     @autoreleasepool {
+        expect(collector_lock(-1) == 74, "Open failure is not a second collector");
+        char path[] = "/tmp/adc-lock-test.XXXXXX";
+        int first = mkstemp(path), second = open(path, O_RDWR);
+        unlink(path);
+        expect(collector_lock(first) == 0 && collector_lock(second) == 75, "Only contention reports a busy collector");
+        close(first);
+        expect(collector_lock(second) == 0, "The next instance can lock after release");
+        close(second);
+        expect(collector_lock(second) == 74, "Other lock errors report file access failure");
         target_port = mach_task_self();
         uint64_t controller = object("BattleController", "Torappu.Battle", 800), klass = ptr(controller);
         uint64_t parent = type("SingletonMonoBehaviour`1", "Torappu"), singleton = area(8), clock = area(64);
@@ -76,6 +85,8 @@ int main(void) {
             expect(CFGetTypeID((__bridge CFTypeRef)active) == CFBooleanGetTypeID() && [active boolValue] == (side == 1),
                    "Preparation and battle flags serialize as JSON booleans for the Swift decoder");
         }
+        word(controller+24, 2);
+        expect(rejected(), "Unknown player side cannot start a preparation boundary");
         word(controller+24, 0);
         expect([counters[@"physical"] doubleValue] == (double)slots[1] && [counters[@"arts"] doubleValue] == 200 &&
                [counters[@"true_damage"] doubleValue] == 30 && [counters[@"elemental"] doubleValue] == 40 &&

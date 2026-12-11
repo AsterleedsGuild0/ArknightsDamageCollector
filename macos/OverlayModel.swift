@@ -18,6 +18,7 @@ final class OverlayHistory {
     private var endedAt: Double?
 
     func observe(_ value: LivePresentation, now: Double) {
+        let observedRows = value.rows
         var value = value
         let changedRound = value.round != latest.round
         let clockReset = (value.gameSeconds ?? 0) < (latest.gameSeconds ?? 0)
@@ -35,13 +36,15 @@ final class OverlayHistory {
             if value.recentDps == nil { value.recentDps = latest.recentDps }
             if value.recentHps == nil { value.recentHps = latest.recentHps }
         }
+        if value.phase == "live" || value.groupState == "ended", let seconds = value.gameSeconds {
+            // Only the meter retains rates. Settlement corrects the cumulative endpoint.
+            if points.last?.seconds == seconds { points.removeLast() }
+            points.append(OverlayPoint(seconds: seconds, rows: observedRows))
+            points.removeAll { $0.seconds < seconds - 605 }
+            if points.count > 1300 { points.removeFirst(points.count - 1300) }
+        }
         if value.phase == "live" {
             endedAt = nil
-            if let seconds = value.gameSeconds, seconds != points.last?.seconds {
-                points.append(OverlayPoint(seconds: seconds, rows: value.rows))
-                points.removeAll { $0.seconds < seconds - 605 }
-                if points.count > 1300 { points.removeFirst(points.count - 1300) }
-            }
         } else if ["waitingBattle", "waitingDamage", "ended"].contains(value.phase),
                   !value.rows.isEmpty, endedAt == nil {
             endedAt = now

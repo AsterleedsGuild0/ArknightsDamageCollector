@@ -25,11 +25,11 @@ final class CaptureRecorder {
 
     func append(_ round: DamageRound) throws {
         let sample = round.last
-        try checked(sample.isValid, "Cannot record an invalid frame")
+        try checked(sample.isValid, .invalidFrame)
         if output == nil {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-            try checked(fd >= 0, "Cannot create capture file (\(errno))")
+            guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
             output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         }
         let entry = CaptureEntry(schema_version: sample.operators!.values.contains { $0.healing != nil } ? 2 : 1,

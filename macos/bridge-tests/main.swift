@@ -116,6 +116,11 @@ do {
     now = 29; try session.accept(preparation)
     try expect(states.last?.phase == "waitingBattle" && states.last?.totalHealing != 2000,
                "Preparation counters never become a live battle")
+    var premature = preparation; premature.battle_active = true
+    premature.frame = 121; premature.game_seconds = 4.1
+    let phantom = try session.accept(premature)
+    try expect(phantom == nil && states.last?.phase == "waitingBattle" && states.last?.totalHealing != 2000,
+               "A premature active flag cannot create a battle from preparation counters")
     var nextBattle = healingSample(0, 0, 0); nextBattle.battle_active = true; nextBattle.operators = [:]
     now = 30; try session.accept(nextBattle)
     try expect(states.last?.rows.isEmpty == true && states.last?.total == nil,
@@ -125,6 +130,18 @@ do {
     now = 31; try session.accept(nextBattle)
     try expect(states.last?.total == 100 && states.last?.totalHealing == 50,
                "The new battle starts from its own observed counters")
+    nextBattle.board = OverlayPlacement(level: "level", width: 2, height: 2, units: [])
+    let moved = try session.accept(nextBattle)
+    try expect(moved == nil && states.last?.board != nil, "A board-only update publishes without recording duplicate counters")
+    nextBattle.board = nil
+    let removed = try session.accept(nextBattle)
+    try expect(removed == nil && states.last?.board == nil, "A missing placement clears a same-tick board")
+    var afterGap = nextBattle; afterGap.frame = 600; afterGap.game_seconds = 20
+    try session.accept(afterGap)
+    try expect(states.last?.recentDps == nil && states.last?.recentHps == nil, "Long gaps invalidate both rates")
+    afterGap.frame = 630; afterGap.game_seconds = 21
+    try session.accept(afterGap)
+    try expect(states.last?.recentDps == 0 && states.last?.recentHps == 0, "Continuous sampling restores both rates")
     let beforePauseCount = states.count
     session.pause()
     try expect(states.count == beforePauseCount + 1, "Pause emits once without duplicating snapshots")
@@ -138,5 +155,30 @@ do {
     disambiguated.language = "en"
     try expect(disambiguated.name("char_002_amiya") == "Amiya (Caster)" && disambiguated.name("char_1001_amiya2") == "Amiya (Guard)" && disambiguated.name("char_143_ghost") == "Specter",
                "Shared English names include class labels to match Windows")
+    let oversized = String(repeating: "中", count: 342)
+    let nearLimit = String(repeating: "a", count: 1022)
+    try JSONSerialization.data(withJSONObject: ["chars": [
+        "char_first": ["name": oversized, "name_en": nearLimit, "profession": "MEDIC"],
+        "char_second": ["name": oversized, "profession": "WARRIOR"]
+    ]]).write(to: tableFile)
+    let bounded = LiveNames(resources: directory, tableURL: tableFile, language: "zh-CN")
+    try expect(bounded.name("char_first") == "char_first", "Oversized UTF-8 names fall back to IDs")
+    bounded.language = "en"
+    try expect(bounded.name("char_first") == "char_first", "The limit includes profession suffixes")
+    var large = states.last!
+    var row = large.rows[0]; row.name = String(repeating: "\\", count: 512)
+    large.rows = Array(repeating: row, count: 128)
+    let compact = try LiveWriter.encodedFrame(large)
+    try expect(compact != nil && compact!.count < 256 * 1024, "Escaped display names cannot drop the entire feed")
+    let timer = Timer(timeInterval: 1, repeats: true) { _ in }
+    session.timer = timer; session.preparing = true; session.resume()
+    try expect(timer.isValid && session.timer === timer, "Resume during preparation preserves the polling timer")
+    timer.invalidate()
+    session.fail(LiveDiagnostic.lockAccess)
+    try expect(states.last?.diagnostic == .lockAccess && states.last?.detail == nil &&
+               LiveDiagnostic.readerExit(74) == .lockAccess && LiveDiagnostic.readerExit(75) == .collectorBusy,
+               "Authored failures use separate diagnostic keys")
+    try expect(LiveDiagnostic.lockAccess.message(chinese: true) != LiveDiagnostic.lockAccess.message(chinese: false),
+               "Native diagnostics follow the widget language")
     print("Native bridge: \(count) assertions passed; synthetic fixtures only")
 } catch { fputs("\(error)\n", stderr); exit(1) }

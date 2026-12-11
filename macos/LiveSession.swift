@@ -26,11 +26,11 @@ final class LiveSession {
     var preparing = false
     var phase = "starting"
     var detail: String?
+    var diagnostic: LiveDiagnostic?
     var sourceStatus = "waiting"
     var lastReceived: Double?
     var lastAdvance: Double?
     var lastSample: Sample?
-    var battleWasActive: Bool?
     var revision = 0
     var onClosed: (() -> Void)?
 
@@ -43,13 +43,19 @@ final class LiveSession {
 
     func emit() {
         revision += 1
-        publish(livePresentation(history: history, phase: phase, detail: detail,
+        publish(livePresentation(history: history, phase: phase, detail: detail, diagnostic: diagnostic,
                                  revision: revision, observedAt: history.display.map { $0.last.observed_epoch * 1000 }, names: names))
     }
 
-    @discardableResult func setPhase(_ value: String, _ reason: String? = nil) -> Bool {
-        let changed = phase != value || detail != reason
-        phase = value; detail = reason
+    @discardableResult func fail(_ error: Error) -> Bool {
+        if let diagnostic = error as? LiveDiagnostic { return setPhase("error", diagnostic) }
+        if error is DecodingError { return setPhase("error", .invalidFrame) }
+        return setPhase("error", detail: error.localizedDescription)
+    }
+
+    @discardableResult func setPhase(_ value: String, _ issue: LiveDiagnostic? = nil, detail reason: String? = nil) -> Bool {
+        let changed = phase != value || detail != reason || diagnostic != issue
+        phase = value; detail = reason; diagnostic = issue
         if changed { emit() }
         return changed
     }
@@ -67,12 +73,13 @@ final class LiveSession {
                 DispatchQueue.main.async {
                     guard !self.closing else { return }
                     self.preparing = false; self.runtime = runtime
-                    self.showGame(); self.pollGame()
+                    if self.monitoring { self.showGame(); self.pollGame() }
                 }
             } catch {
                 DispatchQueue.main.async {
                     guard !self.closing else { return }
-                    self.preparing = false; self.setPhase("error", error.localizedDescription)
+                    self.preparing = false
+                    if self.monitoring { self.fail(error) }
                 }
             }
         }
@@ -81,10 +88,10 @@ final class LiveSession {
     func showGame() {
         guard !closing, let runtime = runtime else { return }
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: clientIdentifier)
-        if apps.count > 1 { setPhase("error", "Multiple existing clients are running."); return }
+        if apps.count > 1 { setPhase("error", .multipleClients); return }
         if let app = apps.first {
             guard let url = app.bundleURL, runtime.matches(url) else {
-                setPhase("error", "The running client path does not match the verified copy."); return
+                setPhase("error", .clientPath); return
             }
             app.activate(options: [.activateAllWindows]); return
         }
@@ -101,14 +108,14 @@ final class LiveSession {
                 guard let self = self, self.gameProcess === completed else { return }
                 self.gameProcess = nil
                 if completed.terminationStatus != 0 && !self.closing {
-                    self.setPhase("error", "The existing client exited (\(completed.terminationStatus)).")
+                    self.setPhase("error", .clientExited)
                 }
             }
         }
         do {
             try process.run(); gameProcess = process
             if monitoring { setPhase("starting") }
-        } catch { setPhase("error", error.localizedDescription) }
+        } catch { fail(error) }
     }
 
     func pause() {
@@ -120,7 +127,7 @@ final class LiveSession {
         guard !closing else { return }
         monitoring = true; blockedPID = nil; failures = 0; retryAfter = .distantPast
         history.suspendRecent(); setPhase("starting")
-        if runtime == nil { timer?.invalidate(); start() } else { showGame(); pollGame() }
+        if runtime == nil { start() } else { showGame(); pollGame() }
     }
 
     func setLanguage(_ language: String) { names.language = language; emit() }
@@ -130,23 +137,23 @@ final class LiveSession {
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: clientIdentifier)
         guard apps.count == 1, let app = apps.first, let url = app.bundleURL else {
             if apps.count > 1 {
-                stopReader(); history.disconnect(); battleWasActive = nil; setPhase("error", "Multiple existing clients are running.")
+                stopReader(); history.disconnect(); setPhase("error", .multipleClients)
             } else if gameProcess?.isRunning != true {
-                stopReader(); history.disconnect(); battleWasActive = nil; activePID = nil; blockedPID = nil
+                stopReader(); history.disconnect(); activePID = nil; blockedPID = nil
                 if phase != "error" { setPhase("waitingGame") }
             }
             return
         }
         guard runtime.matches(url) else {
-            stopReader(); setPhase("error", "The running client path does not match the verified copy."); return
+            stopReader(); setPhase("error", .clientPath); return
         }
         let pid = app.processIdentifier
         if reader != nil {
-            if activePID != pid { stopReader(); history.disconnect(); battleWasActive = nil }
+            if activePID != pid { stopReader(); history.disconnect() }
             return
         }
         guard Date() >= retryAfter, blockedPID != pid else { return }
-        if activePID != pid { history.disconnect(); battleWasActive = nil; activePID = pid; blockedPID = nil; failures = 0 }
+        if activePID != pid { history.disconnect(); activePID = pid; blockedPID = nil; failures = 0 }
         startReader(pid: pid, app: url)
     }
 
@@ -161,7 +168,10 @@ final class LiveSession {
         generation = token
         process.executableURL = runtime.collectorURL
         process.arguments = [String(pid), app.path, "0", "500"]
-        process.standardOutput = pipe; process.standardError = FileHandle.nullDevice
+        process.standardOutput = pipe
+        // Only the owned reader shares the bridge diagnostic pipe. EOF lets the
+        // launcher wait for its lock release after an unexpected bridge exit.
+        process.standardError = FileHandle.standardError
         process.standardInput = FileHandle.nullDevice
         do {
             let recorder = CaptureRecorder(directory: captureDirectory)
@@ -169,13 +179,13 @@ final class LiveSession {
             lastReceived = nil; lastAdvance = nil; lastSample = nil; setPhase("starting")
             DispatchQueue.global(qos: .utility).async {
                 defer { try? pipe.fileHandleForReading.close() }
-                var pending = Data(), failure: String?
+                var pending = Data(), failure: Error?
                 do {
                     while true {
                         let chunk = pipe.fileHandleForReading.availableData
                         if chunk.isEmpty { break }
                         pending.append(chunk)
-                        try checked(pending.count <= 256 * 1024, "Collector frame exceeds bound")
+                        try checked(pending.count <= 256 * 1024, .frameSize)
                         while let newline = pending.firstIndex(of: 10) {
                             let line = pending.prefix(upTo: newline); pending.removeSubrange(...newline)
                             let sample = try JSONDecoder().decode(Sample.self, from: line)
@@ -187,8 +197,8 @@ final class LiveSession {
                             if let round = round { try recorder.append(round) }
                         }
                     }
-                    try checked(pending.isEmpty, "Collector stopped with a truncated frame")
-                } catch { failure = error.localizedDescription; if process.isRunning { process.terminate() } }
+                    try checked(pending.isEmpty, .truncated)
+                } catch { failure = error; if process.isRunning { process.terminate() } }
                 process.waitUntilExit()
                 let code = process.terminationStatus
                 DispatchQueue.main.async {
@@ -198,49 +208,43 @@ final class LiveSession {
                     self.history.suspendRecent(); self.retryAfter = Date().addingTimeInterval(3)
                     let emitted: Bool
                     if let failure = failure {
-                        self.failures += 1; self.blockedPID = pid; emitted = self.setPhase("error", failure)
-                    } else if [65, 66, 75].contains(code) {
+                        self.failures += 1; self.blockedPID = pid; emitted = self.fail(failure)
+                    } else if let diagnostic = LiveDiagnostic.readerExit(code) {
                         self.failures += 1; self.blockedPID = pid
-                        emitted = self.setPhase("error", code == 75 ? "Another collector is already running." : "The existing collector could not read this client (\(code)).")
+                        emitted = self.setPhase("error", diagnostic)
                     } else if code == 67 {
                         // UnityFramework is not loaded yet during game launch; retry without blocking this PID.
                         emitted = self.setPhase("starting")
                     } else {
                         self.failures += 1
                         if code != 0 && self.failures >= 3 {
-                            self.blockedPID = pid; emitted = self.setPhase("error", "The collector disconnected repeatedly. Resume to retry.")
+                            self.blockedPID = pid; emitted = self.setPhase("error", .disconnected)
                         } else { emitted = self.setPhase("starting") }
                     }
                     if !emitted { self.emit() }
                 }
             }
-        } catch { connected = false; setPhase("error", error.localizedDescription); retryAfter = Date().addingTimeInterval(5) }
+        } catch { connected = false; fail(error); retryAfter = Date().addingTimeInterval(5) }
     }
 
     @discardableResult func accept(_ sample: Sample) throws -> DamageRound? {
         sourceStatus = sample.status; lastReceived = clock()
         if sample.status == "live" {
-            try checked(sample.isValid, "Invalid live damage frame")
-            if let active = sample.battle_active {
-                if active && battleWasActive != true { history.beginBattle() }
-                battleWasActive = active
-                if !active && sample.ended != 1 {
-                    var waiting = sample; waiting.status = "waiting"
-                    history.observe(waiting); sourceStatus = "waiting"
-                    lastAdvance = nil; lastSample = nil
-                    if !refreshHealth() { emit() }
-                    return nil
-                }
+            try checked(sample.isValid, .invalidFrame)
+            let changed = history.observe(sample)
+            if history.waitingForBattle {
+                sourceStatus = "waiting"; lastSample = nil; lastAdvance = nil
+                if !refreshHealth() { emit() }
+                return nil
             }
             if lastSample?.battle_token != sample.battle_token || lastSample?.frame != sample.frame || lastSample?.game_seconds != sample.game_seconds {
                 lastAdvance = clock()
             }
             lastSample = sample
-            let changed = history.observe(sample)
             if !refreshHealth() { emit() }
             return changed ? history.display : nil
         }
-        if sample.status == "waiting" { history.observe(sample); lastAdvance = nil; lastSample = nil; battleWasActive = false }
+        if sample.status == "waiting" { history.observe(sample); lastAdvance = nil; lastSample = nil }
         else { history.suspendRecent() }
         if !refreshHealth() { emit() }
         return nil

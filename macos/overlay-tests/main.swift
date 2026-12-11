@@ -209,6 +209,24 @@ do {
     try expect(dualCurveText.contains("DPS") && dualCurveText.contains("HPS") && dualCurveText.contains("左") && dualCurveText.contains("右") && hasDashedHps,
                "Dual-axis operator curve draws independent DPS/HPS axes, left/right tags, and dashed HPS lines")
 
+    let onlyHealing = OverlayHistory()
+    var fixture = dualSnap
+    fixture.rows = [row("char_medic", damage: 0, healing: 600, rate: 1000)]
+    onlyHealing.observe(fixture, now: 1)
+    let healingPicture = overlayCurve(onlyHealing, widget: OverlayWidget(id: "curve", values: dualCurveValues), chinese: false)
+    let healingLabels = healingPicture.operations.compactMap { op -> String? in
+        if case let .text(value, _, _, _) = op { return value }; return nil
+    }
+    try expect(healingLabels.contains("HPS") && !healingLabels.contains("DPS"), "A single healing axis uses the HPS title")
+    fixture.phase = "ended"; fixture.groupState = "ended"; fixture.gameSeconds = 3
+    fixture.rows = [row("char_medic", damage: 100, healing: 600, rate: nil)]
+    onlyHealing.observe(fixture, now: 2)
+    fixture.rows = [row("char_medic", damage: 95, healing: 600, rate: nil)]
+    onlyHealing.observe(fixture, now: 3)
+    try expect(onlyHealing.points.count == 2 && onlyHealing.series(metric: "damage", total: true, window: 60).1[0].points.last?.1 == 95,
+               "A confirmed same-time correction replaces the cumulative endpoint")
+    try expect(onlyHealing.series(metric: "hps", total: true, window: 60).1[0].points.last?.1 == nil,
+               "Meter retention cannot fabricate a rolling settlement rate")
     var hpsOnlyMeterValues = config.widget("meter").values
     hpsOnlyMeterValues["columns"] = ["damage": false, "dps": false, "hps": true, "share": true]
     let hpsOnlyMeterText = overlayMeter(dualSnap, widget: OverlayWidget(id: "meter", values: hpsOnlyMeterValues), chinese: true).operations.compactMap { op -> String? in
