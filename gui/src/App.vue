@@ -1,5 +1,12 @@
 <script setup lang="ts">
-import { mdiChartBar, mdiCog, mdiMenu, mdiPlayCircleOutline, mdiTranslate } from '@mdi/js';
+import {
+  mdiChartBar,
+  mdiCog,
+  mdiMenu,
+  mdiPlayCircleOutline,
+  mdiPulse,
+  mdiTranslate,
+} from '@mdi/js';
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import type { Language } from './api';
@@ -15,7 +22,7 @@ const { t } = useI18n();
 const live = useLiveStore();
 
 const pages = [
-  { id: 'live', title: 'pages.live', icon: mdiChartBar, component: LivePage },
+  { id: 'live', title: 'pages.live', icon: mdiPulse, component: LivePage },
   { id: 'control', title: 'pages.control', icon: mdiPlayCircleOutline, component: ControlPage },
   { id: 'settings', title: 'pages.settings', icon: mdiCog, component: SettingsPage },
 ] as const;
