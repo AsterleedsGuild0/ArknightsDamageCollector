@@ -1,7 +1,10 @@
 <script setup lang="ts">
-import { mdiPlay, mdiStop } from '@mdi/js';
+import { mdiContentCopy, mdiPlay, mdiStop } from '@mdi/js';
+import { computed, shallowRef } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { copyText, type OverlayExit } from '../api';
 import { errorText } from '../i18n';
+import { reportText } from '../report';
 import { useOperatorsStore } from '../stores/operators';
 import { useOverlayStore } from '../stores/overlay';
 import { useSettingsStore } from '../stores/settings';
@@ -10,6 +13,32 @@ const { t } = useI18n();
 const overlay = useOverlayStore();
 const settings = useSettingsStore();
 const operators = useOperatorsStore();
+const copied = shallowRef<{ exit: OverlayExit; error: unknown } | null>(null);
+
+function isCurrent(exit: OverlayExit) {
+  const current = overlay.exit;
+  // The stderr reader may deliver the last line after the first poll sees the exit.
+  return current?.id === exit.id && current.message === exit.message;
+}
+
+const copyNote = computed(() => {
+  const result = copied.value;
+  if (result === null || !isCurrent(result.exit)) return null;
+  return result.error === null ? t('report.copied') : errorText(result.error);
+});
+
+async function copyReport() {
+  const exit = overlay.exit;
+  if (exit === null) return;
+  let error: unknown = null;
+  try {
+    await copyText(reportText(exit));
+  } catch (cause) {
+    error = cause;
+  }
+  // A late result must not replace feedback for a newer exit.
+  if (isCurrent(exit)) copied.value = { exit, error };
+}
 </script>
 
 <template>
@@ -42,8 +71,26 @@ const operators = useOperatorsStore();
       >
         {{ t('operators.skipped', { path: item.path, detail: errorText(item.error) }) }}
       </v-alert>
-      <v-alert v-if="overlay.exitMessage" type="warning" variant="tonal" class="mb-4">
-        {{ t('control.exited', { message: overlay.exitMessage }) }}
+      <v-alert
+        v-if="overlay.exit && (overlay.exit.message || overlay.failed)"
+        type="warning"
+        variant="tonal"
+        class="mb-4"
+      >
+        {{
+          overlay.exit.message
+            ? t('control.exited', { message: overlay.exit.message })
+            : t('control.exitedSilently')
+        }}
+        <template v-if="overlay.failed">
+          <p class="text-body-2 mt-2">{{ t('report.contents') }}</p>
+          <div class="d-flex align-center flex-wrap ga-2 mt-1">
+            <v-btn :prepend-icon="mdiContentCopy" variant="text" size="small" @click="copyReport">
+              {{ t('report.copy') }}
+            </v-btn>
+            <span v-if="copyNote" class="text-body-2">{{ copyNote }}</span>
+          </div>
+        </template>
       </v-alert>
       <v-alert v-if="overlay.error" type="error" variant="tonal">{{ overlay.error }}</v-alert>
     </v-card-text>

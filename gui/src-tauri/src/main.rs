@@ -63,13 +63,24 @@ impl Session {
 #[serde(tag = "state", rename_all = "camelCase")]
 enum OverlayStatus {
     Stopped,
-    Running {
-        editing: bool,
-    },
-    Exited {
-        code: Option<i32>,
-        message: Option<String>,
-    },
+    Running { editing: bool },
+    Exited(Exit),
+}
+
+/// Everything the Overlay page shows and copies about one exit, read at once, so its warning, the
+/// troubleshooting report and the note on copying it always describe the same exit.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Exit {
+    /// Which of this GUI's overlays exited.
+    id: u64,
+    code: Option<i32>,
+    message: Option<String>,
+    version: &'static str,
+    os: &'static str,
+    collector: String,
+    program: String,
+    args: Vec<String>,
 }
 
 fn settings_path(app: &AppHandle) -> Result<PathBuf, Error> {
@@ -194,6 +205,8 @@ async fn start_overlay(
     };
     settings.validate()?;
     let (overlay, mut input) = Overlay::start(
+        // The initial layout revision uniquely identifies this overlay for exit reports.
+        revision,
         &launcher::overlay_path()?,
         &settings,
         names.as_deref(),
@@ -241,11 +254,29 @@ fn overlay_status(session: State<'_, Session>) -> Result<OverlayStatus, Error> {
         None => OverlayStatus::Running {
             editing: overlay.editing,
         },
-        Some(status) => OverlayStatus::Exited {
+        Some(status) => OverlayStatus::Exited(Exit {
+            id: overlay.id(),
             code: status.code(),
             message: overlay.last_message(),
-        },
+            version: env!("CARGO_PKG_VERSION"),
+            os: std::env::consts::OS,
+            collector: overlay.collector().display().to_string(),
+            program: overlay.program().to_owned(),
+            args: overlay.args().to_vec(),
+        }),
     })
+}
+
+/// Puts `text` on the system clipboard. In a live test under niri, the WebView's
+/// `navigator.clipboard.writeText` resolved on WebKitGTK, but the text never reached the clipboard.
+#[tauri::command]
+fn copy_text(app: AppHandle, text: String) -> Result<(), Error> {
+    use tauri_plugin_clipboard_manager::ClipboardExt;
+    app.clipboard()
+        .write_text(text)
+        .map_err(|error| Error::Clipboard {
+            detail: error.to_string(),
+        })
 }
 
 #[tauri::command]
@@ -327,6 +358,7 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             show_window(app)
         }))
+        .plugin(tauri_plugin_clipboard_manager::init())
         .manage(Session::default())
         .invoke_handler(tauri::generate_handler![
             load_settings,
@@ -334,6 +366,7 @@ fn main() {
             start_overlay,
             stop_overlay,
             overlay_status,
+            copy_text,
             set_overlay_language,
             set_overlay_edit,
             system_languages,

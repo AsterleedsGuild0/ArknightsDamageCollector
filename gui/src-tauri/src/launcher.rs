@@ -16,7 +16,6 @@ use std::{
 /// How long Stop waits for the overlay's last `layout` line once the overlay is gone.
 const LAYOUT_DRAIN: Duration = Duration::from_secs(2);
 
-#[cfg(unix)]
 const COLLECTOR_EXE: &str = "arknights-damage-collector.exe";
 
 pub const OVERLAY_EXE: &str = "arknights-damage-overlay.exe";
@@ -41,6 +40,14 @@ pub struct Overlay {
     pub editing: bool,
     layout_reader: thread::JoinHandle<()>,
     last_line: Arc<Mutex<Option<String>>>,
+    /// Which of this GUI's overlays this is.
+    id: u64,
+    /// Where the overlay looks for the collector it runs: next to itself.
+    collector: PathBuf,
+    /// The program the overlay was started with and its arguments: under Wine, the runner's
+    /// `wine`, with the overlay's Windows path as the first argument.
+    program: String,
+    args: Vec<String>,
     /// Kill-on-close job holding the overlay and the collector it starts. Stop ends the job; if
     /// this program dies first, Windows ends it when the handle closes.
     #[cfg(windows)]
@@ -76,14 +83,21 @@ impl Input {
 }
 
 impl Overlay {
-    /// `operators` is the name table to pass with `--operators`, as a local path.
+    /// `id` numbers this start; `operators` is the name table to pass with `--operators`, as a
+    /// local path.
     pub fn start(
+        id: u64,
         overlay: &Path,
         settings: &Settings,
         operators: Option<&Path>,
         on_layout: impl Fn(LayoutReport) + Send + 'static,
     ) -> Result<(Self, Input), Error> {
         let mut command = command(overlay, settings, operators)?;
+        let program = command.get_program().to_string_lossy().into_owned();
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -132,6 +146,10 @@ impl Overlay {
                 editing: false,
                 layout_reader,
                 last_line,
+                id,
+                collector: overlay.with_file_name(COLLECTOR_EXE),
+                program,
+                args,
                 #[cfg(windows)]
                 job,
             },
@@ -150,6 +168,22 @@ impl Overlay {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn collector(&self) -> &Path {
+        &self.collector
+    }
+
+    pub fn program(&self) -> &str {
+        &self.program
+    }
+
+    pub fn args(&self) -> &[String] {
+        &self.args
     }
 
     /// Ends the overlay and the collector, also after the overlay has exited on its own, and

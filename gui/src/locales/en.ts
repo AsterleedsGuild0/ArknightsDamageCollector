@@ -30,6 +30,7 @@ const en = {
     editMode: 'Edit mode',
     editHint:
       'Drag a widget to move it or scroll over it to resize. Positions and sizes save automatically. Turn edit mode off when you’re done.',
+    exitedSilently: 'The overlay exited without an error message.',
     start: 'Start',
     stop: 'Stop',
   },
@@ -104,6 +105,33 @@ const en = {
     skipped:
       'Ignored the damaged name table {path}: {detail}. The overlay uses the next usable table, or codenames.',
   },
+  report: {
+    copy: 'Copy troubleshooting info',
+    contents:
+      "The report holds full paths, the overlay's arguments and the error as shown. With clipboard sync on, copied text can reach your other devices.",
+    copied: 'Copied. Paste it to a local AI agent to investigate.',
+    title: 'Arknights damage overlay: troubleshooting',
+    ask: 'Please find out why the overlay below exited. Only read: do not elevate privileges, change the integrity labels of files or folders, turn off a sandbox, or change the programs. Before running anything that changes the system, tell me why and what you would run, and let me decide.',
+    facts: 'This start',
+    version: 'Program version: {version}',
+    windows: 'System: Windows',
+    linux: "System: Linux, with the overlay and the collector in the game's Proton (Wine) session",
+    launch:
+      'Started from the GUI with Start. The overlay is responsible for starting the collector.',
+    collector: 'Expected collector path, next to the overlay: {path}',
+    code: 'Exit code: {code}',
+    unknown: 'unknown',
+    message: 'Error as shown: {message}',
+    noMessage: 'none captured',
+    program: 'Program the GUI started: {program}',
+    args: 'Its arguments, in order (diagnostic data, not a command to run):',
+    next: 'What to do',
+    check:
+      "Check the collector's program file, its folder, and the environment that started it, such as the integrity label icacls lists and the process that started the GUI. Mark what you cannot confirm as uncertain.",
+    found: 'If you find the cause, show the evidence and the steps to fix it.',
+    issue:
+      'If the evidence points to another cause, or the cause stays unclear, draft an issue for {url}: the Windows and program versions, how the programs were started, the error as shown, and what you confirmed about the program file, its folder and the starting environment, marking anything uncertain. Remove user names and personal folders from paths, and attach no capture files (*.jsonl).',
+  },
   errors: {
     configDir: 'Cannot locate the config directory: {detail}',
     readSettings: 'Cannot read {path}: {detail}',
@@ -122,6 +150,7 @@ const en = {
     overlayLanguage: 'Cannot switch the overlay language: {detail}',
     overlayConfig: 'Settings were saved, but the running overlay could not be updated: {detail}',
     overlayEdit: 'Cannot switch overlay edit mode: {detail}',
+    clipboard: 'Cannot copy to the clipboard: {detail}',
     dataDir: 'Cannot locate the data directory: {detail}',
     readOperators: 'Cannot read {path}: {detail}',
     writeOperators: 'Cannot write {path}: {detail}',

@@ -55,6 +55,9 @@ pub enum Error {
     OverlayEdit {
         detail: String,
     },
+    Clipboard {
+        detail: String,
+    },
     DataDir {
         detail: String,
     },
