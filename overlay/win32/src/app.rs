@@ -368,13 +368,13 @@ impl App {
                     }
                 }
             }
-            Command::Pause => {
-                self.paused = true;
-                self.emit_live();
-            }
+            Command::Pause => self.paused = true,
             Command::Resume => {
                 self.paused = false;
-                self.emit_live();
+                // Consume pending lines before publishing the first resumed state.
+                self.next_poll = Instant::now();
+                self.rebuild = true;
+                return;
             }
             Command::ShowGame => {
                 if let Some(game) = &self.game {
@@ -405,11 +405,9 @@ impl App {
             "Client or data layout unsupported; waiting for a different process." => "error",
             "Waiting for the authorized read-only worker." => "starting",
             "Waiting for the official Windows client."
-            | "Multiple game clients detected; not selecting one."
-                if self.board.is_empty() =>
-            {
-                "waitingGame"
-            }
+            | "Multiple game clients detected; not selecting one." => "waitingGame",
+            "Waiting for a battle with operator counters." => "waitingBattle",
+            "No validated frame at this tick; nothing was written." => "syncing",
             _ if self.board.phase() == Some(capture::Phase::Battle) => {
                 if self.board.is_empty() {
                     "waitingDamage"

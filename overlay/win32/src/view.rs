@@ -757,7 +757,7 @@ pub fn curve(board: &Board, cfg: &Curve, scale: f32, measure: &mut impl Measure)
         .collect();
     let total_mode = cfg.series == Series::Total;
 
-    let (start, entries, dual_active) = if cfg.dual_axis {
+    let (start, entries, dual_active, metric) = if cfg.dual_axis {
         let dps_limit = if total_mode { 1 } else { 3.min(palette.len()) };
         let hps_limit = if total_mode { 1 } else { 2 };
         let (dps_start, dps_lines) = series_for(
@@ -782,9 +782,19 @@ pub fn curve(board: &Board, cfg: &Curve, scale: f32, measure: &mut impl Measure)
             dps_start.min(hps_start)
         };
         let has_right = hps_lines.iter().any(|(_, pts)| !pts.is_empty());
-        let dual_active = !dps_lines.is_empty() && has_right;
+        let has_left = dps_lines.iter().any(|(_, pts)| !pts.is_empty());
+        let dual_active = has_left && has_right;
+        let metric = if has_right && !has_left {
+            Metric::Hps
+        } else {
+            Metric::Dps
+        };
         let mut entries = Vec::new();
-        for (index, (label, points)) in dps_lines.into_iter().enumerate() {
+        for (index, (label, points)) in dps_lines
+            .into_iter()
+            .filter(|_| metric != Metric::Hps)
+            .enumerate()
+        {
             entries.push(CurveEntry {
                 label: if total_mode { "DPS".into() } else { label },
                 color: if total_mode {
@@ -807,7 +817,7 @@ pub fn curve(board: &Board, cfg: &Curve, scale: f32, measure: &mut impl Measure)
                 });
             }
         }
-        (start, entries, dual_active)
+        (start, entries, dual_active, metric)
     } else {
         let (start, lines) = series_for(
             board.samples(),
@@ -834,7 +844,7 @@ pub fn curve(board: &Board, cfg: &Curve, scale: f32, measure: &mut impl Measure)
                 points,
             })
             .collect();
-        (start, entries, false)
+        (start, entries, false, cfg.metric)
     };
 
     let latest = entries
@@ -871,7 +881,7 @@ pub fn curve(board: &Board, cfg: &Curve, scale: f32, measure: &mut impl Measure)
         let num = grouped(value);
         if is_rate { text::per_second(&num) } else { num }
     };
-    let left_is_rate = dual_active || cfg.metric != Metric::Damage;
+    let left_is_rate = metric != Metric::Damage;
     let left_top = format_tick(left_ceiling, left_is_rate);
     let left_mid = format_tick(left_ceiling / 2.0, left_is_rate);
     let left_zero = format_tick(0.0, left_is_rate);
@@ -938,7 +948,7 @@ pub fn curve(board: &Board, cfg: &Curve, scale: f32, measure: &mut impl Measure)
     let title_text = if dual_active {
         text::dual_axis()
     } else {
-        text::metric(cfg.metric)
+        text::metric(metric)
     };
     let duration_text = text::seconds(cfg.window_seconds);
     let header_min_width =
@@ -1209,18 +1219,22 @@ fn series_for(
     let lines = keys
         .into_iter()
         .map(|key| {
-            let value = |sample: &Sample| {
-                let totals = counters(sample, metric);
-                key.map_or_else(|| totals.values().sum(), |key| capture::total(totals, key))
-            };
             let points = samples
                 .iter()
                 .enumerate()
                 .filter(|(_, sample)| sample.seconds >= start)
                 .filter_map(|(index, sample)| {
                     let value = match metric {
-                        Metric::Damage => Some(value(sample)),
-                        Metric::Dps | Metric::Hps => capture::rate(samples, index, value),
+                        Metric::Damage => match key {
+                            Some(key) => sample.damage.get(key).copied(),
+                            None => Some(sample.damage.values().sum()),
+                        },
+                        Metric::Dps | Metric::Hps => capture::rate_for(
+                            samples,
+                            index,
+                            key.map(String::as_str),
+                            metric == Metric::Hps,
+                        ),
                     };
                     value.map(|value| (sample.seconds, value.max(0.0)))
                 })
@@ -1433,6 +1447,26 @@ mod tests {
         let rows = board.rows();
         assert!(labels.contains(&text::operator(&rows[0].key)));
         assert!(!labels.contains(&text::operator(&rows[3].key)));
+    }
+
+    #[test]
+    fn dual_preset_labels_the_only_series_by_its_actual_metric() {
+        let mut board = Board::new(None);
+        for seconds in [1.0, 2.0] {
+            board.push(Sample {
+                seconds,
+                damage: [("char_medic".into(), 0.0)].into(),
+                healing: [("char_medic".into(), 100.0 * seconds)].into(),
+            });
+        }
+        let mut cfg = Config::default().widgets.curve;
+        cfg.series = Series::Operators;
+        cfg.dual_axis = true;
+        cfg.metric = Metric::Damage;
+        let picture = super::curve(&board, &cfg, 1.0, &mut Fixed);
+        assert!(texts(&picture).contains(&"HPS"));
+        assert!(!texts(&picture).contains(&"DPS"));
+        assert!(!texts(&picture).contains(&text::dual_axis()));
     }
 
     #[test]

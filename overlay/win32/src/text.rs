@@ -222,7 +222,10 @@ pub fn starting_collector() -> &'static str {
 }
 
 pub fn paused() -> &'static str {
-    text!("Collection paused.", "已暂停采集。")
+    text!(
+        "Display paused. Recording continues.",
+        "已暂停显示，仍在记录。"
+    )
 }
 
 /// A line the collector printed, in the current language. Its fixed messages (`Status::message`,

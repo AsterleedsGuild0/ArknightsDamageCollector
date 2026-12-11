@@ -85,17 +85,39 @@ pub struct Sample {
     pub healing: Totals,
 }
 
-/// The rate of `value` up to `samples[at]`, over the newest earlier sample at least `WINDOW`
-/// before it, else the oldest; `None` until that spans a second.
-pub fn rate(samples: &VecDeque<Sample>, at: usize, value: impl Fn(&Sample) -> f64) -> Option<f64> {
+/// Start at the nearest baseline at least five game seconds old, or the
+/// oldest continuous observation. Newly deployed operators need a baseline.
+pub fn rate_for(
+    samples: &VecDeque<Sample>,
+    at: usize,
+    key: Option<&str>,
+    healing: bool,
+) -> Option<f64> {
     let now = &samples[at];
-    let base = samples
-        .range(..at)
-        .rev()
-        .find(|base| now.seconds - base.seconds >= WINDOW)
-        .or_else(|| samples.front())?;
+    let mut base = now;
+    for earlier in samples.range(..at).rev() {
+        if !(0.0..=WINDOW).contains(&(base.seconds - earlier.seconds)) {
+            break;
+        }
+        base = earlier;
+        if now.seconds - base.seconds >= WINDOW {
+            break;
+        }
+    }
     let span = now.seconds - base.seconds;
-    (span >= 1.0).then(|| (value(now) - value(base)) / span)
+    if span < 1.0 {
+        return None;
+    }
+    let value = |s: &Sample| {
+        let values = if healing { &s.healing } else { &s.damage };
+        match key {
+            Some(id) => values.get(id).copied(),
+            None if values.keys().eq(now.damage.keys()) => Some(values.values().sum::<f64>()),
+            None => None,
+        }
+    };
+    let difference = value(now)? - value(base)?;
+    (difference >= 0.0).then_some(difference / span)
 }
 
 /// An operator's counter in `totals`; one without a counter has 0.
@@ -127,6 +149,7 @@ impl Phase {
 /// starts or, with `keep`, until that long after it ended.
 pub struct Board {
     round: Option<(String, u64, u64)>,
+    display_round: u64,
     samples: VecDeque<Sample>,
     latest_breakdown: BTreeMap<String, Counters>,
     round_ended: bool,
@@ -146,6 +169,7 @@ impl Board {
     pub fn new(keep: Option<Duration>) -> Self {
         Self {
             round: None,
+            display_round: 0,
             samples: VecDeque::new(),
             latest_breakdown: BTreeMap::new(),
             round_ended: false,
@@ -200,6 +224,9 @@ impl Board {
         }
         let round = (entry.capture_id, entry.stream_id, entry.round_marker);
         if self.round.as_ref() != Some(&round) {
+            // Markers can repeat across separate streams. Keep the dashboard
+            // identity distinct without changing the JSONL marker.
+            self.display_round = entry.round_marker.max(self.display_round.saturating_add(1));
             self.round = Some(round);
             self.samples.clear();
             self.closed = false;
@@ -231,8 +258,11 @@ impl Board {
         });
     }
 
-    fn push(&mut self, sample: Sample) {
+    pub(crate) fn push(&mut self, sample: Sample) {
         let now = sample.seconds;
+        if self.samples.back().is_some_and(|last| last.seconds == now) {
+            self.samples.pop_back();
+        }
         self.samples.push_back(sample);
         // Keep the newest sample at least HISTORY old as the oldest rate's baseline.
         while self.samples.len() > 2 && now - self.samples[1].seconds >= HISTORY {
@@ -277,7 +307,7 @@ impl Board {
     }
 
     pub fn round_marker(&self) -> Option<u64> {
-        self.round.as_ref().map(|(_, _, marker)| *marker)
+        self.round.as_ref().map(|_| self.display_round)
     }
 
     pub fn is_round_ended(&self) -> bool {
@@ -321,7 +351,7 @@ impl Board {
 
     pub fn recent_dps(&self) -> Option<f64> {
         let at = self.samples.len().checked_sub(1)?;
-        rate(&self.samples, at, |sample| sample.damage.values().sum()).map(|v| v.max(0.0))
+        rate_for(&self.samples, at, None, false)
     }
 
     pub fn average_hps(&self) -> Option<f64> {
@@ -331,14 +361,14 @@ impl Board {
 
     pub fn recent_hps(&self) -> Option<f64> {
         let at = self.samples.len().checked_sub(1)?;
-        rate(&self.samples, at, |sample| sample.healing.values().sum()).map(|v| v.max(0.0))
+        rate_for(&self.samples, at, None, true)
     }
 
     /// Where the operators stand, while a battle runs.
     pub fn placement(&self) -> Option<&Placement> {
         self.placement
             .as_ref()
-            .filter(|_| self.phase == Some(Phase::Battle))
+            .filter(|_| self.phase == Some(Phase::Battle) && !self.round_ended)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -385,8 +415,7 @@ impl Board {
                         0.0
                     },
                     average_dps: seconds.map(|s| (damage / s).max(0.0)),
-                    dps: rate(&self.samples, at, |sample| total(&sample.damage, key))
-                        .map(|v| v.max(0.0)),
+                    dps: rate_for(&self.samples, at, Some(key), false),
                     healing,
                     healing_share: if sum_healing > 0.0 {
                         (healing / sum_healing).clamp(0.0, 1.0)
@@ -394,8 +423,7 @@ impl Board {
                         0.0
                     },
                     average_hps: seconds.map(|s| (healing / s).max(0.0)),
-                    hps: rate(&self.samples, at, |sample| total(&sample.healing, key))
-                        .map(|v| v.max(0.0)),
+                    hps: rate_for(&self.samples, at, Some(key), true),
                     physical: parts.physical.max(0.0),
                     arts: parts.arts.max(0.0),
                     true_damage: parts.true_damage.max(0.0),
@@ -458,6 +486,7 @@ pub fn live_snapshot_json(
     let clean = |v: f64| if v.is_finite() { v.max(0.0) } else { 0.0 };
     let clean_opt = |v: Option<f64>| v.filter(|x| x.is_finite()).map(|x| x.max(0.0));
     let has_rows = !board.is_empty();
+    let show_rates = phase == "live" && !paused && !board.is_round_ended();
     let group_state = if !has_rows {
         None
     } else if board.is_round_ended() {
@@ -466,7 +495,9 @@ pub fn live_snapshot_json(
         } else {
             "ended"
         })
-    } else if board.phase() == Some(Phase::Battle) {
+    } else if board.phase() == Some(Phase::Battle)
+        && !matches!(phase, "waitingGame" | "waitingBattle")
+    {
         Some("active")
     } else {
         Some("lastObserved")
@@ -478,18 +509,26 @@ pub fn live_snapshot_json(
         .take(128)
         .map(|row| {
             let mut name = operator_name(&row.key);
-            if name.len() > 1024 {
-                name.truncate(1024);
+            if name.is_empty() || name.len() > 1024 || name.chars().any(char::is_control) {
+                name.clone_from(&row.key);
             }
             WireRow {
                 id: row.key,
                 name,
                 total: clean(row.damage),
                 average_dps: clean_opt(row.average_dps),
-                recent_dps: if paused { None } else { clean_opt(row.dps) },
+                recent_dps: if !show_rates {
+                    None
+                } else {
+                    clean_opt(row.dps)
+                },
                 healing: Some(clean(row.healing)),
                 average_hps: clean_opt(row.average_hps),
-                recent_hps: if paused { None } else { clean_opt(row.hps) },
+                recent_hps: if !show_rates {
+                    None
+                } else {
+                    clean_opt(row.hps)
+                },
                 physical: clean(row.physical),
                 arts: clean(row.arts),
                 true_damage: clean(row.true_damage),
@@ -526,7 +565,7 @@ pub fn live_snapshot_json(
             units,
         })
     });
-    let payload = WireSnapshot {
+    let mut payload = WireSnapshot {
         phase,
         detail,
         revision,
@@ -536,22 +575,29 @@ pub fn live_snapshot_json(
         group_state,
         total: has_rows.then(|| clean(board.total_damage())),
         average_dps: clean_opt(board.average_dps()),
-        recent_dps: if paused {
+        recent_dps: if !show_rates {
             None
         } else {
             clean_opt(board.recent_dps())
         },
         total_healing: has_rows.then(|| clean(board.total_healing())),
         average_hps: clean_opt(board.average_hps()),
-        recent_hps: if paused {
+        recent_hps: if !show_rates {
             None
         } else {
             clean_opt(board.recent_hps())
         },
         rows,
-        board: valid_board,
+        board: if show_rates { valid_board } else { None },
     };
-    let json = serde_json::to_string(&payload).expect("live snapshot serializes");
+    let mut json = serde_json::to_string(&payload).expect("live snapshot serializes");
+    // Escaped names can exceed the reader limit even when individual labels fit.
+    if json.len() + 6 > 256 * 1024 {
+        for row in &mut payload.rows {
+            row.name.clone_from(&row.id);
+        }
+        json = serde_json::to_string(&payload).expect("compact live snapshot serializes");
+    }
     format!("live {json}")
 }
 
@@ -695,6 +741,48 @@ mod tests {
     }
 
     #[test]
+    fn live_rates_do_not_span_a_gap_and_resume_from_a_new_baseline() {
+        let mut board = Board::new(None);
+        observe(&mut board, &line(1, 1.0, 100.0));
+        observe(&mut board, &line(1, 20.0, 500.0));
+        assert_eq!((board.recent_dps(), board.rows()[0].hps), (None, None));
+        observe(&mut board, &line(1, 21.0, 600.0));
+        assert_eq!(
+            (board.recent_dps(), board.recent_hps()),
+            (Some(100.0), Some(25.0))
+        );
+        let later = line(1, 22.0, 700.0).replace("char_4169_caledo", "char_added");
+        observe(&mut board, &later);
+        assert_eq!((board.rows()[0].dps, board.recent_hps()), (None, None));
+        observe(
+            &mut board,
+            &later.replace("\"stream_id\":1", "\"stream_id\":2"),
+        );
+        assert_eq!(board.round_marker(), Some(2));
+        assert_eq!(board.samples().len(), 1);
+    }
+
+    #[test]
+    fn long_multibyte_names_and_escaped_labels_cannot_break_the_live_stream() {
+        let mut board = Board::new(None);
+        let mut entry: Entry = serde_json::from_str(&line(1, 1.0, 100.0)).unwrap();
+        for i in 1..128 {
+            entry
+                .operators
+                .insert(format!("char_{i}"), Counters::default());
+        }
+        board.observe(entry);
+        for name in ["中".repeat(342), "\\".repeat(1024)] {
+            let wire = live_snapshot_json(&board, "live", None, false, 1, |_| name.clone());
+            assert!(wire.len() < 256 * 1024);
+            let json: serde_json::Value =
+                serde_json::from_str(wire.strip_prefix("live ").unwrap()).unwrap();
+            assert_eq!(json["rows"][0]["name"], "char_4169_caledo");
+            assert_eq!(json["total"], 100.0);
+        }
+    }
+
+    #[test]
     fn skips_lines_of_another_schema_version() {
         let mut board = Board::new(None);
         observe(
@@ -835,6 +923,16 @@ mod tests {
         assert_eq!(json["recentHps"], 25.0);
         assert_eq!(json["rows"][0]["physical"], 600.0);
         assert_eq!(json["rows"][0]["healing"], 150.0);
+
+        let waiting = live_snapshot_json(&board, "waitingBattle", None, false, 8, |key| {
+            key.to_owned()
+        });
+        let retained: serde_json::Value =
+            serde_json::from_str(waiting.strip_prefix("live ").unwrap()).unwrap();
+        assert_eq!(retained["groupState"], "lastObserved");
+        assert_eq!(retained["total"], 600.0);
+        assert!(retained["recentDps"].is_null());
+        assert!(retained["rows"][0]["recentHps"].is_null());
 
         let paused = live_snapshot_json(&board, "paused", None, true, 8, |key| key.to_owned());
         let paused_json: serde_json::Value =
