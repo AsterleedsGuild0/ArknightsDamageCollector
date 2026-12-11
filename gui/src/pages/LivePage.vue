@@ -43,6 +43,8 @@ interface TrendSeries {
   id: string;
   label: string;
   color: string;
+  axis: 'left' | 'right';
+  dashed?: boolean;
   areaFill?: boolean;
   strokes: string[];
   areas: string[];
@@ -56,9 +58,13 @@ const isDark = computed(() => theme.global.current.value.dark);
 const live = useLiveStore();
 const overlay = useOverlayStore();
 
-const metric = ref<MetricTab>('damage');
+const showDamage = computed(() => live.displayMode !== 'hps');
+const showHealing = computed(() => live.displayMode !== 'dps');
+const isDualDisplay = computed(() => live.displayMode === 'both');
+
+const metric = ref<MetricTab>(live.displayMode === 'hps' ? 'healing' : 'damage');
 const activeOnly = ref(false);
-const sortKey = ref<SortKey>('total');
+const sortKey = ref<SortKey>(live.displayMode === 'hps' ? 'healing' : 'total');
 const sortDesc = ref(true);
 const expandedId = ref<string | null>(null);
 const showTrend = ref(false);
@@ -98,6 +104,14 @@ watch(
     ) {
       selectedHistoryId.value = null;
     }
+  },
+);
+
+watch(
+  () => live.displayMode,
+  (mode) => {
+    if (mode === 'dps' && metric.value !== 'damage') metric.value = 'damage';
+    else if (mode === 'hps' && metric.value !== 'healing') metric.value = 'healing';
   },
 );
 
@@ -234,7 +248,8 @@ function formatExactShare(ratio: number | null): string | undefined {
 function niceCeiling(maxValue: number): number {
   const safe = Math.max(1, maxValue);
   const magnitude = Math.pow(10, Math.floor(Math.log10(safe)));
-  const factor = [1, 2, 5, 10].find((step) => step * magnitude >= safe) ?? 10;
+  const factor =
+    [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].find((step) => step * magnitude >= safe) ?? 10;
   return factor * magnitude;
 }
 
@@ -449,20 +464,22 @@ const hpsSparkline = computed(() => buildSparkline(viewTrend.value, (point) => p
 const displayPeakDps = computed(() => viewPeakDps.value ?? dpsSparkline.value.peak);
 const displayPeakHps = computed(() => viewPeakHps.value ?? hpsSparkline.value.peak);
 const hasTrend = computed(
-  () => dpsSparkline.value.strokes.length > 0 || hpsSparkline.value.strokes.length > 0,
+  () =>
+    (showDamage.value && dpsSparkline.value.strokes.length > 0) ||
+    (showHealing.value && hpsSparkline.value.strokes.length > 0),
 );
 
 const CHART_WIDTH = 820;
-const CHART_HEIGHT = 158;
-const PLOT_LEFT = 58;
-const PLOT_RIGHT = 810;
-const PLOT_TOP = 12;
-const PLOT_BOTTOM = 132;
-const PLOT_WIDTH = PLOT_RIGHT - PLOT_LEFT;
+const CHART_HEIGHT = 172;
+const PLOT_LEFT = 62;
+const PLOT_TOP = 22;
+const PLOT_BOTTOM = 146;
 const PLOT_HEIGHT = PLOT_BOTTOM - PLOT_TOP;
 
-const operatorPaletteLight = ['#3949ab', '#e65100', '#00897b', '#8e24aa', '#d81b60'];
-const operatorPaletteDark = ['#8c9eff', '#ffb74d', '#4db6ac', '#ce93d8', '#f06292'];
+const operatorPaletteLight = ['#3949ab', '#e65100', '#7b1fa2', '#0277bd', '#d81b60'];
+const operatorPaletteDark = ['#8c9eff', '#ffb74d', '#ce93d8', '#4fc3f7', '#f06292'];
+const healerPaletteLight = ['#1b7f4b', '#00897b'];
+const healerPaletteDark = ['#4ade80', '#2dd4bf'];
 
 const trendChart = computed(() => {
   const points = viewTrend.value;
@@ -471,33 +488,111 @@ const trendChart = computed(() => {
   const end = points[points.length - 1].seconds;
   const span = Math.max(1, end - start);
 
+  const dpsColor = isDark.value ? '#8c9eff' : '#3d5afe';
+  const hpsColor = isDark.value ? '#4ade80' : '#1b7f4b';
+
   type RawSeries = {
     id: string;
     label: string;
     color: string;
+    axis: 'left' | 'right';
+    dashed?: boolean;
     areaFill?: boolean;
     pick: (point: LiveTrendPoint) => number | null;
   };
   let defs: RawSeries[];
+  let leftAxisTitle = 'DPS';
+  let leftAxisColor = dpsColor;
+  let rightAxisTitle: string | null = null;
+  const rightAxisColor = hpsColor;
+
   if (trendMode.value === 'team') {
-    defs = [
-      {
-        id: 'team-dps',
-        label: t('live.recent'),
-        color: isDark.value ? '#8c9eff' : '#3d5afe',
-        areaFill: true,
-        pick: (p) => p.recentDps,
-      },
-      {
-        id: 'team-hps',
-        label: t('live.recentHps'),
-        color: isDark.value ? '#4ade80' : '#1b7f4b',
-        areaFill: true,
-        pick: (p) => p.recentHps,
-      },
-    ];
+    if (live.displayMode === 'both') {
+      const hasHps = points.some((p) => p.recentHps !== null && Number.isFinite(p.recentHps));
+      defs = [
+        {
+          id: 'team-dps',
+          label: t('live.recent'),
+          color: dpsColor,
+          axis: 'left',
+          areaFill: true,
+          pick: (p) => p.recentDps,
+        },
+      ];
+      if (hasHps) {
+        defs.push({
+          id: 'team-hps',
+          label: t('live.recentHps'),
+          color: hpsColor,
+          axis: 'right',
+          areaFill: true,
+          pick: (p) => p.recentHps,
+        });
+        rightAxisTitle = 'HPS';
+      }
+    } else if (live.displayMode === 'dps') {
+      defs = [
+        {
+          id: 'team-dps',
+          label: t('live.recent'),
+          color: dpsColor,
+          axis: 'left',
+          areaFill: true,
+          pick: (p) => p.recentDps,
+        },
+      ];
+    } else {
+      leftAxisTitle = 'HPS';
+      leftAxisColor = hpsColor;
+      defs = [
+        {
+          id: 'team-hps',
+          label: t('live.recentHps'),
+          color: hpsColor,
+          axis: 'left',
+          areaFill: true,
+          pick: (p) => p.recentHps,
+        },
+      ];
+    }
+  } else if (live.displayMode === 'both' && metric.value === 'all') {
+    const dmgPalette = isDark.value ? operatorPaletteDark : operatorPaletteLight;
+    const healPalette = isDark.value ? healerPaletteDark : healerPaletteLight;
+    const topDamage = [...viewSnapshot.value.rows]
+      .filter((row) => row.total > 0)
+      .sort((a, b) => b.total - a.total || a.id.localeCompare(b.id))
+      .slice(0, 3);
+    const topHeal = [...viewSnapshot.value.rows]
+      .filter((row) => (row.healing ?? 0) > 0)
+      .sort((a, b) => (b.healing ?? 0) - (a.healing ?? 0) || a.id.localeCompare(b.id))
+      .slice(0, 2);
+
+    const damageDefs: RawSeries[] = topDamage.map((row, idx) => ({
+      id: `dps-${row.id}`,
+      label: row.name,
+      color: dmgPalette[idx % dmgPalette.length],
+      axis: 'left',
+      pick: (p) => p.operators[row.id]?.dps ?? null,
+    }));
+    const healDefs: RawSeries[] = topHeal.map((row, idx) => ({
+      id: `hps-${row.id}`,
+      label: `${row.name} (HPS)`,
+      color: healPalette[idx % healPalette.length],
+      axis: damageDefs.length > 0 ? 'right' : 'left',
+      dashed: damageDefs.length > 0,
+      pick: (p) => p.operators[row.id]?.hps ?? null,
+    }));
+    defs = [...damageDefs, ...healDefs];
+    if (damageDefs.length > 0 && healDefs.length > 0) {
+      rightAxisTitle = 'HPS';
+    } else if (damageDefs.length === 0 && healDefs.length > 0) {
+      leftAxisTitle = 'HPS';
+      leftAxisColor = hpsColor;
+    }
   } else {
-    const useHealing = metric.value === 'healing';
+    const useHealing = live.displayMode === 'hps' || metric.value === 'healing';
+    leftAxisTitle = useHealing ? 'HPS' : 'DPS';
+    leftAxisColor = useHealing ? hpsColor : dpsColor;
     const palette = isDark.value ? operatorPaletteDark : operatorPaletteLight;
     const topRows = [...viewSnapshot.value.rows]
       .filter((row) => (useHealing ? (row.healing ?? 0) > 0 : row.total > 0))
@@ -511,6 +606,7 @@ const trendChart = computed(() => {
       id: row.id,
       label: row.name,
       color: palette[idx % palette.length],
+      axis: 'left',
       pick: (p) => {
         const entry = p.operators[row.id];
         return entry ? (useHealing ? entry.hps : entry.dps) : null;
@@ -518,17 +614,32 @@ const trendChart = computed(() => {
     }));
   }
 
-  let globalMax = 0;
+  let leftMax = 0;
+  let rightMax = 0;
+  let hasRightPoints = false;
   for (const def of defs) {
     for (const point of points) {
       const value = def.pick(point);
-      if (value !== null && Number.isFinite(value) && value > globalMax) globalMax = value;
+      if (value !== null && Number.isFinite(value)) {
+        if (def.axis === 'right') {
+          hasRightPoints = true;
+          if (value > rightMax) rightMax = value;
+        } else if (value > leftMax) {
+          leftMax = value;
+        }
+      }
     }
   }
-  const ceiling = niceCeiling(globalMax);
+
+  const dualAxis = rightAxisTitle !== null && hasRightPoints;
+  const plotRight = dualAxis ? 758 : 808;
+  const plotWidth = plotRight - PLOT_LEFT;
+  const leftCeiling = niceCeiling(leftMax);
+  const rightCeiling = dualAxis ? niceCeiling(rightMax) : null;
 
   const series: TrendSeries[] = defs
     .map((def) => {
+      const ceiling = def.axis === 'right' && rightCeiling !== null ? rightCeiling : leftCeiling;
       const segments: { x: number; y: number }[][] = [];
       const plotted: { index: number; x: number; y: number; value: number }[] = [];
       let current: { x: number; y: number }[] = [];
@@ -537,7 +648,7 @@ const trendChart = computed(() => {
         const val = def.pick(point);
         if (val !== null && Number.isFinite(val)) {
           if (val > peak) peak = val;
-          const x = PLOT_LEFT + ((point.seconds - start) / span) * PLOT_WIDTH;
+          const x = PLOT_LEFT + ((point.seconds - start) / span) * plotWidth;
           const y = PLOT_BOTTOM - (Math.max(0, val) / ceiling) * PLOT_HEIGHT;
           const rx = Number(x.toFixed(1));
           const ry = Number(y.toFixed(1));
@@ -566,6 +677,8 @@ const trendChart = computed(() => {
         id: def.id,
         label: def.label,
         color: def.color,
+        axis: def.axis,
+        dashed: def.dashed,
         areaFill: def.areaFill,
         strokes,
         areas,
@@ -575,14 +688,24 @@ const trendChart = computed(() => {
     })
     .filter((item) => item.points.length > 0);
 
+  if (series.length === 0) return null;
+
   return {
     start,
     end,
     midSeconds: (start + end) / 2,
-    ceiling,
+    dualAxis,
+    plotRight,
+    plotWidth,
+    leftCeiling,
+    rightCeiling,
+    leftAxisTitle,
+    leftAxisColor,
+    rightAxisTitle,
+    rightAxisColor,
     series,
     xs: points.map((p) =>
-      Number((PLOT_LEFT + ((p.seconds - start) / span) * PLOT_WIDTH).toFixed(1)),
+      Number((PLOT_LEFT + ((p.seconds - start) / span) * plotWidth).toFixed(1)),
     ),
   };
 });
@@ -618,7 +741,15 @@ const hoveredReadout = computed(() => {
     }),
     entries: chart.series.map((s) => {
       const hit = s.points.find((pt) => pt.index === idx);
-      return { id: s.id, label: s.label, color: s.color, value: hit ? hit.value : null, y: hit?.y };
+      return {
+        id: s.id,
+        label: s.label,
+        color: s.color,
+        axis: s.axis,
+        dashed: s.dashed,
+        value: hit ? hit.value : null,
+        y: hit?.y,
+      };
     }),
   };
 });
@@ -735,27 +866,31 @@ const expandedSparklines = computed(() => {
   const id = expandedId.value;
   if (!id) return null;
   const points = viewTrend.value;
-  const dpsValues = points
-    .map((p) => p.operators[id]?.dps ?? null)
-    .filter((v): v is number => v !== null && Number.isFinite(v));
-  const hpsValues = points
-    .map((p) => p.operators[id]?.hps ?? null)
-    .filter((v): v is number => v !== null && Number.isFinite(v));
+  const dpsValues = showDamage.value
+    ? points
+        .map((p) => p.operators[id]?.dps ?? null)
+        .filter((v): v is number => v !== null && Number.isFinite(v))
+    : [];
+  const hpsValues = showHealing.value
+    ? points
+        .map((p) => p.operators[id]?.hps ?? null)
+        .filter((v): v is number => v !== null && Number.isFinite(v))
+    : [];
   const hasDps = dpsValues.some((v) => v > 0);
   const hasHps = hpsValues.some((v) => v > 0);
-  const maxVal = Math.max(
-    hasDps ? Math.max(...dpsValues) : 0,
-    hasHps ? Math.max(...hpsValues) : 0,
-    1,
-  );
-  const dps = hasDps
-    ? buildSparkline(points, (p) => p.operators[id]?.dps ?? null, 204, 50, maxVal)
-    : null;
-  const hps = hasHps
-    ? buildSparkline(points, (p) => p.operators[id]?.hps ?? null, 204, 50, maxVal)
-    : null;
+  // Scale DPS and HPS independently to their own peaks so HPS is never flattened by higher DPS.
+  const dps = hasDps ? buildSparkline(points, (p) => p.operators[id]?.dps ?? null, 204, 50) : null;
+  const hps = hasHps ? buildSparkline(points, (p) => p.operators[id]?.hps ?? null, 204, 50) : null;
   if (!dps && !hps) return null;
   return { dps, hps };
+});
+
+const inspectorGridClass = computed(() => {
+  const cols =
+    (showDamage.value ? 1 : 0) + (showHealing.value ? 1 : 0) + (expandedSparklines.value ? 1 : 0);
+  if (cols <= 1) return 'inspector-grid--one';
+  if (cols === 2) return 'inspector-grid--two';
+  return '';
 });
 
 async function copyBattleSummary() {
@@ -769,11 +904,13 @@ async function copyBattleSummary() {
     );
   }
   if (snap.gameSeconds !== null) headerParts.push(secondsLabel.value);
-  const lines = [
-    headerParts.join(' | '),
-    `${t('live.damageSummary')}: ${formatAmount(snap.total)} (${t('live.average')} ${formatRate(snap.averageDps)}, ${t('live.recent')} ${formatRate(snap.recentDps)}, ${t('live.peakDps')} ${formatRate(displayPeakDps.value)})`,
-  ];
-  if (snap.totalHealing !== null) {
+  const lines = [headerParts.join(' | ')];
+  if (showDamage.value) {
+    lines.push(
+      `${t('live.damageSummary')}: ${formatAmount(snap.total)} (${t('live.average')} ${formatRate(snap.averageDps)}, ${t('live.recent')} ${formatRate(snap.recentDps)}, ${t('live.peakDps')} ${formatRate(displayPeakDps.value)})`,
+    );
+  }
+  if (showHealing.value && snap.totalHealing !== null) {
     lines.push(
       `${t('live.healingSummary')}: ${formatAmount(snap.totalHealing)} (${t('live.averageHps')} ${formatRate(snap.averageHps)}, ${t('live.recentHps')} ${formatRate(snap.recentHps)}, ${t('live.peakHps')} ${formatRate(displayPeakHps.value)})`,
     );
@@ -1045,10 +1182,10 @@ const errorBanner = computed(() => {
       </div>
     </v-alert>
 
-    <!-- Elevated Dual Hero Telemetry Cards -->
-    <div class="telemetry-grid mb-3">
+    <!-- Elevated Dual / Single Hero Telemetry Cards -->
+    <div class="telemetry-grid mb-3" :class="{ 'telemetry-grid--single': !isDualDisplay }">
       <!-- Team Damage Card -->
-      <section class="telemetry-card telemetry-card--damage">
+      <section v-if="showDamage" class="telemetry-card telemetry-card--damage">
         <div class="telemetry-card-head">
           <div class="telemetry-title telemetry-title--damage">
             <span class="title-badge title-badge--damage">
@@ -1173,7 +1310,7 @@ const errorBanner = computed(() => {
       </section>
 
       <!-- Team Healing Card -->
-      <section class="telemetry-card telemetry-card--healing">
+      <section v-if="showHealing" class="telemetry-card telemetry-card--healing">
         <div class="telemetry-card-head">
           <div class="telemetry-title telemetry-title--healing">
             <span class="title-badge title-badge--healing">
@@ -1313,7 +1450,11 @@ const errorBanner = computed(() => {
               variant="tonal"
               color="primary"
             >
-              <v-btn value="team" size="x-small">{{ t('live.trendTeam') }}</v-btn>
+              <v-btn value="team" size="x-small">{{
+                isDualDisplay
+                  ? t('live.trendTeam')
+                  : t(showDamage ? 'live.damageSummary' : 'live.healingSummary')
+              }}</v-btn>
               <v-btn value="operators" size="x-small">{{ t('live.trendOperators') }}</v-btn>
             </v-btn-toggle>
             <span v-if="hoveredReadout" class="hover-time-pill tabular">
@@ -1323,15 +1464,33 @@ const errorBanner = computed(() => {
           <div class="d-flex align-center flex-wrap ga-3 text-caption tabular">
             <template v-if="hoveredReadout">
               <span v-for="entry in hoveredReadout.entries" :key="entry.id" class="legend-item">
-                <span class="legend-dot" :style="{ backgroundColor: entry.color }" />
+                <span
+                  :class="['legend-swatch', { 'legend-swatch--dashed': entry.dashed }]"
+                  :style="{
+                    backgroundColor: entry.dashed ? 'transparent' : entry.color,
+                    borderColor: entry.color,
+                  }"
+                />
                 <span>{{ entry.label }}</span>
+                <span v-if="trendChart.dualAxis" class="axis-tag">{{
+                  t(entry.axis === 'right' ? 'live.rightAxis' : 'live.leftAxis')
+                }}</span>
                 <strong>{{ formatRate(entry.value) }}</strong>
               </span>
             </template>
             <template v-else>
               <span v-for="s in trendChart.series" :key="s.id" class="legend-item">
-                <span class="legend-dot" :style="{ backgroundColor: s.color }" />
+                <span
+                  :class="['legend-swatch', { 'legend-swatch--dashed': s.dashed }]"
+                  :style="{
+                    backgroundColor: s.dashed ? 'transparent' : s.color,
+                    borderColor: s.color,
+                  }"
+                />
                 <span>{{ s.label }}</span>
+                <span v-if="trendChart.dualAxis" class="axis-tag">{{
+                  t(s.axis === 'right' ? 'live.rightAxis' : 'live.leftAxis')
+                }}</span>
                 <span class="text-medium-emphasis"
                   >{{ t('live.peak') }} {{ formatRate(s.peak) }}</span
                 >
@@ -1346,35 +1505,118 @@ const errorBanner = computed(() => {
           @mousemove="onChartMove"
           @mouseleave="hoveredIndex = null"
         >
+          <!-- Horizontal gridlines synchronized for both Left & Right Y-axes (0%, 25%, 50%, 75%, 100%) -->
           <line
-            v-for="step in 4"
+            v-for="step in 5"
             :key="`grid-${step}`"
             :x1="PLOT_LEFT"
-            :x2="PLOT_RIGHT"
-            :y1="PLOT_TOP + ((step - 1) / 3) * PLOT_HEIGHT"
-            :y2="PLOT_TOP + ((step - 1) / 3) * PLOT_HEIGHT"
+            :x2="trendChart.plotRight"
+            :y1="PLOT_TOP + ((step - 1) / 4) * PLOT_HEIGHT"
+            :y2="PLOT_TOP + ((step - 1) / 4) * PLOT_HEIGHT"
             class="trend-grid"
           />
-          <text :x="PLOT_LEFT - 8" :y="PLOT_TOP + 4" text-anchor="end" class="trend-axis">
-            {{ formatAxisRate(trendChart.ceiling) }}
+
+          <!-- Left Y-Axis (DPS, or HPS in HPS-only mode) -->
+          <line
+            :x1="PLOT_LEFT"
+            :x2="PLOT_LEFT"
+            :y1="PLOT_TOP"
+            :y2="PLOT_BOTTOM"
+            :stroke="trendChart.leftAxisColor"
+            class="trend-axis-spine"
+          />
+          <text
+            :x="PLOT_LEFT - 8"
+            :y="12"
+            text-anchor="end"
+            :fill="trendChart.leftAxisColor"
+            class="trend-axis-title"
+          >
+            {{ trendChart.leftAxisTitle }}
+          </text>
+          <text
+            :x="PLOT_LEFT - 8"
+            :y="PLOT_TOP + 4"
+            text-anchor="end"
+            :fill="trendChart.dualAxis ? trendChart.leftAxisColor : undefined"
+            class="trend-axis"
+          >
+            {{ formatAxisRate(trendChart.leftCeiling) }}
           </text>
           <text
             :x="PLOT_LEFT - 8"
             :y="PLOT_TOP + PLOT_HEIGHT / 2 + 4"
             text-anchor="end"
+            :fill="trendChart.dualAxis ? trendChart.leftAxisColor : undefined"
             class="trend-axis"
           >
-            {{ formatAxisRate(trendChart.ceiling / 2) }}
+            {{ formatAxisRate(trendChart.leftCeiling / 2) }}
           </text>
-          <text :x="PLOT_LEFT - 8" :y="PLOT_BOTTOM + 4" text-anchor="end" class="trend-axis">
+          <text
+            :x="PLOT_LEFT - 8"
+            :y="PLOT_BOTTOM + 4"
+            text-anchor="end"
+            :fill="trendChart.dualAxis ? trendChart.leftAxisColor : undefined"
+            class="trend-axis"
+          >
             0
           </text>
-          <text :x="PLOT_LEFT" :y="CHART_HEIGHT - 4" text-anchor="start" class="trend-axis">
+
+          <!-- Right Y-Axis (HPS in Dual-Axis mode) -->
+          <g v-if="trendChart.dualAxis && trendChart.rightCeiling !== null">
+            <line
+              :x1="trendChart.plotRight"
+              :x2="trendChart.plotRight"
+              :y1="PLOT_TOP"
+              :y2="PLOT_BOTTOM"
+              :stroke="trendChart.rightAxisColor"
+              class="trend-axis-spine"
+            />
+            <text
+              :x="trendChart.plotRight + 8"
+              :y="12"
+              text-anchor="start"
+              :fill="trendChart.rightAxisColor"
+              class="trend-axis-title"
+            >
+              {{ trendChart.rightAxisTitle }}
+            </text>
+            <text
+              :x="trendChart.plotRight + 8"
+              :y="PLOT_TOP + 4"
+              text-anchor="start"
+              :fill="trendChart.rightAxisColor"
+              class="trend-axis"
+            >
+              {{ formatAxisRate(trendChart.rightCeiling) }}
+            </text>
+            <text
+              :x="trendChart.plotRight + 8"
+              :y="PLOT_TOP + PLOT_HEIGHT / 2 + 4"
+              text-anchor="start"
+              :fill="trendChart.rightAxisColor"
+              class="trend-axis"
+            >
+              {{ formatAxisRate(trendChart.rightCeiling / 2) }}
+            </text>
+            <text
+              :x="trendChart.plotRight + 8"
+              :y="PLOT_BOTTOM + 4"
+              text-anchor="start"
+              :fill="trendChart.rightAxisColor"
+              class="trend-axis"
+            >
+              0
+            </text>
+          </g>
+
+          <!-- Bottom X-Axis Time Ticks -->
+          <text :x="PLOT_LEFT" :y="CHART_HEIGHT - 5" text-anchor="start" class="trend-axis">
             {{ t('live.secondsValue', { seconds: oneDecimalFormat.format(trendChart.start) }) }}
           </text>
           <text
-            :x="PLOT_LEFT + PLOT_WIDTH / 2"
-            :y="CHART_HEIGHT - 4"
+            :x="PLOT_LEFT + trendChart.plotWidth / 2"
+            :y="CHART_HEIGHT - 5"
             text-anchor="middle"
             class="trend-axis"
           >
@@ -1384,7 +1626,12 @@ const errorBanner = computed(() => {
               })
             }}
           </text>
-          <text :x="PLOT_RIGHT" :y="CHART_HEIGHT - 4" text-anchor="end" class="trend-axis">
+          <text
+            :x="trendChart.plotRight"
+            :y="CHART_HEIGHT - 5"
+            text-anchor="end"
+            class="trend-axis"
+          >
             {{ t('live.secondsValue', { seconds: oneDecimalFormat.format(trendChart.end) }) }}
           </text>
 
@@ -1401,7 +1648,7 @@ const errorBanner = computed(() => {
               :key="`ts-${idx}`"
               :d="stroke"
               :stroke="s.color"
-              class="trend-line"
+              :class="['trend-line', { 'trend-line--dashed': s.dashed }]"
             />
           </g>
 
@@ -1431,19 +1678,19 @@ const errorBanner = computed(() => {
     <section class="surface-card">
       <div class="table-toolbar">
         <v-tabs v-model="metric" density="compact" color="primary">
-          <v-tab value="damage">
+          <v-tab v-if="showDamage" value="damage">
             {{ t('live.damageTab') }}
             <span v-if="damageActiveCount > 0" class="tab-badge tabular">{{
               damageActiveCount
             }}</span>
           </v-tab>
-          <v-tab value="healing">
+          <v-tab v-if="showHealing" value="healing">
             {{ t('live.healingTab') }}
             <span v-if="healingActiveCount > 0" class="tab-badge tabular">{{
               healingActiveCount
             }}</span>
           </v-tab>
-          <v-tab value="all">
+          <v-tab v-if="isDualDisplay" value="all">
             {{ t('live.allTab') }}
             <span v-if="viewSnapshot.rows.length > 0" class="tab-badge tabular">{{
               viewSnapshot.rows.length
@@ -1954,12 +2201,12 @@ const errorBanner = computed(() => {
               </template>
             </tr>
 
-            <!-- Structured 3-Column Operator Telemetry Inspector -->
+            <!-- Structured Operator Telemetry Inspector -->
             <tr v-if="expandedId === row.id" class="detail-row">
               <td :colspan="tableColumnCount" class="detail-cell">
-                <div class="inspector-grid" :class="{ 'inspector-grid--two': !expandedSparklines }">
+                <div class="inspector-grid" :class="inspectorGridClass">
                   <!-- Col 1: Damage Breakdown -->
-                  <div class="inspector-block">
+                  <div v-if="showDamage" class="inspector-block">
                     <div class="inspector-head">
                       <span class="detail-tag detail-tag--damage">{{
                         t('live.operatorDamage')
@@ -1996,10 +2243,19 @@ const errorBanner = computed(() => {
                         >
                       </div>
                     </div>
+                    <div v-if="!showHealing" class="inspector-meta">
+                      <span v-if="tile" class="meta-pill meta-pill--board tabular">
+                        <span class="deployed-dot" />
+                        {{ tile.tile }} · {{ tile.elevation }}
+                      </span>
+                      <span class="meta-pill detail-id"
+                        >{{ t('live.codename') }}: {{ row.id }}</span
+                      >
+                    </div>
                   </div>
 
                   <!-- Col 2: Healing & Deployment Info -->
-                  <div class="inspector-block">
+                  <div v-if="showHealing" class="inspector-block">
                     <div class="inspector-head">
                       <span class="detail-tag detail-tag--healing">{{
                         t('live.operatorHealing')
@@ -2244,6 +2500,15 @@ const errorBanner = computed(() => {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
+}
+
+.telemetry-grid--single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.telemetry-grid--single .sparkline {
+  width: 196px;
+  height: 40px;
 }
 
 .telemetry-card {
@@ -2552,7 +2817,7 @@ const errorBanner = computed(() => {
 
 .trend-svg {
   width: 100%;
-  height: 158px;
+  height: 172px;
   display: block;
   cursor: crosshair;
 }
@@ -2561,6 +2826,17 @@ const errorBanner = computed(() => {
   stroke: rgba(var(--v-theme-on-surface), 0.1);
   stroke-width: 1;
   stroke-dasharray: 2 3;
+}
+
+.trend-axis-spine {
+  stroke-width: 1;
+  opacity: 0.36;
+}
+
+.trend-axis-title {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
 }
 
 .trend-axis {
@@ -2573,6 +2849,31 @@ const errorBanner = computed(() => {
   stroke-width: 2.1;
   stroke-linecap: round;
   stroke-linejoin: round;
+}
+
+.trend-line--dashed {
+  stroke-dasharray: 5 3.5;
+}
+
+.legend-swatch {
+  width: 10px;
+  height: 3px;
+  border-radius: 999px;
+  flex: 0 0 auto;
+}
+
+.legend-swatch--dashed {
+  height: 0;
+  border-top: 2px dashed;
+  border-radius: 0;
+}
+
+.axis-tag {
+  font-size: 0.66rem;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(var(--v-theme-on-surface), 0.07);
+  color: rgba(var(--v-theme-on-surface), 0.62);
 }
 
 .trend-area {
@@ -2856,6 +3157,10 @@ const errorBanner = computed(() => {
 
 .inspector-grid--two {
   grid-template-columns: minmax(210px, 1.25fr) minmax(195px, 1fr);
+}
+
+.inspector-grid--one {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .inspector-block {
