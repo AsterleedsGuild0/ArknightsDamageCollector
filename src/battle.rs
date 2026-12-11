@@ -106,15 +106,20 @@ impl Decoder {
             return Ok(Snapshot::Waiting);
         };
         let operators = reader.operators(&battle)?;
+        // The counters stand once nothing they were read from has moved.
+        reader.same_battle(&battle)?;
         // Units stand on the map only during a battle; preparation has none to place. Their
-        // places are an extra: a board that cannot be read, or moves while it is read, leaves
-        // the damage frame without one rather than losing the frame.
+        // places are an extra: a board that cannot be read, or that the game moved on from
+        // while it was read, leaves the damage frame without one rather than losing the frame.
         let board = if battle.side == 1 {
-            reader.board(&battle).ok().flatten()
+            reader
+                .board(&battle)
+                .ok()
+                .flatten()
+                .filter(|_| reader.same_battle(&battle).is_ok())
         } else {
             None
         };
-        reader.same_battle(&battle)?;
         let (identity, frame, time) = (battle.identity, battle.frame(), battle.time());
         if self.last.is_none_or(|(previous, last_frame, last_time)| {
             identity != previous || frame < last_frame || time < last_time
@@ -962,6 +967,35 @@ mod tests {
         // Two cells naming the operator's tile leave its place unknown.
         scene.put(GRID + ARRAY_DATA, &4u16.to_le_bytes());
         assert_eq!(live(&mut decoder, &scene).board.unwrap().units, []);
+    }
+
+    #[test]
+    fn a_clock_tick_during_the_board_read_keeps_the_damage_frame_without_a_board() {
+        struct Ticking<'a> {
+            scene: &'a Scene,
+            placing: Cell<bool>,
+        }
+        impl Memory for Ticking<'_> {
+            fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
+                self.scene.read(address, bytes)?;
+                if address == ITEMS + ARRAY_DATA {
+                    self.placing.set(true);
+                }
+                if address == CLOCK_AT && self.placing.get() {
+                    bytes[1] ^= 1;
+                }
+                Ok(())
+            }
+        }
+        let scene = Scene::new();
+        let mut decoder = Decoder::default();
+        assert!(live(&mut decoder, &scene).board.is_some());
+        let ticking = Ticking {
+            scene: &scene,
+            placing: Cell::new(false),
+        };
+        let frame = live(&mut decoder, &ticking);
+        assert_eq!((frame.board, frame.operators.len()), (None, 1));
     }
 
     #[test]

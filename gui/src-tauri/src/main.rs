@@ -103,17 +103,21 @@ fn load_settings(app: AppHandle) -> Result<Settings, Error> {
     read_settings(&settings_path(&app)?)
 }
 
+/// Saves the form. `base` holds the widget coordinates the form read: one it did not change
+/// keeps the saved value, so a snapshot taken before a move in the game does not undo the move.
 #[tauri::command]
 async fn save_settings(
     app: AppHandle,
     session: State<'_, Session>,
-    settings: Settings,
+    mut settings: Settings,
+    base: OverlayConfig,
 ) -> Result<(), Error> {
     settings.validate()?;
     let path = settings_path(&app)?;
     let mut lifecycle = lock(&session.lifecycle);
     {
         let _file = lock(&session.settings);
+        settings.keep_layout(&base, &read_settings(&path)?);
         write_settings(&path, &settings)?;
     }
     session

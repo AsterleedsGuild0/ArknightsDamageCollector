@@ -62,12 +62,24 @@ export const useSettingsStore = defineStore('settings', () => {
   }
 
   async function write(settings: DisplaySettings): Promise<boolean> {
-    if (saving.value) return false;
+    if (saving.value || !saved.value) return false;
     saving.value = true;
     try {
       // Keep a detached snapshot; edits made while the file is being written stay in the draft.
       const sent = structuredClone(toRaw(settings));
-      await saveSettings(sent);
+      const base: Layout = {};
+      for (const id of positionedIds) {
+        const { x, y, scale } = saved.value.overlay.widgets[id];
+        base[id] = { x, y, scale };
+      }
+      await saveSettings(sent, base);
+      // Moves made in the game since the form read the settings stay: each one is reported,
+      // and those reported while the save ran are in `saved` already.
+      const moved = saved.value.overlay.widgets;
+      for (const id of positionedIds)
+        for (const key of ['x', 'y', 'scale'] as const)
+          if (sent.overlay.widgets[id][key] === base[id]?.[key])
+            sent.overlay.widgets[id][key] = moved[id][key];
       saved.value = sent;
       failure.value = null;
       return true;

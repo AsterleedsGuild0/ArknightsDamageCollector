@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import type { Layout } from './overlayConfig';
 
 /** Mirrors `Language` in `src-tauri/src/settings.rs`; `system` follows the system language. */
 export type Language = 'system' | 'en' | 'zh-CN';
@@ -74,7 +75,9 @@ export type CommandError =
     };
 
 export const loadSettings = () => invoke<Settings>('load_settings');
-export const saveSettings = (settings: Settings) => invoke<void>('save_settings', { settings });
+/** `base`: the widget coordinates the form read; one the form did not change stays as saved. */
+export const saveSettings = (settings: Settings, base: Layout) =>
+  invoke<void>('save_settings', { settings, base });
 /** Starts the overlay in `language`, the one the GUI shows. */
 export const startOverlay = (language: Language) => invoke<void>('start_overlay', { language });
 export const stopOverlay = () => invoke<void>('stop_overlay');

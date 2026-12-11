@@ -49,6 +49,14 @@ impl Language {
     }
 }
 
+/// The widgets with a place of their own, and the fields a move or scale in the game changes.
+const PLACED: [&str; 3] = ["meter", "status", "curve"];
+const COORDINATES: [&str; 3] = ["x", "y", "scale"];
+
+fn coordinate<'a>(overlay: &'a OverlayConfig, id: &str, key: &str) -> Option<&'a Value> {
+    overlay.get("widgets")?.get(id)?.get(key)
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -99,18 +107,32 @@ impl Settings {
         args
     }
 
+    /// For a save: a coordinate the form left as it read it (`base`, by widget) keeps the value
+    /// in `disk`, which a move in the game may have written since.
+    pub fn keep_layout(&mut self, base: &OverlayConfig, disk: &Settings) {
+        for id in PLACED {
+            for key in COORDINATES {
+                let Some(current) = coordinate(&disk.overlay, id, key) else {
+                    continue;
+                };
+                if coordinate(&self.overlay, id, key) == base.get(id).and_then(|at| at.get(key)) {
+                    object(object(&mut self.overlay, "widgets"), id)
+                        .insert(key.into(), current.clone());
+                }
+            }
+        }
+    }
+
     /// Merge only coordinates of positioned widgets and return exactly those fields for the GUI.
     pub fn merge_layout(&mut self, mut layout: OverlayConfig) -> OverlayConfig {
         layout.retain(|id, position| {
-            if !matches!(id.as_str(), "meter" | "status" | "curve") {
+            if !PLACED.contains(&id.as_str()) {
                 return false;
             }
             let Some(coords) = position.as_object_mut() else {
                 return false;
             };
-            coords.retain(|key, value| {
-                matches!(key.as_str(), "x" | "y" | "scale") && value.is_number()
-            });
+            coords.retain(|key, value| COORDINATES.contains(&key.as_str()) && value.is_number());
             if coords.is_empty() {
                 return false;
             }
@@ -300,6 +322,28 @@ mod tests {
                     "status":{"scale":2}, "curve":{"x":0.2}
                 }
             })
+        );
+    }
+
+    #[test]
+    fn a_save_keeps_coordinates_moved_since_the_form_read_them() {
+        let settings = |overlay: &str| Settings {
+            overlay: serde_json::from_str(overlay).unwrap(),
+            ..Settings::default()
+        };
+        // The form read x 0.1 and scale 1; since then the widget was dragged to 0.7 and
+        // scaled to 1.5 in the game, and the user set scale 2 and another option in the form.
+        let disk = settings(
+            r#"{"widgets":{"meter":{"x":0.7,"scale":1.5,"maxRows":8},"curve":{"y":0.4}}}"#,
+        );
+        let base =
+            serde_json::from_str(r#"{"meter":{"x":0.1,"scale":1},"curve":{"y":0.4}}"#).unwrap();
+        let mut sent =
+            settings(r#"{"widgets":{"meter":{"x":0.1,"scale":2,"maxRows":5},"curve":{"y":0.4}}}"#);
+        sent.keep_layout(&base, &disk);
+        assert_eq!(
+            Value::Object(sent.overlay),
+            serde_json::json!({"widgets":{"meter":{"x":0.7,"scale":2,"maxRows":5},"curve":{"y":0.4}}})
         );
     }
 }
