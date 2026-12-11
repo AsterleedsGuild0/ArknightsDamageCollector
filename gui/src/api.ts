@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import type { Channel } from '@tauri-apps/api/core';
 import type { Layout } from './overlayConfig';
 
 /** Mirrors `Language` in `src-tauri/src/settings.rs`; `system` follows the system language. */
@@ -114,3 +115,65 @@ export const systemLanguages = () => invoke<string[]>('system_languages');
 export const operatorTable = () => invoke<CurrentOperatorTable>('operator_table');
 /** Saves downloaded data as the operator name table if it is one. */
 export const saveOperators = (data: string) => invoke<SavedOperators>('save_operators', { data });
+
+export interface RuntimeCapabilities {
+  nativeStats: boolean;
+}
+
+export type LivePhase =
+  | 'starting'
+  | 'waitingGame'
+  | 'waitingBattle'
+  | 'waitingDamage'
+  | 'syncing'
+  | 'live'
+  | 'paused'
+  | 'stalled'
+  | 'delayed'
+  | 'ended'
+  | 'stopped'
+  | 'error';
+
+export interface LiveRow {
+  id: string;
+  name: string;
+  total: number;
+  averageDps: number | null;
+  recentDps: number | null;
+  healing: number | null;
+  averageHps: number | null;
+  recentHps: number | null;
+  physical: number;
+  arts: number;
+  trueDamage: number;
+  elemental: number;
+  share: number;
+}
+
+export interface LiveSnapshot {
+  phase: LivePhase;
+  detail: string | null;
+  revision: number;
+  observedAt: number | null;
+  gameSeconds: number | null;
+  round: number | null;
+  groupState: 'active' | 'lastObserved' | 'ended' | 'carriedForward' | null;
+  total: number | null;
+  averageDps: number | null;
+  rows: LiveRow[];
+  totalHealing: number | null;
+  averageHps: number | null;
+  recentHps: number | null;
+  board: {
+    level: string;
+    width: number;
+    height: number;
+    units: { key: string; col: number; row: number; height: number }[];
+  } | null;
+}
+
+export const runtimeCapabilities = () => invoke<RuntimeCapabilities>('runtime_capabilities');
+export const subscribeLive = (onEvent: Channel<LiveSnapshot>) =>
+  invoke<void>('subscribe_live', { onEvent });
+export const liveAction = (action: 'pause' | 'resume' | 'showGame') =>
+  invoke<void>('live_action', { action });

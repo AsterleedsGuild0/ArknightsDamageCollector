@@ -2,6 +2,8 @@
 
 English | [简体中文](README.zh-CN.md)
 
+The Apple Silicon [macOS real-time DPS/HPS app](macos/README.md) reuses an existing verified client, with the shared Tauri frontend and widget settings, automatic startup, and native damage/status/chart/operator-label windows. It is not a fresh-user installer; final settlement capture and game performance remain limited. The Windows implementation below is unchanged.
+
 A standalone Windows x64 Rust console program. It reads only the cumulative damage and healing of each operator in the Garrison Protocol (卫戍协议) mode from the official Arknights PC client, and during battles the tiles your deployed operators stand on. It does not capture network traffic or produce per-hit logs. The first supported target is the battle layout of PC client `2.8.01`. Other game versions, and readings that fail validation, are not supported.
 
 **Read-only does not mean risk-free.** Reading the game process may violate the game's terms of service or trigger its protection mechanisms. The program does not modify or inject into the game, does not try to bypass protection, and never elevates the collector itself. The collector only prevents a second instance of itself; do not run other tools that read the same game process at the same time.
@@ -78,6 +80,17 @@ In ordinary combat the local completion flag can end your battle before other pl
 For a given round, take the total damage from the last snapshot; do not sum cumulative values across frames. If the counter table disappears during settlement, the end frame reuses the last valid counters of the same round and flags where they came from. If the game later provides a settlement correction, the correction is recorded. Missing data, insufficient permissions, and structure mismatches never produce zero values.
 
 The first version does not record the leaderboard or teammate damage. A future collector for Arch Linux may write the same format with its own implementation; it does not have to share the Windows reading code.
+
+## JSONL v2 (macOS metrics)
+
+The macOS metrics reader writes the same cumulative damage and healing fields as the current Windows v2 format. Its optional board positions feed the live labels but are not persisted in macOS captures. Snapshots containing healing use `schema_version: 2`; legacy damage-only samples retain v1. Grouping, cumulative-counter and settlement rules are unchanged. Consumers must check the version; the existing v1-only replay viewer does not accept v2.
+
+| Field | Meaning |
+| --- | --- |
+| `schema_version` | `2` when healing counters are supplied |
+| `operators.<key>.healing` | Nonnegative cumulative client healing counter, separate from all damage totals; absent means unavailable, never zero |
+
+Average HPS divides healing by `game_seconds`; recent HPS uses observed counter differences within the last five game seconds. The counter's treatment of overhealing is not yet verified.
 
 ## Verification
 

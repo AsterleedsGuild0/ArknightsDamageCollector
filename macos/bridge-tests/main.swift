@@ -1,0 +1,126 @@
+import Foundation
+
+do {
+    var count = 0
+    func expect(_ value: Bool, _ reason: String) throws { count += 1; try checked(value, reason) }
+    let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+    let names = LiveNames(resources: directory, tableURL: nil, language: "zh-CN")
+    var now = 1.0
+    var states: [LivePresentation] = []
+    let session = LiveSession(resources: directory, captureDirectory: directory.appendingPathComponent("unused"),
+                              names: names, clock: { now }, publish: { states.append($0) })
+    func sample(_ frame: Int, _ seconds: Double, _ total: Double, token: String = "test") -> Sample {
+        Sample(status: "live", reason: nil, layout: "test-fixture", battle_token: token,
+               frame: frame, game_seconds: seconds, ended: 0,
+               operators: ["char_4166_varkis": Damage(physical: total, arts: 0, true_damage: 0, elemental: 0)],
+               observed_epoch: 1000 + seconds)
+    }
+    session.connected = true
+    try session.accept(sample(30, 1, 100)); now = 2
+    try session.accept(sample(60, 2, 250))
+    try expect(states.last?.total == 250 && states.last?.averageDps == 125, "Cumulative snapshots and game-time average reach the presentation")
+    try expect(states.last?.rows.first?.recentDps == 150 && states.last?.phase == "live", "Recent DPS is streamed while live")
+    try expect(states.last?.rows.first?.name == "摆渡人", "The bridge reads bundled operator names")
+    let json = try JSONEncoder().encode(states.last!)
+    let decoded = try JSONDecoder().decode(LivePresentation.self, from: json)
+    try expect(decoded.total == 250 && decoded.observedAt == 1002000, "The presentation survives the wire format")
+    session.pause()
+    try expect(states.last?.phase == "paused" && states.last?.total == 250 && states.last?.rows.first?.recentDps == nil, "Pause preserves totals without a stale recent DPS")
+    session.monitoring = true; session.connected = true; now = 10
+    try session.accept(sample(300, 10, 1000))
+    try expect(states.last?.round == 1 && states.last?.rows.first?.recentDps == nil, "Resume keeps the round and does not count the unobserved gap")
+    now = 14; session.refreshHealth()
+    try expect(states.last?.phase == "delayed" && states.last?.total == 1000, "A stalled pipe is visibly delayed")
+    now = 15; try session.accept(sample(3, 0.1, 15, token: "next"))
+    try expect(states.last?.round == 2 && states.last?.total == 15, "A new round never adds previous totals")
+    var invalid = sample(6, 0.2, 99, token: "next")
+    invalid.operators?["char_4166_varkis"]?.physical = -1
+    var rejected = false
+    do { try session.accept(invalid) } catch { rejected = true }
+    try expect(rejected && session.history.display?.last.operators?["char_4166_varkis"]?.total == 15, "Invalid damage never replaces observed counters")
+    try session.accept(Sample(status: "waiting", reason: nil, layout: nil, battle_token: nil,
+                              frame: nil, game_seconds: nil, ended: nil, operators: nil, observed_epoch: 2000))
+    try expect(states.last?.observedAt == 1000100 && states.last?.total == 15,
+               "Waiting retains the damage observation timestamp, not the latest status timestamp")
+    try expect(states.last?.totalHealing == nil && states.last?.rows.first?.healing == nil,
+               "Legacy damage-only samples do not fabricate zero healing")
+
+    func healingSample(_ frame: Int, _ seconds: Double, _ healing: Double, ended: Int = 0) -> Sample {
+        Sample(status: "live", reason: nil, layout: "test-fixture", battle_token: "healing",
+               frame: frame, game_seconds: seconds, ended: ended,
+               operators: ["char_test_medic": Damage(physical: 0, arts: 0, true_damage: 0, elemental: 0, healing: healing)],
+               observed_epoch: 2000 + seconds)
+    }
+    now = 16; try session.accept(healingSample(30, 1, 100))
+    try expect(states.last?.phase == "live" && states.last?.total == 0 && states.last?.totalHealing == 100,
+               "A healing-only operator starts live statistics without damage")
+    now = 17; try session.accept(healingSample(60, 2, 300))
+    try expect(states.last?.totalHealing == 300 && states.last?.averageHps == 150 && states.last?.recentHps == 200,
+               "HPS uses cumulative healing and game time without adding snapshots")
+    try expect(states.last?.rows.first?.healing == 300 && states.last?.rows.first?.averageHps == 150 && states.last?.rows.first?.recentHps == 200,
+               "Per-operator healing reaches the presentation independently of DPS")
+    let healingJSON = try JSONEncoder().encode(states.last!)
+    let healingDecoded = try JSONDecoder().decode(LivePresentation.self, from: healingJSON)
+    try expect(healingDecoded.totalHealing == 300 && healingDecoded.rows.first?.healing == 300,
+               "Healing survives the presentation wire format")
+    let captureDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("adc-hps-tests-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: captureDirectory) }
+    let recorder = CaptureRecorder(directory: captureDirectory)
+    try recorder.append(session.history.display!)
+    let recorded = try JSONDecoder().decode(CaptureEntry.self, from: Data(contentsOf: recorder.url))
+    try expect(recorded.schema_version == 2 && recorded.operators["char_test_medic"]?.healing == 300,
+               "Healing is recorded as JSONL v2")
+    let old = try JSONDecoder().decode(Damage.self, from: Data(#"{"physical":5,"arts":0,"true_damage":0,"elemental":0}"#.utf8))
+    try expect(old.healing == nil && old.valid, "Missing legacy healing remains unknown")
+    var negativeHealing = healingSample(90, 3, -1)
+    var healingRejected = false
+    do { try session.accept(negativeHealing) } catch { healingRejected = true }
+    try expect(healingRejected && states.last?.totalHealing == 300, "Invalid healing cannot overwrite a valid sample")
+    negativeHealing.operators?["char_test_medic"]?.healing = .infinity
+    try expect(!negativeHealing.isValid, "Nonfinite healing is rejected")
+    session.pause()
+    try expect(states.last?.totalHealing == 300 && states.last?.recentHps == nil && states.last?.rows.first?.recentHps == nil,
+               "Pause retains healing while clearing recent HPS")
+    session.monitoring = true; session.connected = true
+    now = 18; try session.accept(healingSample(300, 10, 1000))
+    try expect(states.last?.recentHps == nil, "Resume does not compute HPS across an unobserved gap")
+    now = 19; try session.accept(healingSample(330, 11, 1200))
+    try expect(states.last?.recentHps == 200, "Recent HPS resumes after two observations")
+    now = 23; session.refreshHealth()
+    try expect(states.last?.phase == "delayed" && states.last?.recentHps == nil && states.last?.totalHealing == 1200,
+               "Delayed data clears recent HPS without losing cumulative healing")
+    let previousGroup = states.last!.round!
+    now = 24; try session.accept(healingSample(360, 12, 50))
+    try expect(states.last?.round == previousGroup + 1 && states.last?.totalHealing == 50 && states.last?.recentHps == nil,
+               "A healing counter reset starts a new group instead of a negative rate")
+    var cleared = healingSample(390, 13, 50, ended: 1); cleared.operators = [:]
+    now = 25; try session.accept(cleared)
+    try expect(states.last?.totalHealing == 50 && states.last?.groupState == "carriedForward",
+               "Empty settlement carries healing with its explicit provenance")
+    var mixed = healingSample(30, 1, 0)
+    mixed.operators?["char_guard"] = Damage(physical: 100, arts: 0, true_damage: 0, elemental: 0, healing: 0)
+    now = 26; try session.accept(mixed)
+    try expect(states.last?.totalHealing == 0 && states.last?.averageHps == 0 && states.last?.total == 100,
+               "Observed zero healing is distinct from unavailable healing and does not change DPS")
+    mixed.frame = 60; mixed.game_seconds = 2; mixed.operators?["char_new_medic"] = Damage(physical: 0, arts: 0, true_damage: 0, elemental: 0, healing: 50)
+    now = 27; try session.accept(mixed)
+    try expect(states.last?.totalHealing == 50 && states.last?.recentHps == nil,
+               "A new healer contributes to totals but needs an observed baseline for recent group HPS")
+    mixed.frame = 90; mixed.game_seconds = 3; mixed.operators?["char_guard"]?.healing = nil
+    now = 28; try session.accept(mixed)
+    try expect(states.last?.totalHealing == nil, "Partial healing availability cannot masquerade as a complete team total")
+    var preparation = healingSample(120, 4, 2000); preparation.battle_active = false
+    now = 29; try session.accept(preparation)
+    try expect(states.last?.phase == "waitingBattle" && states.last?.totalHealing != 2000,
+               "Preparation counters never become a live battle")
+    var nextBattle = healingSample(0, 0, 0); nextBattle.battle_active = true; nextBattle.operators = [:]
+    now = 30; try session.accept(nextBattle)
+    try expect(states.last?.rows.isEmpty == true && states.last?.total == nil,
+               "The previous board clears at battle start before the first hit")
+    nextBattle.frame = 30; nextBattle.game_seconds = 1
+    nextBattle.operators = ["char_test_medic": Damage(physical: 100, arts: 0, true_damage: 0, elemental: 0, healing: 50)]
+    now = 31; try session.accept(nextBattle)
+    try expect(states.last?.total == 100 && states.last?.totalHealing == 50,
+               "The new battle starts from its own observed counters")
+    print("Native bridge: \(count) assertions passed; synthetic fixtures only")
+} catch { fputs("\(error)\n", stderr); exit(1) }

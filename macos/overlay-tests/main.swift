@@ -1,0 +1,157 @@
+import AppKit
+import Foundation
+
+do {
+    NSApplication.shared.setActivationPolicy(.accessory)
+    var checks = 0
+    func expect(_ value: Bool, _ message: String) throws { checks += 1; try checked(value, message) }
+    let config = try OverlayConfiguration(data: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])))
+    try expect(config.widget("meter").enabled && !config.widget("curve").enabled, "Shared defaults are consumed without a second schema")
+    config.replace(["widgets": ["meter": ["scale": 99, "opacity": -3, "maxRows": 2, "background": "invalid"],
+                                "curve": ["enabled": true, "metric": "hps", "palette": ["#123456"]]]])
+    try expect(config.widget("meter").scale == 4 && config.widget("meter").number("opacity") == 0.1,
+               "Invalid numeric settings stay inside shared limits")
+    try expect(config.widget("meter").text("background") == "#101418C8" && config.widget("status").enabled,
+               "Partial objects preserve each widget's defaults")
+    try expect((config.widget("curve").values["palette"] as? [String])?.count == 8, "Partial palettes preserve every color slot")
+    config.replace(["widgets": ["meter": ["enabled": 1, "scale": true]]])
+    try expect(config.widget("meter").enabled && config.widget("meter").scale == 1, "Booleans cannot masquerade as numeric settings")
+    let moved = config.move("meter", x: -5, y: 2, scale: 0.1)
+    try expect(moved == ["x": 0, "y": 1, "scale": 0.25] && config.widget("status").number("x") == 0.01,
+               "Editing changes only the chosen widget and clamps its layout")
+    try expect(config.move("heads", x: 0.5).isEmpty, "World-position labels cannot acquire a screen anchor")
+    config.replace([:])
+
+    config.move("meter", x: 0.7, y: 0.4, scale: 1.5)
+    let appearance = OverlayUpdate(data: Data(#"{"revision":4,"config":{"widgets":{"meter":{"maxRows":5}}}}"#.utf8))!
+    config.update(appearance)
+    try expect(config.revision == 4 && config.widget("meter").number("x") == 0.7 &&
+               config.widget("meter").number("y") == 0.4 && config.widget("meter").scale == 1.5 &&
+               config.widget("meter").number("maxRows") == 5,
+               "A delayed appearance save preserves the position and scale changed by a gesture")
+    let reset = OverlayUpdate(data: Data(#"{"revision":5,"config":{"widgets":{"meter":{"scale":2}}}}"#.utf8))!
+    config.update(reset)
+    try expect(config.widget("meter").scale == 2 && config.widget("meter").number("x") == 0.7,
+               "An explicit scale edit replaces scale without restoring a stale position")
+    try expect(OverlayUpdate(data: Data(#"{"revision":-1,"config":{}}"#.utf8)) == nil &&
+               OverlayUpdate(data: Data(#"{"revision":true,"config":{}}"#.utf8)) == nil &&
+               OverlayUpdate(data: Data(#"{"revision":1,"config":[]}"#.utf8)) == nil,
+               "Invalid revision and configuration envelopes are rejected")
+    config.replace([:])
+
+    var layouts = PendingOverlayLayouts()
+    layouts.append(4, "meter", ["x": 0.7])
+    layouts.append(5, "meter", ["scale": 2.2])
+    let oldMove = layouts.take()!
+    try expect(oldMove.revision == 4 && oldMove.layout == ["meter": ["x": 0.7]],
+               "Pending old positions keep their original revision so the GUI can reject stale fields")
+    let newScale = layouts.take()!
+    try expect(newScale.revision == 5 && newScale.layout == ["meter": ["scale": 2.2]] && layouts.take() == nil,
+               "Scaling reports only scale and cannot undo a newer form position")
+    layouts.append(4, "meter", ["x": 0.1])
+    layouts.append(5, "meter", ["x": 0.8])
+    let latestMove = layouts.take()!
+    try expect(latestMove.revision == 5 && latestMove.layout == ["meter": ["x": 0.8]] && layouts.take() == nil,
+               "Repeated coordinates coalesce to the latest gesture without growing a queue")
+    let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(newScale)) as! [String: Any]
+    try expect((encoded["revision"] as? NSNumber)?.uint64Value == 5 &&
+               (encoded["layout"] as? [String: [String: Double]]) == ["meter": ["scale": 2.2]],
+               "The Swift layout wire envelope matches the upstream revision and layout contract")
+    layouts.append(6, "heads", ["x": 0.2]); layouts.append(6, "meter", ["color": 1, "x": .nan])
+    try expect(layouts.take() == nil, "Only finite placed coordinates enter the bounded output queue")
+
+    func row(_ id: String, damage: Double, healing: Double?, rate: Double?) -> LiveRow {
+        LiveRow(id: id, name: id, total: damage, averageDps: damage, recentDps: rate,
+                healing: healing, averageHps: healing, recentHps: rate.map { $0 / 2 },
+                physical: damage, arts: 0, trueDamage: 0, elemental: 0, share: 0.5)
+    }
+    let history = OverlayHistory()
+    var snapshot = LivePresentation(phase: "live", gameSeconds: 1, round: 1)
+    snapshot.rows = [row("char_guard", damage: 200, healing: 0, rate: 10), row("char_medic", damage: 10, healing: 100, rate: 20)]
+    history.observe(snapshot, now: 1)
+    snapshot.gameSeconds = 2; history.observe(snapshot, now: 2)
+    let (_, healing) = history.series(metric: "hps", total: false, window: 60)
+    try expect(healing.count == 1 && healing[0].id == "char_medic", "Healing curves omit operators who have never healed")
+    let (start, damage) = history.series(metric: "damage", total: false, window: 60, limit: 1)
+    try expect(start == 1 && damage.count == 1 && damage[0].id == "char_guard", "Curves start at the first observation and select top counters")
+    let (_, total) = history.series(metric: "hps", total: true, window: 60)
+    try expect(total[0].points.last?.1 == 15, "Total HPS sums known operator rates rather than cumulative healing")
+    snapshot.gameSeconds = 3; snapshot.rows[0] = row("char_guard", damage: 250, healing: 0, rate: nil)
+    history.observe(snapshot, now: 3)
+    try expect(history.series(metric: "dps", total: true, window: 60).1[0].points.last?.1 == nil,
+               "Unknown rates break a curve instead of becoming zero")
+    history.observe(snapshot, now: 4)
+    try expect(history.points.count == 3, "Repeated presentation updates do not duplicate chart samples")
+    snapshot.phase = "ended"; history.observe(snapshot, now: 5)
+    try expect(history.visible(keepSeconds: 3, now: 7) && !history.visible(keepSeconds: 3, now: 8), "Retention expires using elapsed wall time")
+    try expect(history.visible(keepSeconds: 0, now: 1000), "Zero retention keeps the previous round")
+    snapshot.round = 2; snapshot.gameSeconds = 0.5; snapshot.phase = "live"
+    history.observe(snapshot, now: 9)
+    try expect(history.points.count == 1 && history.points[0].seconds == 0.5, "A new round cannot join the previous curve")
+
+    let retained = OverlayHistory()
+    var result = LivePresentation(phase: "live", gameSeconds: 10, round: 1)
+    result.rows = [row("char_guard", damage: 500, healing: 0, rate: 100),
+                   row("char_medic", damage: 0, healing: 300, rate: 40)]
+    retained.observe(result, now: 10)
+    result.phase = "waitingBattle"
+    result.rows = [row("char_guard", damage: 500, healing: 0, rate: nil),
+                   row("char_medic", damage: 0, healing: 300, rate: nil)]
+    retained.observe(result, now: 11)
+    retained.observe(result, now: 12)
+    try expect(retained.latest.rows[0].recentDps == 100 && retained.latest.rows[1].recentHps == 20,
+               "Repeated preparation updates preserve the last battle's observed DPS and HPS")
+    let retainedText = overlayMeter(retained.latest, widget: config.widget("meter"), chinese: true).operations.compactMap { op -> String? in
+        if case let .text(value, _, _, _) = op { return value }; return nil
+    }
+    try expect(retainedText.contains(where: { $0.contains("上场结果") }) && retainedText.contains("100/s"),
+               "Retained rates are labelled as the previous battle rather than live collection")
+    try expect(retained.points.count == 1, "Retention does not append fictitious chart observations")
+    result.phase = "delayed"; retained.observe(result, now: 13)
+    try expect(retained.latest.rows[0].recentDps == nil && retained.latest.rows[1].recentHps == nil,
+               "A delayed stream cannot keep showing stale rates as current")
+    result.phase = "ended"; retained.observe(result, now: 14)
+    try expect(retained.latest.rows[1].recentHps == nil, "Settlement does not invent rates missing before the transition")
+    result.phase = "live"; result.round = 2; result.gameSeconds = 1
+    retained.observe(result, now: 15)
+    try expect(retained.latest.rows[0].recentDps == nil && retained.latest.rows[1].recentHps == nil,
+               "No previous battle rates survive a new round")
+
+    let baseline = DamageHistory()
+    for (seconds, amount) in [(0.0, 1.0), (0.5, 101.0)] {
+        _ = baseline.observe(Sample(status: "live", battle_token: "short", frame: Int(seconds * 30),
+            game_seconds: seconds, ended: 0, operators: ["char_guard": Damage(physical: amount, arts: 0, true_damage: 0, elemental: 0, healing: amount)], observed_epoch: seconds + 100))
+    }
+    try expect(baseline.recentDPS(for: "char_guard") == nil && baseline.recentHPS() == nil,
+               "Like Windows, recent DPS and HPS require at least one observed game second")
+    _ = baseline.observe(Sample(status: "live", battle_token: "short", frame: 30,
+        game_seconds: 1, ended: 0, operators: ["char_guard": Damage(physical: 201, arts: 0, true_damage: 0, elemental: 0, healing: 201)], observed_epoch: 101))
+    try expect(baseline.recentDPS(for: "char_guard") == 200 && baseline.recentHPS() == 200,
+               "Rates become available when the observed span reaches one second")
+
+    let gameHistory = DamageHistory()
+    for (seconds, damage) in [(0.0, 1.0), (2.0, 101.0), (5.5, 551.0)] {
+        _ = gameHistory.observe(Sample(status: "live", battle_token: "fixture", frame: Int(seconds * 30),
+            game_seconds: seconds, ended: 0, operators: ["char_guard": Damage(physical: damage, arts: 0, true_damage: 0, elemental: 0, healing: damage)], observed_epoch: seconds + 100))
+    }
+    try expect(gameHistory.recentDPS(for: "char_guard") == 100 && gameHistory.recentHPS(for: "char_guard") == 100,
+               "The recent window includes the nearest sample at or before five seconds")
+
+    let placement = OverlayPlacement(level: "Activities/ACT3AUTOCHESS/level_act3autochess_m01", width: 55, height: 36,
+                                    units: [OverlayUnit(key: "char_guard", col: 4, row: 31, height: 0)])
+    let spot = OverlayCamera(placement: placement, size: CGSize(width: 5120, height: 2160))!.spot(placement.units[0])
+    try expect(abs(spot.point.x - 2398.5) < 4 && abs(spot.point.y - 1032) < 5, "Camera matches the upstream measured battle position")
+    try expect(OverlayCamera(placement: placement, size: CGSize(width: 1920, height: 1200)) == nil,
+               "An uncalibrated narrow viewport does not display misleading labels")
+    let mixed = OverlayPlacement(level: placement.level, width: 55, height: 36, units: placement.units + [OverlayUnit(key: "char_medic", col: 5, row: 16, height: 0)])
+    try expect(OverlayCamera(placement: mixed, size: CGSize(width: 1920, height: 1080)) == nil,
+               "Mixed camera regions do not place labels")
+    let invalid = OverlayPlacement(level: placement.level, width: 55, height: 36, units: [OverlayUnit(key: "char_x", col: 999, row: 31, height: 0)])
+    try expect(!invalid.valid, "Out-of-map tiles are rejected")
+    let picture = overlayMeter(snapshot, widget: config.widget("meter"), chinese: true)
+    try expect(picture.size.width > 0 && picture.size.height > 0 && picture.size.width < 2000,
+               "Native font measurement produces bounded, nonempty widgets")
+    let text = picture.operations.compactMap { op -> String? in if case let .text(value, _, _, _) = op { return value }; return nil }
+    try expect(text.contains("char_guard") && text.contains("DPS"), "The meter draws the current operators and selected columns")
+    print("Native overlay: \(checks) assertions passed; synthetic fixtures only")
+} catch { fputs("\(error)\n", stderr); exit(1) }

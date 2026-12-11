@@ -3,14 +3,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod error;
+#[cfg(not(target_os = "macos"))]
 mod launcher;
+#[cfg(target_os = "macos")]
+#[path = "macos.rs"]
+mod launcher;
+mod live;
 mod locale;
 mod operators;
 mod settings;
 
 use error::Error;
 use launcher::{Input, Overlay};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use settings::{Language, LayoutOrder, LayoutReport, OverlayConfig, Settings};
 use std::{
     io,
@@ -32,6 +37,7 @@ struct Session {
     /// Serializes settings writes, layout revisions and GUI notifications. The layout reader
     /// never takes `lifecycle`, so Stop can drain it.
     settings: Mutex<LayoutOrder>,
+    live: live::Feed,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -204,21 +210,32 @@ async fn start_overlay(
         (settings, order.start())
     };
     settings.validate()?;
+    let on_layout = move |layout| {
+        if let Err(error) = record_layout(&app, &path, layout)
+            && let Err(notify) = app.emit("overlay-layout-error", &error)
+        {
+            eprintln!("Cannot report layout save failure {error:?}: {notify}");
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
     let (overlay, mut input) = Overlay::start(
         // The initial layout revision uniquely identifies this overlay for exit reports.
         revision,
         &launcher::overlay_path()?,
         &settings,
         names.as_deref(),
-        move |layout| {
-            if let Err(error) = record_layout(&app, &path, layout)
-                && let Err(notify) = app.emit("overlay-layout-error", &error)
-            {
-                eprintln!("Cannot report layout save failure {error:?}: {notify}");
-            }
-        },
+        on_layout,
+    )?;
+    #[cfg(target_os = "macos")]
+    let (overlay, mut input) = Overlay::start(
+        &launcher::overlay_path()?,
+        &settings,
+        names.as_deref(),
+        &session.live,
+        on_layout,
     )?;
     if let Err(error) = input.update(revision, &settings.overlay) {
+        drop(input);
         overlay.stop()?;
         return Err(Error::start(error));
     }
@@ -338,6 +355,62 @@ fn system_languages() -> Vec<String> {
     locale::preferred()
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimeCapabilities {
+    native_stats: bool,
+}
+
+#[tauri::command]
+fn runtime_capabilities() -> RuntimeCapabilities {
+    RuntimeCapabilities {
+        native_stats: cfg!(target_os = "macos"),
+    }
+}
+
+#[tauri::command]
+fn subscribe_live(session: State<'_, Session>, on_event: tauri::ipc::Channel<live::Snapshot>) {
+    session.live.subscribe(on_event);
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum LiveAction {
+    Pause,
+    Resume,
+    ShowGame,
+}
+
+#[tauri::command]
+async fn live_action(session: State<'_, Session>, action: LiveAction) -> Result<(), Error> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut lifecycle = lock(&session.lifecycle);
+        let sent = session
+            .send(&mut lifecycle, |input| {
+                input.send(match action {
+                    LiveAction::Pause => "pause",
+                    LiveAction::Resume => "resume",
+                    LiveAction::ShowGame => "show-game",
+                })
+            })
+            .map_err(Error::start)?;
+        if !sent {
+            return Err(Error::StartOverlay {
+                detail: "The live session is stopped.".into(),
+            });
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (session, action);
+        Err(Error::StartOverlay {
+            detail: "Native live statistics are unavailable on this platform.".into(),
+        })
+    }
+}
+
 /// Brings the open window forward when the GUI is started again; the new start then exits.
 /// Wayland compositors may refuse it the focus, because the new start's activation token does
 /// not reach this process, so there the window also asks for attention.
@@ -370,6 +443,9 @@ fn main() {
             set_overlay_language,
             set_overlay_edit,
             system_languages,
+            runtime_capabilities,
+            subscribe_live,
+            live_action,
             operator_table,
             save_operators
         ])
@@ -379,6 +455,10 @@ fn main() {
             std::process::exit(1);
         });
     app.run(|app, event| {
+        #[cfg(target_os = "macos")]
+        if matches!(&event, RunEvent::WindowEvent { label, event: tauri::WindowEvent::CloseRequested { .. }, .. } if label == "main") {
+            app.exit(0);
+        }
         // The overlay belongs to this window; closing the app ends it and the collector, once a
         // start or stop in progress has finished.
         if let RunEvent::Exit = event {

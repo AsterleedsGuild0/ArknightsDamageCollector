@@ -5,18 +5,23 @@ import { useI18n } from 'vue-i18n';
 import type { Language } from './api';
 import ControlPage from './pages/ControlPage.vue';
 import SettingsPage from './pages/SettingsPage.vue';
+import LivePage from './pages/LivePage.vue';
+import { useLiveStore } from './stores/live';
 import { useOperatorsStore } from './stores/operators';
 import { useOverlayStore } from './stores/overlay';
 import { useSettingsStore } from './stores/settings';
 
 const { t } = useI18n();
+const live = useLiveStore();
 
 const pages = [
+  { id: 'live', title: 'pages.live', icon: mdiChartBar, component: LivePage },
   { id: 'control', title: 'pages.control', icon: mdiPlayCircleOutline, component: ControlPage },
   { id: 'settings', title: 'pages.settings', icon: mdiCog, component: SettingsPage },
 ] as const;
 type PageId = (typeof pages)[number]['id'];
 
+const visiblePages = computed(() => pages.filter((item) => item.id !== 'live' || live.nativeStats));
 const current = ref<PageId>('control');
 const rail = ref(false);
 const page = computed(() => pages.find((item) => item.id === current.value) ?? pages[0]);
@@ -39,6 +44,7 @@ async function changeLanguage(language: Language) {
 
 let timer: ReturnType<typeof setInterval> | undefined;
 onMounted(() => {
+  if (live.nativeStats) void live.connect();
   void overlay.refresh();
   // The overlay can exit on its own (game closed, collector failure); keep the status current.
   timer = setInterval(() => void overlay.refresh(), 1000);
@@ -62,7 +68,7 @@ onUnmounted(() => clearInterval(timer));
       <v-divider />
       <v-list nav>
         <v-list-item
-          v-for="item in pages"
+          v-for="item in visiblePages"
           :key="item.id"
           :prepend-icon="item.icon"
           :title="t(item.title)"
@@ -80,7 +86,7 @@ onUnmounted(() => clearInterval(timer));
       <v-app-bar-title>{{ t(page.title) }}</v-app-bar-title>
       <template #append>
         <v-chip :color="overlay.running ? 'primary' : undefined" class="mr-2">
-          {{ overlay.label }}
+          {{ live.nativeStats ? live.label : overlay.label }}
         </v-chip>
         <v-menu location="bottom end">
           <template #activator="{ props }">

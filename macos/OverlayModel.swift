@@ -1,0 +1,102 @@
+import Foundation
+
+struct OverlayPoint {
+    let seconds: Double
+    let rows: [LiveRow]
+}
+
+struct OverlaySeries {
+    let id: String
+    let name: String
+    // A missing rate is a gap, not zero and not a line connecting across paused collection.
+    let points: [(Double, Double?)]
+}
+
+final class OverlayHistory {
+    private(set) var latest = LivePresentation()
+    private(set) var points: [OverlayPoint] = []
+    private var endedAt: Double?
+
+    func observe(_ value: LivePresentation, now: Double) {
+        var value = value
+        let changedRound = value.round != latest.round
+        let clockReset = (value.gameSeconds ?? 0) < (latest.gameSeconds ?? 0)
+        if changedRound || clockReset { points.removeAll(); endedAt = nil }
+        if value.round != nil, !changedRound, !clockReset,
+           ["waitingBattle", "waitingDamage", "ended"].contains(value.phase) {
+            // Match the Windows widgets: retain the last observed rolling rates
+            // between battles, without presenting them as ongoing collection.
+            let previous = Dictionary(latest.rows.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+            for index in value.rows.indices {
+                let row = previous[value.rows[index].id]
+                if value.rows[index].recentDps == nil { value.rows[index].recentDps = row?.recentDps }
+                if value.rows[index].recentHps == nil { value.rows[index].recentHps = row?.recentHps }
+            }
+            if value.recentHps == nil { value.recentHps = latest.recentHps }
+        }
+        if value.phase == "live" {
+            endedAt = nil
+            if let seconds = value.gameSeconds, seconds != points.last?.seconds {
+                points.append(OverlayPoint(seconds: seconds, rows: value.rows))
+                points.removeAll { $0.seconds < seconds - 605 }
+                if points.count > 1300 { points.removeFirst(points.count - 1300) }
+            }
+        } else if ["waitingBattle", "waitingDamage", "ended"].contains(value.phase),
+                  !value.rows.isEmpty, endedAt == nil {
+            endedAt = now
+        }
+        latest = value
+    }
+
+    func visible(keepSeconds: Double, now: Double) -> Bool {
+        guard !latest.rows.isEmpty else { return false }
+        return keepSeconds == 0 || endedAt.map { now - $0 < keepSeconds } != false
+    }
+
+    func series(metric: String, total: Bool, window: Double, limit: Int = 8) -> (Double, [OverlaySeries]) {
+        let end = points.last?.seconds ?? 0
+        let start = max(points.first?.seconds ?? 0, end - window)
+        let selected = points.filter { $0.seconds >= start }
+        let names = Dictionary(latest.rows.map { ($0.id, $0.name) }, uniquingKeysWith: { _, last in last })
+        let ranked = latest.rows.filter { (metric == "hps" ? $0.healing ?? 0 : $0.total) > 0 }.sorted {
+            let a = metric == "hps" ? $0.healing ?? 0 : $0.total
+            let b = metric == "hps" ? $1.healing ?? 0 : $1.total
+            return a == b ? $0.id < $1.id : a > b
+        }
+        let ids = total ? ["total"] : ranked.prefix(limit).map(\.id)
+        let series = ids.map { id in
+            OverlaySeries(id: id, name: total ? "total" : names[id] ?? id, points: selected.map { point in
+                let rows = total ? point.rows : point.rows.filter { $0.id == id }
+                let values: [Double?] = rows.map { row in
+                    switch metric {
+                    case "hps": return row.recentHps
+                    case "damage": return row.total
+                    default: return row.recentDps
+                    }
+                }
+                let known = !values.isEmpty && values.allSatisfy { $0 != nil }
+                return (point.seconds, known ? values.compactMap { $0 }.reduce(0, +) : nil)
+            })
+        }
+        return (start, series)
+    }
+}
+
+func overlayLabel(_ key: String, chinese: Bool) -> String {
+    let labels: [String: (String, String)] = [
+        "meter": ("Damage meter", "伤害统计"), "status": ("Status", "状态行"),
+        "curve": ("Chart", "曲线图"), "heads": ("Operator labels", "干员标签"),
+        "damage": ("Damage", "伤害"), "dps": ("DPS", "DPS"), "hps": ("HPS", "HPS"),
+        "share": ("Share", "占比"), "total": ("Total", "总计"),
+        "starting": ("Starting…", "正在启动…"), "waitingGame": ("Waiting for the game", "等待游戏"),
+        "waitingBattle": ("Waiting for a battle", "等待战斗"), "waitingDamage": ("Waiting for damage", "等待伤害"),
+        "syncing": ("Rechecking data", "重新校验数据"), "live": ("Collecting", "正在采集"),
+        "paused": ("Paused", "已暂停"), "stalled": ("Game clock paused", "游戏时间已暂停"),
+        "delayed": ("Waiting for data", "等待数据"), "ended": ("Battle ended", "战斗已结束"),
+        "stopped": ("Stopped", "已停止"), "error": ("Collection error", "采集出错"),
+        "preview": ("Example · edit mode", "示例 · 编辑模式"), "seconds": ("s", "秒"),
+        "lastBattle": ("Last battle", "上场结果")
+    ]
+    guard let pair = labels[key] else { return key }
+    return chinese ? pair.1 : pair.0
+}

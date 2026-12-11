@@ -4,6 +4,7 @@ import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { curveMetrics, curveSeries, overlayDefaults, type PositionedId } from '../overlayConfig';
 import { useSettingsStore } from '../stores/settings';
+import { useLiveStore } from '../stores/live';
 import ColorField from './ColorField.vue';
 import StatFields from './StatFields.vue';
 import TextStyleFields from './TextStyleFields.vue';
@@ -11,6 +12,7 @@ import WidgetSlider from './WidgetSlider.vue';
 
 const { t } = useI18n();
 const settings = useSettingsStore();
+const live = useLiveStore();
 const config = computed(() => settings.draft?.overlay);
 const metrics = computed(() =>
   curveMetrics.map((value) => ({ value, title: t(`widgets.stats.${value}`) })),
@@ -117,6 +119,19 @@ function resetPosition(id: PositionedId) {
             </fieldset>
           </template>
           <template v-if="'fields' in widget">
+            <v-alert
+              v-if="
+                live.nativeStats &&
+                widget.enabled &&
+                live.snapshot.phase === 'live' &&
+                !live.snapshot.board
+              "
+              type="warning"
+              variant="tonal"
+              density="compact"
+              class="my-3"
+              >{{ t('live.placementUnavailable') }}</v-alert
+            >
             <v-alert type="info" variant="tonal" density="compact" class="my-3">
               {{ t('widgets.headsHint') }}
             </v-alert>

@@ -3,14 +3,14 @@
 
 /// Language tags such as `zh-CN` (Windows) or `zh_CN` (Linux); the frontend's `detectLocale`
 /// reads either separator. Empty if the system names none.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn preferred() -> Vec<String> {
     from_env(|name| std::env::var(name).ok())
 }
 
 /// gettext's order: the colon-separated `LANGUAGE` list, which gettext ignores under the C or
 /// POSIX locale, then the locale itself from the first of `LC_ALL`, `LC_MESSAGES` and `LANG`.
-#[cfg(any(unix, test))]
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
 fn from_env(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
     let var = |name: &str| var(name).filter(|value| !value.is_empty());
     let locale = var("LC_ALL")
@@ -33,9 +33,34 @@ fn from_env(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
 }
 
 /// A POSIX locale without its codeset and modifier: `zh_CN.UTF-8@euro` → `zh_CN`.
-#[cfg(any(unix, test))]
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
 fn language(locale: &str) -> &str {
     locale.split(['.', '@']).next().unwrap_or(locale)
+}
+
+#[cfg(target_os = "macos")]
+pub fn preferred() -> Vec<String> {
+    std::process::Command::new("/usr/bin/defaults")
+        .args(["read", "-g", "AppleLanguages"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| apple_languages(&String::from_utf8_lossy(&output.stdout)))
+        .unwrap_or_default()
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn apple_languages(text: &str) -> Vec<String> {
+    text.split([',', '(', ')', '\n'])
+        .map(|value| value.trim().trim_matches('"'))
+        .filter(|value| {
+            !value.is_empty()
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The user's Windows display languages, the list the overlay's `text::system` reads too.
@@ -74,6 +99,15 @@ pub fn preferred() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_macos_preferred_languages_in_order() {
+        assert_eq!(
+            apple_languages("(\n    \"zh-Hans-CN\",\n    en-CN\n)"),
+            ["zh-Hans-CN", "en-CN"]
+        );
+        assert!(apple_languages("()").is_empty());
+    }
 
     fn env<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         move |name| {

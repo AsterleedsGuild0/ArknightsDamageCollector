@@ -7,11 +7,13 @@ import { errorText } from '../i18n';
 import { useOperatorsStore } from '../stores/operators';
 import { useOverlayStore } from '../stores/overlay';
 import { useSettingsStore } from '../stores/settings';
+import { useLiveStore } from '../stores/live';
 
 const { t, locale } = useI18n();
 const settings = useSettingsStore();
 const operators = useOperatorsStore();
 const overlay = useOverlayStore();
+const live = useLiveStore();
 const tab = ref<'overlay' | 'capture' | 'operators'>('overlay');
 const saved = ref(false);
 
@@ -40,7 +42,9 @@ const outcomeText = computed(() => {
   const outcome = operators.outcome;
   if (outcome?.kind === 'updated') {
     const text = t('operators.updated', { source: source(outcome.url) });
-    return overlay.running ? text + t('operators.restart') : text;
+    return overlay.running
+      ? text + t(live.nativeStats ? 'live.restartNames' : 'operators.restart')
+      : text;
   }
   if (outcome?.kind === 'upToDate') return t('operators.upToDate', { source: source(outcome.url) });
   return null;
@@ -76,7 +80,7 @@ async function save() {
             v-model="settings.draft.outputDir"
             :label="t('settings.captureDir')"
             :placeholder="t('settings.captureDirPlaceholder')"
-            :hint="t('settings.captureDirHint')"
+            :hint="t(live.nativeStats ? 'live.captureDirHint' : 'settings.captureDirHint')"
             persistent-hint
           />
         </v-tabs-window-item>

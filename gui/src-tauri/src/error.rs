@@ -27,12 +27,12 @@ pub enum Error {
     OverlayMissing {
         path: String,
     },
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     GameNotRunning,
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     MultipleGames,
     /// The game process lacks an environment variable needed to join its Wine session.
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     GameEnvironment {
         variable: &'static str,
     },
