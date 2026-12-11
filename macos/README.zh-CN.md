@@ -58,7 +58,7 @@ bash macos/bridge-tests/run.sh
 bash macos/overlay-tests/run.sh
 ```
 
-输出为 `target/release/bundle/macos/Arknights Damage Collector.app`。脚本使用原锁文件校验依赖，构建 GUI、桥接程序和统计采集器，再依据运行清单验证最终应用包；不会覆盖安装已有应用。运行资源默认取自 `~/Applications/Arknights DPS.app/Contents/Resources`。重新编译时可用 `DPS_EXISTING_RESOURCES` 指定其他已验证资源目录，其中应包含 `existing-runtime.json` 和 `Payload/DamageCollector`。普通用户打开构建好的 `.app` 即可，启动时不需要开发工具。
+输出为 `target/release/bundle/macos/Arknights Damage Collector.app`。脚本使用原锁文件校验依赖，构建 GUI、桥接程序和统计采集器，再依据运行清单验证最终应用包；不会覆盖安装已有应用。运行资源默认取自 `~/Applications/Arknights Damage Collector.app/Contents/Resources/MacOSRuntime`。重新编译时可用 `DPS_EXISTING_RESOURCES` 指定其他已验证资源目录，其中应包含 `existing-runtime.json` 和 `Payload/DamageCollector`。普通用户打开构建好的 `.app` 即可，启动时不需要开发工具。
 
 `tauri.macos.conf.json` 只为 macOS 包加入原生桥接和统计采集器；Windows/Linux 的启动实现与打包配置沿用原版。开发调试时先运行 `bash macos/prepare-tauri.sh --native-only`，再执行 `cd gui && bun run tauri dev`。
 

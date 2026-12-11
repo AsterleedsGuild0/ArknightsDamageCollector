@@ -2,7 +2,11 @@
 set -euo pipefail
 BUILD_ROOT="$(cd "$(dirname "$0")" && pwd)"
 OUT="${DPS_OUTPUT_DIR:-$BUILD_ROOT/build/live}"
-EXISTING_READER="${DPS_EXISTING_COLLECTOR:-$BUILD_ROOT/build/next/Arknights DPS.app/Contents/Resources/Payload/DamageCollector}"
+DPS_DEFAULT_READER="$HOME/Applications/Arknights Damage Collector.app/Contents/Resources/MacOSRuntime/Payload/DamageCollector"
+if [[ ! -f "$DPS_DEFAULT_READER" ]]; then
+    DPS_DEFAULT_READER="$BUILD_ROOT/build/next/Arknights DPS.app/Contents/Resources/Payload/DamageCollector"
+fi
+EXISTING_READER="${DPS_EXISTING_COLLECTOR:-$DPS_DEFAULT_READER}"
 EXISTING_GAME="$HOME/Library/Application Support/ArknightsDamageCollector/Game/ArknightsDamage.app"
 mkdir -p "$OUT"
 STAGING="$(/usr/bin/mktemp -d "$OUT/.build.XXXXXX")"

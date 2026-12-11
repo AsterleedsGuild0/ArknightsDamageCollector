@@ -14,7 +14,9 @@ bun "$MACOS_ROOT/overlay-defaults.ts" > "$DEFAULTS_TMP"
 /usr/bin/python3 - "$MACOS_ROOT" "$NATIVE_OUT" <<'PY'
 import hashlib, json, os, pathlib, plistlib, shutil, subprocess, sys, tempfile
 source, output = map(pathlib.Path, sys.argv[1:])
-installed = pathlib.Path.home() / 'Applications/Arknights DPS.app/Contents/Resources'
+installed = pathlib.Path.home() / 'Applications/Arknights Damage Collector.app/Contents/Resources/MacOSRuntime'
+if not installed.is_dir():
+    installed = pathlib.Path.home() / 'Applications/Arknights DPS.app/Contents/Resources'
 resources = pathlib.Path(os.environ.get('DPS_EXISTING_RESOURCES', str(installed)))
 manifest = json.loads((resources / 'existing-runtime.json').read_text())
 reader = resources / 'Payload/DamageCollector'

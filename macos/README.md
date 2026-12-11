@@ -58,7 +58,7 @@ bash macos/bridge-tests/run.sh
 bash macos/overlay-tests/run.sh
 ```
 
-Output: `target/release/bundle/macos/Arknights Damage Collector.app`. The build checks dependencies with the existing lockfiles, builds the GUI, bridge and metrics reader, and validates the final package against its runtime manifest. It does not install over any existing app. Runtime resources default to `~/Applications/Arknights DPS.app/Contents/Resources`; set `DPS_EXISTING_RESOURCES` to another verified resources directory containing `existing-runtime.json` and `Payload/DamageCollector` when rebuilding. End users open the built `.app`; developer tools are not required at launch.
+Output: `target/release/bundle/macos/Arknights Damage Collector.app`. The build checks dependencies with the existing lockfiles, builds the GUI, bridge and metrics reader, and validates the final package against its runtime manifest. It does not install over any existing app. Runtime resources default to `~/Applications/Arknights Damage Collector.app/Contents/Resources/MacOSRuntime`; set `DPS_EXISTING_RESOURCES` to another verified resources directory containing `existing-runtime.json` and `Payload/DamageCollector` when rebuilding. End users open the built `.app`; developer tools are not required at launch.
 
 `tauri.macos.conf.json` adds the native bridge and metrics reader only to macOS bundles. The existing Windows/Linux launch implementation and packaging configuration are retained. In development, first run `bash macos/prepare-tauri.sh --native-only`, then `cd gui && bun run tauri dev`.
 
