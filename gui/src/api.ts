@@ -119,6 +119,8 @@ export const saveOperators = (data: string) => invoke<SavedOperators>('save_oper
 
 export interface RuntimeCapabilities {
   nativeStats: boolean;
+  autoStart: boolean;
+  platform: string;
 }
 
 export type LivePhase =

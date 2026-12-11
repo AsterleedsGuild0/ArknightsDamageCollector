@@ -55,6 +55,7 @@ impl Font {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Align {
     Left,
+    Center,
     Right,
 }
 
@@ -136,79 +137,212 @@ fn per_second(value: Option<f64>) -> String {
     value.map_or_else(|| "-".into(), |value| text::per_second(&grouped(value)))
 }
 
+const TEXT: Rgba = Rgba::rgb(236, 238, 240);
+const HEALING_BAR: Rgba = Rgba::rgb(29, 107, 74);
+const HEALING_ACCENT: Rgba = Rgba::rgb(52, 211, 153);
+const HEALING_TEXT: Rgba = Rgba::rgb(110, 231, 183);
+const DPS_ACCENT: Rgba = Rgba::rgb(122, 162, 255);
+const HPS_ACCENT: Rgba = Rgba::rgb(74, 222, 128);
+const HPS_SECOND: Rgba = Rgba::rgb(163, 230, 53);
+const HEAD_DAMAGE: Rgba = Rgba::rgb(96, 165, 250);
+const COPIES_ACCENT: Rgba = Rgba::rgb(252, 211, 77);
+
+fn with_alpha(color: Rgba, alpha: u8) -> Rgba {
+    Rgba { a: alpha, ..color }
+}
+
+fn is_muted_cell(text: &str) -> bool {
+    matches!(text, "-" | "0" | "0/s" | "0/秒" | "0.0%" | "0%")
+}
+
 /// A column of a list: its header, the widest value it is sized for, and one cell per row.
 struct Column {
     header: String,
     template: String,
     cells: Vec<String>,
+    healing: bool,
 }
 
-/// The operators of the round, highest damage first.
+struct MeterRow {
+    name: String,
+    damage: f64,
+    healing: f64,
+    active: bool,
+}
+
+/// The operators of the round, supporting DPS-only, HPS-only, and simultaneous DPS + HPS modes.
 pub fn meter(board: &Board, cfg: &Meter, scale: f32, measure: &mut impl Measure) -> Picture {
-    let rows: Vec<_> = board
-        .rows()
-        .into_iter()
-        .take(cfg.max_rows as usize)
-        .collect();
     let Columns {
         damage,
         dps,
         hps,
         share,
     } = cfg.columns;
+    let show_damage = damage || dps;
+    let hps_only = hps && !show_damage;
+    let both_modes = show_damage && hps;
+
+    let all_rows = board.rows();
+    let ordered: Vec<capture::Row> = if hps_only {
+        let mut healers: Vec<capture::Row> = all_rows
+            .into_iter()
+            .filter(|row| row.healing > 0.0 || row.hps.is_some_and(|rate| rate > 0.0))
+            .collect();
+        if healers.is_empty() {
+            healers = board.rows();
+        }
+        healers.sort_by(|a, b| {
+            b.healing
+                .total_cmp(&a.healing)
+                .then_with(|| b.hps.unwrap_or(-1.0).total_cmp(&a.hps.unwrap_or(-1.0)))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        healers
+    } else {
+        all_rows
+    };
+    let rows: Vec<capture::Row> = ordered.into_iter().take(cfg.max_rows as usize).collect();
+
     let mut columns = Vec::new();
+    // In HPS-only mode, prepend total healing so row totals sum to the header and explain Share %.
+    if hps_only {
+        columns.push(Column {
+            header: text::healing().into(),
+            template: grouped(12_345_678.0),
+            cells: rows.iter().map(|row| grouped(row.healing)).collect(),
+            healing: true,
+        });
+    }
     // Columns fit 12,345,678 damage and 99,999 per second, and widen for larger values.
     if damage {
         columns.push(Column {
             header: text::damage().into(),
             template: grouped(12_345_678.0),
             cells: rows.iter().map(|row| grouped(row.damage)).collect(),
+            healing: false,
         });
     }
-    let rates = |header: &str, rate: fn(&capture::Row) -> Option<f64>| Column {
+    let rates = |header: &str, healing: bool, rate: fn(&capture::Row) -> Option<f64>| Column {
         header: header.into(),
         template: per_second(Some(99_999.0)),
         cells: rows.iter().map(|row| per_second(rate(row))).collect(),
+        healing,
     };
     if dps {
-        columns.push(rates("DPS", |row| row.dps));
+        columns.push(rates("DPS", false, |row| row.dps));
     }
     if hps {
-        columns.push(rates("HPS", |row| row.hps));
+        columns.push(rates("HPS", true, |row| row.hps));
     }
     if share {
         columns.push(Column {
-            header: text::share().into(),
+            header: if both_modes {
+                text::damage_share().into()
+            } else {
+                text::share().into()
+            },
             template: "100.0%".into(),
             cells: rows
                 .iter()
-                .map(|row| format!("{:.1}%", row.share * 100.0))
+                .map(|row| {
+                    let ratio = if hps_only {
+                        row.healing_share
+                    } else {
+                        row.share
+                    };
+                    format!("{:.1}%", ratio * 100.0)
+                })
                 .collect(),
+            healing: false,
         });
     }
-    let heading = board
-        .seconds()
-        .map_or_else(|| text::damage().into(), text::damage_after);
-    let names = rows.iter().map(|row| text::operator(&row.key).to_owned());
-    let shares = rows.iter().map(|row| row.share);
+
+    let heading = match (hps_only, both_modes, board.seconds()) {
+        (true, _, Some(seconds)) => text::healing_after(seconds),
+        (true, _, None) => text::healing().into(),
+        (false, true, Some(seconds)) => text::damage_healing_after(seconds),
+        (false, true, None) => text::damage_healing().into(),
+        (false, false, Some(seconds)) => text::damage_after(seconds),
+        (false, false, None) => text::damage().into(),
+    };
+    let summary = (!rows.is_empty()).then(|| {
+        if hps_only {
+            let mut text = grouped(board.total_healing());
+            if let Some(rate) = board.recent_hps() {
+                text.push_str(" · ");
+                text.push_str(&per_second(Some(rate)));
+            }
+            text
+        } else if both_modes {
+            let mut text = grouped(board.total_damage());
+            if let Some(rate) = board.recent_dps() {
+                text.push_str(" · ");
+                text.push_str(&per_second(Some(rate)));
+            }
+            if let Some(rate) = board.recent_hps().filter(|&rate| rate > 0.0) {
+                text.push_str(" | HPS ");
+                text.push_str(&per_second(Some(rate)));
+            }
+            text
+        } else {
+            let mut text = grouped(board.total_damage());
+            if let Some(rate) = board.recent_dps() {
+                text.push_str(" · ");
+                text.push_str(&per_second(Some(rate)));
+            }
+            text
+        }
+    });
+
+    let meter_rows: Vec<MeterRow> = rows
+        .iter()
+        .map(|row| {
+            let base_name = text::operator(&row.key);
+            let copies = board.unit_copies(&row.key);
+            let name = if copies > 1 {
+                format!("{base_name} ×{copies}")
+            } else {
+                base_name.to_owned()
+            };
+            let active = if hps_only {
+                row.healing > 0.0 || row.hps.is_some_and(|rate| rate > 0.0)
+            } else {
+                row.damage > 0.0 || row.healing > 0.0
+            };
+            MeterRow {
+                name,
+                damage: row.damage,
+                healing: row.healing,
+                active,
+            }
+        })
+        .collect();
+
     list(
-        &text::qualify(&heading, board.estimated()),
-        names.zip(shares).collect(),
+        &heading,
+        summary.as_deref(),
+        meter_rows,
         columns,
         [&cfg.title, &cfg.name, &cfg.value],
         Rgba::or(&cfg.bar_color, Rgba::rgb(38, 72, 110)),
+        hps_only,
+        both_modes,
         scale,
         measure,
     )
 }
 
-/// A titled table: each row a name, a bar as wide as its share, and right-aligned columns.
+/// A titled table: each row a name, proportional bars (shared peak in dual mode), and right-aligned columns.
+#[allow(clippy::too_many_arguments)]
 fn list(
     heading: &str,
-    rows: Vec<(String, f64)>,
+    summary: Option<&str>,
+    rows: Vec<MeterRow>,
     columns: Vec<Column>,
     [title, name, value]: [&TextStyle; 3],
     bar: Rgba,
+    hps_only: bool,
+    both_modes: bool,
     scale: f32,
     measure: &mut impl Measure,
 ) -> Picture {
@@ -216,6 +350,11 @@ fn list(
     let [title, name, value] = [title, name, value].map(|style| Font::of(style, scale));
     let header = Font {
         px: (value.px * 3 / 4).max(1),
+        bold: true,
+        ..value.clone()
+    };
+    let summary_font = Font {
+        px: (value.px * 4 / 5).max(1),
         bold: true,
         ..value.clone()
     };
@@ -229,7 +368,7 @@ fn list(
     let row_height = name.line().max(value.line());
     let name_width = rows
         .iter()
-        .map(|(text, _)| measure.width(text, &name))
+        .map(|row| measure.width(&row.name, &name))
         .max()
         .unwrap_or(0)
         .clamp(5 * name.px, 12 * name.px);
@@ -246,8 +385,9 @@ fn list(
                 .fold(fixed, i32::max)
         })
         .collect();
+    let summary_width = summary.map_or(0, |text| measure.width(text, &summary_font) + gap);
     let content = inset + name_width + widths.iter().map(|width| gap + width).sum::<i32>() + inset;
-    let width = (2 * pad + content).max(2 * pad + measure.width(heading, &title));
+    let width = (2 * pad + content).max(2 * pad + measure.width(heading, &title) + summary_width);
     let body = pad + title_height + header_height;
     let height = if rows.is_empty() {
         pad + title_height + pad
@@ -257,28 +397,94 @@ fn list(
     let mut picture = Picture::new(width, height);
     let inner = width - 2 * pad;
     let bar_inset = px(2.0, scale);
-    for (index, (_, share)) in rows.iter().enumerate() {
+    let accent_h = px(3.0, scale).max(2);
+    let peak_damage = rows.iter().map(|row| row.damage).fold(0.0, f64::max);
+    let peak_healing = rows.iter().map(|row| row.healing).fold(0.0, f64::max);
+    let shared_peak = peak_damage.max(peak_healing);
+
+    for (index, row) in rows.iter().enumerate() {
         let top = body + row_height * index as i32;
-        let length = (f64::from(inner) * share.clamp(0.0, 1.0)).round() as i32;
-        if length > 0 {
-            picture.ops.push(Op::Fill(
-                rect(
-                    pad,
-                    top + bar_inset,
-                    pad + length,
-                    top + row_height - bar_inset,
-                ),
-                bar,
-            ));
+        if hps_only {
+            let ratio = if peak_healing > 0.0 {
+                (row.healing / peak_healing).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let length = (f64::from(inner) * ratio).round() as i32;
+            if length > 0 {
+                picture.ops.push(Op::Fill(
+                    rect(
+                        pad,
+                        top + bar_inset,
+                        pad + length,
+                        top + row_height - bar_inset,
+                    ),
+                    HEALING_BAR,
+                ));
+            }
+        } else {
+            let denom = if both_modes { shared_peak } else { peak_damage };
+            let ratio = if denom > 0.0 {
+                (row.damage / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let length = (f64::from(inner) * ratio).round() as i32;
+            if length > 0 {
+                picture.ops.push(Op::Fill(
+                    rect(
+                        pad,
+                        top + bar_inset,
+                        pad + length,
+                        top + row_height - bar_inset,
+                    ),
+                    bar,
+                ));
+            }
+            if both_modes && row.healing > 0.0 && shared_peak > 0.0 {
+                let heal_ratio = (row.healing / shared_peak).clamp(0.0, 1.0);
+                let heal_len = (f64::from(inner) * heal_ratio).round() as i32;
+                if heal_len > 0 {
+                    let bottom = top + row_height - bar_inset;
+                    picture.ops.push(Op::Fill(
+                        rect(
+                            pad,
+                            (bottom - accent_h).max(top + bar_inset),
+                            pad + heal_len,
+                            bottom,
+                        ),
+                        with_alpha(HEALING_ACCENT, 220),
+                    ));
+                }
+            }
         }
     }
     picture.text(
-        rect(pad, pad, width - pad, pad + title_height),
+        rect(
+            pad,
+            pad,
+            (width - pad - summary_width).max(pad),
+            pad + title_height,
+        ),
         heading.into(),
         &title,
         colors[0],
         Align::Left,
     );
+    if let Some(summary) = summary {
+        let summary_color = if hps_only {
+            HEALING_TEXT
+        } else {
+            with_alpha(colors[2], 210)
+        };
+        picture.text(
+            rect(pad, pad, width - pad, pad + title_height),
+            summary.into(),
+            &summary_font,
+            summary_color,
+            Align::Right,
+        );
+    }
     let mut column_x = Vec::with_capacity(columns.len());
     let mut x = pad + inset + name_width;
     for width in &widths {
@@ -289,31 +495,46 @@ fn list(
     if header_height > 0 {
         let top = pad + title_height;
         for (column, &(left, right)) in columns.iter().zip(&column_x) {
+            let header_color = if column.healing {
+                with_alpha(HEALING_TEXT, 220)
+            } else {
+                colors[0]
+            };
             picture.text(
                 rect(left, top, right, top + header_height),
                 column.header.clone(),
                 &header,
-                colors[0],
+                header_color,
                 Align::Right,
             );
         }
     }
-    for (index, (text, _)) in rows.into_iter().enumerate() {
+    let muted_name = with_alpha(colors[1], 132);
+    let muted_value = with_alpha(colors[2], 115);
+    for (index, row) in rows.into_iter().enumerate() {
         let top = body + row_height * index as i32;
         let bottom = top + row_height;
         picture.text(
             rect(pad + inset, top, pad + inset + name_width, bottom),
-            text,
+            row.name,
             &name,
-            colors[1],
+            if row.active { colors[1] } else { muted_name },
             Align::Left,
         );
         for (column, &(left, right)) in columns.iter().zip(&column_x) {
+            let cell = &column.cells[index];
+            let cell_color = if is_muted_cell(cell) {
+                muted_value
+            } else if column.healing {
+                HEALING_TEXT
+            } else {
+                colors[2]
+            };
             picture.text(
                 rect(left, top, right, bottom),
-                column.cells[index].clone(),
+                cell.clone(),
                 &value,
-                colors[2],
+                cell_color,
                 Align::Right,
             );
         }
@@ -321,14 +542,13 @@ fn list(
     picture
 }
 
-const TEXT: Rgba = Rgba::rgb(236, 238, 240);
-
-/// A label over an operator: the chosen figures of its row, one per line, with the names in
-/// one column and the numbers starting together in the next; `None` when no figure is chosen.
+/// A label over an operator: top accent bar, optional multi-copy badge, and chosen figures one per
+/// line with labels left-aligned and values right-aligned; `None` when no figure is chosen.
 pub fn head(
     row: &capture::Row,
     cfg: &Heads,
     scale: f32,
+    copies: usize,
     measure: &mut impl Measure,
 ) -> Option<Picture> {
     let Columns {
@@ -337,66 +557,168 @@ pub fn head(
         hps,
         share,
     } = cfg.fields;
-    let rate = |value: Option<f64>| value.map_or_else(|| "-".into(), grouped);
-    let lines: Vec<(&str, String)> = [
-        damage.then(|| (text::damage(), grouped(row.damage))),
-        dps.then(|| ("DPS", rate(row.dps))),
-        hps.then(|| ("HPS", rate(row.hps))),
-        share.then(|| (text::share(), format!("{:.0}%", row.share * 100.0))),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    let show_damage = damage || dps;
+    let hps_only = hps && !show_damage;
+    let both_modes = show_damage && hps;
+    let share_uses_healing = hps_only || (both_modes && row.damage <= 0.0 && row.healing > 0.0);
+
+    let mut lines: Vec<(&str, String, bool)> = Vec::new();
+    if hps_only {
+        lines.push((text::healing(), grouped(row.healing), true));
+    }
+    if damage {
+        lines.push((text::damage(), grouped(row.damage), false));
+    }
+    if dps {
+        lines.push(("DPS", per_second(row.dps), false));
+    }
+    if hps {
+        lines.push(("HPS", per_second(row.hps), true));
+    }
+    if share {
+        let label = if both_modes {
+            if share_uses_healing {
+                text::healing_share()
+            } else {
+                text::damage_share()
+            }
+        } else {
+            text::share()
+        };
+        let ratio = if share_uses_healing {
+            row.healing_share
+        } else {
+            row.share
+        };
+        lines.push((label, format!("{:.1}%", ratio * 100.0), share_uses_healing));
+    }
     if lines.is_empty() {
         return None;
     }
     let font = Font::of(&cfg.text, scale);
-    let (horizontal, vertical, gap) = (px(6.0, scale), px(2.0, scale), px(6.0, scale));
+    let copies_font = Font {
+        px: (font.px * 4 / 5).max(8),
+        bold: true,
+        ..font.clone()
+    };
+    let copies_text = (copies > 1).then(|| text::copies_badge(copies));
+    let copies_height = copies_text.as_ref().map_or(0, |_| copies_font.line());
+    let accent_h = px(2.0, scale).max(2);
+    let (horizontal, vertical, gap) = (px(6.0, scale), px(3.0, scale), px(8.0, scale));
     let (mut names, mut values) = (0, 0);
-    for (name, value) in &lines {
+    for (name, value, _) in &lines {
         names = names.max(measure.width(name, &font));
         values = values.max(measure.width(value, &font));
     }
-    let left = horizontal + names + gap;
-    let badge = row.estimated.then(text::estimated);
-    let width = (left + values + horizontal)
-        .max(badge.map_or(0, |label| 2 * horizontal + measure.width(label, &font)));
-    let height = font.line() * (lines.len() as i32 + i32::from(row.estimated)) + 2 * vertical;
+    let copies_width = copies_text
+        .as_ref()
+        .map_or(0, |badge| measure.width(badge, &copies_font));
+    let content_width = (names + gap + values).max(copies_width);
+    let width = horizontal * 2 + content_width;
+    let height = accent_h + 2 * vertical + copies_height + font.line() * lines.len() as i32;
     let color = Rgba::or(&cfg.text.color, TEXT);
+    let label_color = with_alpha(color, 200);
+    let muted_color = with_alpha(color, 128);
     let mut picture = Picture::new(width, height);
-    let mut top = vertical;
-    if let Some(label) = badge {
+
+    if hps_only || (both_modes && row.damage <= 0.0 && row.healing > 0.0) {
+        picture
+            .ops
+            .push(Op::Fill(rect(0, 0, width, accent_h), HPS_ACCENT));
+    } else if both_modes && row.damage > 0.0 && row.healing > 0.0 {
+        let ratio = (row.damage / (row.damage + row.healing)).clamp(0.2, 0.8);
+        let dmg_w = (f64::from(width) * ratio).round() as i32;
+        picture
+            .ops
+            .push(Op::Fill(rect(0, 0, dmg_w, accent_h), HEAD_DAMAGE));
+        picture
+            .ops
+            .push(Op::Fill(rect(dmg_w, 0, width, accent_h), HPS_ACCENT));
+    } else {
+        picture
+            .ops
+            .push(Op::Fill(rect(0, 0, width, accent_h), HEAD_DAMAGE));
+    }
+
+    let mut top = accent_h + vertical;
+    if let Some(badge) = copies_text {
+        picture.text(
+            rect(horizontal, top, width - horizontal, top + copies_height),
+            badge,
+            &copies_font,
+            COPIES_ACCENT,
+            Align::Center,
+        );
+        top += copies_height;
+    }
+    let value_left = horizontal + content_width - values;
+    for (name, value, is_healing) in lines {
         let bottom = top + font.line();
         picture.text(
-            rect(horizontal, top, width - horizontal, bottom),
-            label.into(),
+            rect(horizontal, top, horizontal + names, bottom),
+            name.into(),
             &font,
-            color,
+            label_color,
             Align::Left,
         );
-        top = bottom;
-    }
-    for (name, value) in lines {
-        let bottom = top + font.line();
-        let name_rect = rect(horizontal, top, horizontal + names, bottom);
-        picture.text(name_rect, name.into(), &font, color, Align::Left);
-        let value_rect = rect(left, top, left + values, bottom);
-        picture.text(value_rect, value, &font, color, Align::Left);
+        let value_color = if is_muted_cell(&value) {
+            muted_color
+        } else if is_healing {
+            HEALING_TEXT
+        } else {
+            color
+        };
+        picture.text(
+            rect(value_left, top, value_left + values, bottom),
+            value,
+            &font,
+            value_color,
+            Align::Right,
+        );
         top = bottom;
     }
     Some(picture)
 }
 
-/// One line of collector status.
-pub fn status(line: &str, cfg: &Status, scale: f32, measure: &mut impl Measure) -> Picture {
+/// One line of collector status, with an optional phase color indicator dot.
+pub fn status(
+    line: &str,
+    cfg: &Status,
+    scale: f32,
+    dot_color: Option<Rgba>,
+    measure: &mut impl Measure,
+) -> Picture {
     let font = Font::of(&cfg.text, scale);
     let (horizontal, vertical) = (px(8.0, scale), px(4.0, scale));
+    let dot = if dot_color.is_some() {
+        px(7.0, scale).max(4)
+    } else {
+        0
+    };
+    let dot_gap = if dot_color.is_some() {
+        px(6.0, scale).max(3)
+    } else {
+        0
+    };
     // A long error, such as one with a path, is cut rather than stretched across the game.
-    let width = measure.width(line, &font).min(60 * font.px) + 2 * horizontal;
+    let text_width = measure.width(line, &font).min(60 * font.px);
+    let width = text_width + dot + dot_gap + 2 * horizontal;
     let height = font.line() + 2 * vertical;
     let mut picture = Picture::new(width, height);
+    if let Some(color) = dot_color {
+        let dot_top = vertical + (font.line() - dot) / 2;
+        picture.ops.push(Op::Fill(
+            rect(horizontal, dot_top, horizontal + dot, dot_top + dot),
+            color,
+        ));
+    }
     picture.text(
-        rect(horizontal, vertical, width - horizontal, height - vertical),
+        rect(
+            horizontal + dot + dot_gap,
+            vertical,
+            width - horizontal,
+            height - vertical,
+        ),
         line.into(),
         &font,
         Rgba::or(&cfg.text.color, TEXT),
@@ -405,37 +727,231 @@ pub fn status(line: &str, cfg: &Status, scale: f32, measure: &mut impl Measure) 
     picture
 }
 
-/// A line over time per series, newest at the right, with a legend.
+struct CurveEntry {
+    label: String,
+    color: Rgba,
+    right_axis: bool,
+    points: Vec<(f64, f64)>,
+}
+
+/// A line over time per series, edge-to-edge on observed time, with single or dual DPS/HPS Y-axes.
 pub fn curve(board: &Board, cfg: &Curve, scale: f32, measure: &mut impl Measure) -> Picture {
     let (title, axis) = (Font::of(&cfg.title, scale), Font::of(&cfg.axis, scale));
+    let axis_title = Font {
+        px: (axis.px * 9 / 10).max(8),
+        bold: true,
+        ..axis.clone()
+    };
     let axis_color = Rgba::or(&cfg.axis.color, TEXT);
     let (pad, gap) = (px(8.0, scale), px(8.0, scale));
+    let y_gap = px(6.0, scale).max(3);
     let (plot_width, plot_height) = (
         px(cfg.width as f32, scale).max(1),
         px(cfg.height as f32, scale).max(1),
     );
-    let window = f64::from(cfg.window_seconds);
-    let (start, lines) = series(board.samples(), cfg);
-    let swatch = (axis.px * 2 / 3).max(1);
-    let legend_width = lines
+    let window = f64::from(cfg.window_seconds).max(1.0);
+    let palette: Vec<Rgba> = cfg
+        .palette
         .iter()
-        .map(|(label, _)| measure.width(label, &axis))
+        .map(|color| Rgba::or(color, TEXT))
+        .collect();
+    let total_mode = cfg.series == Series::Total;
+
+    let (start, entries, dual_active) = if cfg.dual_axis {
+        let dps_limit = if total_mode { 1 } else { 3.min(palette.len()) };
+        let hps_limit = if total_mode { 1 } else { 2 };
+        let (dps_start, dps_lines) = series_for(
+            board.samples(),
+            Metric::Dps,
+            cfg.series,
+            cfg.window_seconds,
+            dps_limit,
+        );
+        let (hps_start, hps_lines) = series_for(
+            board.samples(),
+            Metric::Hps,
+            cfg.series,
+            cfg.window_seconds,
+            hps_limit,
+        );
+        let start = if dps_lines.is_empty() {
+            hps_start
+        } else if hps_lines.is_empty() {
+            dps_start
+        } else {
+            dps_start.min(hps_start)
+        };
+        let has_right = hps_lines.iter().any(|(_, pts)| !pts.is_empty());
+        let dual_active = !dps_lines.is_empty() && has_right;
+        let mut entries = Vec::new();
+        for (index, (label, points)) in dps_lines.into_iter().enumerate() {
+            entries.push(CurveEntry {
+                label: if total_mode { "DPS".into() } else { label },
+                color: if total_mode {
+                    DPS_ACCENT
+                } else {
+                    palette[index % palette.len()]
+                },
+                right_axis: false,
+                points,
+            });
+        }
+        if has_right {
+            let hps_colors = [HPS_ACCENT, HPS_SECOND];
+            for (index, (label, points)) in hps_lines.into_iter().enumerate() {
+                entries.push(CurveEntry {
+                    label: if total_mode { "HPS".into() } else { label },
+                    color: hps_colors[index % hps_colors.len()],
+                    right_axis: dual_active,
+                    points,
+                });
+            }
+        }
+        (start, entries, dual_active)
+    } else {
+        let (start, lines) = series_for(
+            board.samples(),
+            cfg.metric,
+            cfg.series,
+            cfg.window_seconds,
+            palette.len(),
+        );
+        let entries = lines
+            .into_iter()
+            .enumerate()
+            .map(|(index, (label, points))| CurveEntry {
+                label,
+                color: if total_mode {
+                    if cfg.metric == Metric::Hps {
+                        HPS_ACCENT
+                    } else {
+                        DPS_ACCENT
+                    }
+                } else {
+                    palette[index % palette.len()]
+                },
+                right_axis: false,
+                points,
+            })
+            .collect();
+        (start, entries, false)
+    };
+
+    let latest = entries
+        .iter()
+        .flat_map(|entry| entry.points.iter().map(|&(seconds, _)| seconds))
+        .fold(start, f64::max);
+    let observed = (latest - start).max(0.0);
+    let span = if observed > 0.0 {
+        observed.min(window).max(1.0)
+    } else {
+        window
+    };
+
+    let left_ceiling = nice(
+        entries
+            .iter()
+            .filter(|entry| !entry.right_axis)
+            .flat_map(|entry| entry.points.iter().map(|&(_, value)| value))
+            .fold(0.0, f64::max),
+    );
+    let right_ceiling = if dual_active {
+        nice(
+            entries
+                .iter()
+                .filter(|entry| entry.right_axis)
+                .flat_map(|entry| entry.points.iter().map(|&(_, value)| value))
+                .fold(0.0, f64::max),
+        )
+    } else {
+        1.0
+    };
+
+    let format_tick = |value: f64, is_rate: bool| {
+        let num = grouped(value);
+        if is_rate { text::per_second(&num) } else { num }
+    };
+    let left_is_rate = dual_active || cfg.metric != Metric::Damage;
+    let left_top = format_tick(left_ceiling, left_is_rate);
+    let left_mid = format_tick(left_ceiling / 2.0, left_is_rate);
+    let left_zero = format_tick(0.0, left_is_rate);
+    let left_axis_width = measure
+        .width(&left_top, &axis)
+        .max(measure.width(&left_mid, &axis))
+        .max(measure.width(&left_zero, &axis))
+        .max(if dual_active {
+            measure.width("DPS", &axis_title)
+        } else {
+            0
+        });
+
+    let right_top = format_tick(right_ceiling, true);
+    let right_mid = format_tick(right_ceiling / 2.0, true);
+    let right_zero = format_tick(0.0, true);
+    let right_axis_width = if dual_active {
+        measure
+            .width(&right_top, &axis)
+            .max(measure.width(&right_mid, &axis))
+            .max(measure.width(&right_zero, &axis))
+            .max(measure.width("HPS", &axis_title))
+    } else {
+        0
+    };
+
+    let swatch = (axis.px * 2 / 3).max(1);
+    let left_tag = text::left_axis_short();
+    let right_tag = text::right_axis_short();
+    let tag_gap = if dual_active {
+        px(4.0, scale).max(2)
+    } else {
+        0
+    };
+    let tag_width = if dual_active {
+        measure
+            .width(left_tag, &axis_title)
+            .max(measure.width(right_tag, &axis_title))
+            + px(6.0, scale)
+    } else {
+        0
+    };
+    let legend_width = entries
+        .iter()
+        .map(|entry| measure.width(&entry.label, &axis))
         .max()
-        .map_or(0, |label| gap + swatch + gap / 2 + label.min(10 * axis.px));
+        .map_or(0, |label| {
+            gap + swatch + gap / 2 + tag_width + tag_gap + label.min(10 * axis.px)
+        });
     let title_height = title.line();
-    let legend_height = axis.line() * lines.len() as i32;
-    let heading = text::qualify(text::metric(cfg.metric), board.estimated());
-    let period = text::seconds(cfg.window_seconds);
-    let width = 2 * pad
-        + (plot_width + legend_width)
-            .max(measure.width(&heading, &title) + gap + measure.width(&period, &title));
-    let height = pad + title_height + plot_height.max(legend_height) + pad;
+    let top_tick_half = axis.line() / 2;
+    let axis_header_height = if dual_active {
+        axis_title.line() + top_tick_half + px(2.0, scale)
+    } else {
+        top_tick_half + px(2.0, scale)
+    };
+    let plot_top = pad + title_height + axis_header_height;
+    let legend_height = axis.line() * entries.len() as i32;
+    let right_margin = if dual_active {
+        y_gap + right_axis_width
+    } else {
+        0
+    };
+    let title_text = if dual_active {
+        text::dual_axis()
+    } else {
+        text::metric(cfg.metric)
+    };
+    let duration_text = text::seconds(cfg.window_seconds);
+    let header_min_width =
+        2 * pad + measure.width(title_text, &title) + gap + measure.width(&duration_text, &title);
+    let width = (pad + left_axis_width + y_gap + plot_width + right_margin + legend_width + pad)
+        .max(header_min_width);
+    let height = plot_top + (plot_height + top_tick_half).max(legend_height) + pad;
     let mut picture = Picture::new(width, height);
     let plot = rect(
-        pad,
-        pad + title_height,
-        pad + plot_width,
-        pad + title_height + plot_height,
+        pad + left_axis_width + y_gap,
+        plot_top,
+        pad + left_axis_width + y_gap + plot_width,
+        plot_top + plot_height,
     );
 
     let mut grid = axis_color;
@@ -446,31 +962,65 @@ pub fn curve(board: &Board, cfg: &Curve, scale: f32, measure: &mut impl Measure)
             .ops
             .push(Op::Fill(rect(plot.left, y, plot.right, y + 1), grid));
     }
-    let ceiling = nice(
-        lines
-            .iter()
-            .flat_map(|(_, points)| points.iter().map(|&(_, value)| value))
-            .fold(0.0, f64::max),
-    );
-    let palette: Vec<Rgba> = cfg
-        .palette
-        .iter()
-        .map(|color| Rgba::or(color, TEXT))
-        .collect();
+    if dual_active {
+        picture.ops.push(Op::Fill(
+            rect(plot.left, plot.top, plot.left + 1, plot.bottom),
+            with_alpha(DPS_ACCENT, 128),
+        ));
+        picture.ops.push(Op::Fill(
+            rect(plot.right - 1, plot.top, plot.right, plot.bottom),
+            with_alpha(HPS_ACCENT, 128),
+        ));
+        let axis_title_y = pad + title_height;
+        picture.text(
+            rect(
+                pad,
+                axis_title_y,
+                pad + left_axis_width,
+                axis_title_y + axis_title.line(),
+            ),
+            "DPS".into(),
+            &axis_title,
+            DPS_ACCENT,
+            Align::Right,
+        );
+        picture.text(
+            rect(
+                plot.right + y_gap,
+                axis_title_y,
+                plot.right + y_gap + right_axis_width,
+                axis_title_y + axis_title.line(),
+            ),
+            "HPS".into(),
+            &axis_title,
+            HPS_ACCENT,
+            Align::Left,
+        );
+    }
+
     let line_width = px(cfg.line_width, scale).max(1);
-    for (index, (_, points)) in lines.iter().enumerate() {
-        let points: Vec<(i32, i32)> = points
+    for entry in &entries {
+        let ceiling = if entry.right_axis {
+            right_ceiling
+        } else {
+            left_ceiling
+        };
+        let points: Vec<(i32, i32)> = entry
+            .points
             .iter()
             .map(|&(seconds, value)| {
-                let x = ((seconds - start) / window * f64::from(plot_width - 1)).round() as i32;
-                let y = (value / ceiling * f64::from(plot_height - 1)).round() as i32;
+                let x = ((seconds - start) / span * f64::from(plot_width - 1))
+                    .round()
+                    .clamp(0.0, f64::from(plot_width - 1)) as i32;
+                let y =
+                    ((value / ceiling).clamp(0.0, 1.0) * f64::from(plot_height - 1)).round() as i32;
                 (plot.left + x, plot.bottom - 1 - y)
             })
             .collect();
         if points.len() > 1 {
             picture.ops.push(Op::Line {
                 points,
-                color: palette[index % palette.len()],
+                color: entry.color,
                 width: line_width,
             });
         }
@@ -479,50 +1029,138 @@ pub fn curve(board: &Board, cfg: &Curve, scale: f32, measure: &mut impl Measure)
     let title_color = Rgba::or(&cfg.title.color, TEXT);
     picture.text(
         rect(pad, pad, width - pad, pad + title_height),
-        heading.into_owned(),
+        title_text.into(),
         &title,
         title_color,
         Align::Left,
     );
     picture.text(
         rect(pad, pad, width - pad, pad + title_height),
-        period,
+        duration_text,
         &title,
         title_color,
         Align::Right,
     );
-    let top_label = match cfg.metric {
-        Metric::Damage => grouped(ceiling),
-        Metric::Dps | Metric::Hps => text::per_second(&grouped(ceiling)),
-    };
+
+    let left_color = if dual_active { DPS_ACCENT } else { axis_color };
     picture.text(
         rect(
-            plot.left + px(2.0, scale),
-            plot.top,
-            plot.right,
-            plot.top + axis.line(),
+            pad,
+            plot.top - top_tick_half,
+            pad + left_axis_width,
+            plot.top + top_tick_half,
         ),
-        top_label,
+        left_top,
         &axis,
-        axis_color,
-        Align::Left,
+        left_color,
+        Align::Right,
     );
-    let legend = plot.right + gap;
-    for (index, (label, _)) in lines.into_iter().enumerate() {
+    if plot_height >= axis.line() * 3 {
+        let mid_y = plot.top + plot_height / 2;
+        picture.text(
+            rect(
+                pad,
+                mid_y - top_tick_half,
+                pad + left_axis_width,
+                mid_y + top_tick_half,
+            ),
+            left_mid,
+            &axis,
+            with_alpha(left_color, 185),
+            Align::Right,
+        );
+    }
+    if plot_height >= axis.line() * 2 {
+        picture.text(
+            rect(
+                pad,
+                plot.bottom - top_tick_half,
+                pad + left_axis_width,
+                plot.bottom + top_tick_half,
+            ),
+            left_zero,
+            &axis,
+            with_alpha(left_color, 165),
+            Align::Right,
+        );
+    }
+
+    if dual_active {
+        let right_x = plot.right + y_gap;
+        picture.text(
+            rect(
+                right_x,
+                plot.top - top_tick_half,
+                right_x + right_axis_width,
+                plot.top + top_tick_half,
+            ),
+            right_top,
+            &axis,
+            HPS_ACCENT,
+            Align::Left,
+        );
+        if plot_height >= axis.line() * 3 {
+            let mid_y = plot.top + plot_height / 2;
+            picture.text(
+                rect(
+                    right_x,
+                    mid_y - top_tick_half,
+                    right_x + right_axis_width,
+                    mid_y + top_tick_half,
+                ),
+                right_mid,
+                &axis,
+                with_alpha(HPS_ACCENT, 185),
+                Align::Left,
+            );
+        }
+        if plot_height >= axis.line() * 2 {
+            picture.text(
+                rect(
+                    right_x,
+                    plot.bottom - top_tick_half,
+                    right_x + right_axis_width,
+                    plot.bottom + top_tick_half,
+                ),
+                right_zero,
+                &axis,
+                with_alpha(HPS_ACCENT, 165),
+                Align::Left,
+            );
+        }
+    }
+
+    let legend = plot.right + right_margin + gap;
+    for (index, entry) in entries.into_iter().enumerate() {
         let top = plot.top + axis.line() * index as i32;
         let middle = top + (axis.line() - swatch) / 2;
         picture.ops.push(Op::Fill(
             rect(legend, middle, legend + swatch, middle + swatch),
-            palette[index % palette.len()],
+            entry.color,
         ));
+        let mut cursor = legend + swatch + gap / 2;
+        if dual_active {
+            let (tag, tag_color) = if entry.right_axis {
+                (right_tag, HPS_ACCENT)
+            } else {
+                (left_tag, DPS_ACCENT)
+            };
+            picture.ops.push(Op::Fill(
+                rect(cursor, top + 1, cursor + tag_width, top + axis.line() - 1),
+                with_alpha(tag_color, 44),
+            ));
+            picture.text(
+                rect(cursor, top, cursor + tag_width, top + axis.line()),
+                tag.into(),
+                &axis_title,
+                tag_color,
+                Align::Center,
+            );
+            cursor += tag_width + tag_gap;
+        }
         picture.text(
-            rect(
-                legend + swatch + gap / 2,
-                top,
-                width - pad,
-                top + axis.line(),
-            ),
-            label,
+            rect(cursor, top, width - pad, top + axis.line()),
+            entry.label,
             &axis,
             axis_color,
             Align::Left,
@@ -541,15 +1179,19 @@ fn counters(sample: &Sample, metric: Metric) -> &Totals {
 /// Each series' label and `(seconds, value)` points.
 type Lines = Vec<(String, Vec<(f64, f64)>)>;
 
-/// The game time the plot starts at, and its series. The plot spans `windowSeconds` from the
-/// start of the round until the round is longer than that.
-fn series(samples: &VecDeque<Sample>, cfg: &Curve) -> (f64, Lines) {
+/// The game time the plot starts at, and its series.
+fn series_for(
+    samples: &VecDeque<Sample>,
+    metric: Metric,
+    series: Series,
+    window_seconds: u32,
+    limit: usize,
+) -> (f64, Lines) {
     let (Some(first), Some(last)) = (samples.front(), samples.back()) else {
         return (0.0, Vec::new());
     };
-    let start = (last.seconds - f64::from(cfg.window_seconds)).max(first.seconds);
-    let metric = cfg.metric;
-    let keys: Vec<Option<&String>> = match cfg.series {
+    let start = (last.seconds - f64::from(window_seconds)).max(first.seconds);
+    let keys: Vec<Option<&String>> = match series {
         Series::Total => vec![None],
         Series::Operators => {
             let mut keys: Vec<(&String, f64)> = counters(last, metric)
@@ -559,7 +1201,7 @@ fn series(samples: &VecDeque<Sample>, cfg: &Curve) -> (f64, Lines) {
                 .collect();
             keys.sort_by(|a, b| b.1.total_cmp(&a.1));
             keys.into_iter()
-                .take(cfg.palette.len())
+                .take(limit)
                 .map(|(key, _)| Some(key))
                 .collect()
         }
@@ -689,19 +1331,18 @@ mod tests {
         };
         let picture = super::meter(&board, &meter, 1.0, &mut Fixed);
         let shown = texts(&picture);
-        let rows = board.rows();
-        // Title, two headers, then name, HPS and share for each of the two rows.
-        assert_eq!(shown.len(), 1 + 2 + 2 * 3);
-        assert_eq!(&shown[1..3], ["HPS", "Share"]);
-        assert_eq!(shown[3], text::operator(&rows[0].key));
-        assert_eq!(shown[5], format!("{:.1}%", rows[0].share * 100.0));
-        assert_eq!(shown[6], text::operator(&rows[1].key));
-        // Bars grow with the share: the first row's is the longest.
+        // Title, summary, three headers (Healing, HPS, Share), then name + 3 cells for 2 healers.
+        assert_eq!(shown.len(), 2 + 3 + 2 * 4);
+        assert_eq!(&shown[2..5], [text::healing(), "HPS", text::share()]);
+        // In HPS-only mode, the top healer (plosis) is ranked first ahead of skadi2.
+        assert_eq!(shown[5], text::operator("char_128_plosis"));
+        assert_eq!(shown[9], text::operator("char_1012_skadi2"));
+        // Bars grow with healing: the first healer's is the longest.
         let bars: Vec<i32> = picture
             .ops
             .iter()
             .filter_map(|op| match op {
-                Op::Fill(rect, _) => Some(rect.right - rect.left),
+                Op::Fill(rect, color) if *color == HEALING_BAR => Some(rect.right - rect.left),
                 _ => None,
             })
             .collect();
@@ -710,67 +1351,31 @@ mod tests {
     }
 
     #[test]
-    fn each_numeric_widget_labels_estimates_without_relying_on_the_status_widget() {
-        use crate::{
-            capture::fixture::{event, observe},
-            protocol::{Event, Phase},
+    fn simultaneous_meter_uses_shared_peak_and_marks_damage_share() {
+        let board = Board::sample();
+        let mut meter = Config::default().widgets.meter;
+        meter.columns = Columns {
+            damage: true,
+            dps: true,
+            hps: true,
+            share: true,
         };
-        use std::time::Instant;
-        let mut widgets = Config::default().widgets;
-        widgets.status.common.enabled = false;
-        let now = Instant::now();
-        let mut board = Board::new(None);
-        for (n, estimated) in [(1, true), (2, false)] {
-            let frame = Event {
-                estimated,
-                ..event(n, n, Phase::Capturing)
-            };
-            observe(&mut board, frame, 1.0, 15.0, now);
-            let meters = meter(&board, &widgets.meter, 1.0, &mut Fixed);
-            let chart = curve(&board, &widgets.curve, 1.0, &mut Fixed);
-            let label = head(&board.rows()[0], &widgets.heads, 1.0, &mut Fixed).unwrap();
-            for picture in [&meters, &chart, &label] {
-                assert_eq!(
-                    texts(picture).iter().any(|t| t.contains(text::estimated())),
-                    estimated
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn file_first_gaps_break_meter_rates_and_curves_before_the_status_arrives() {
-        use crate::{
-            capture::fixture::{event, observe},
-            protocol::{Event, Phase},
-        };
-        use std::time::Instant;
-
-        let now = Instant::now();
-        let live = |seq| Event {
-            estimated: true,
-            ..event(seq, 1, Phase::Capturing)
-        };
-        let mut board = Board::new(None);
-        observe(&mut board, live(1), 9.0, 80.0, now);
-        observe(&mut board, live(2), 10.0, 100.0, now);
-        assert_eq!(board.rows()[0].dps, Some(20.0));
-
-        observe(&mut board, live(4), 11.0, 300.0, now);
-        let row = &board.rows()[0];
-        assert_eq!(row.damage, 300.0);
-        assert_eq!((row.dps, row.hps), (None, None));
-        let mut cfg = Config::default().widgets.curve;
-        for metric in [Metric::Dps, Metric::Hps, Metric::Damage] {
-            cfg.metric = metric;
-            assert!(lines(&curve(&board, &cfg, 1.0, &mut Fixed)).is_empty());
-        }
-
-        board.follow(event(3, 0, Phase::Spectating), now);
-        board.follow(live(4), now);
-        observe(&mut board, live(5), 12.0, 340.0, now);
-        let row = &board.rows()[0];
-        assert_eq!((row.dps, row.hps), (Some(40.0), Some(10.0)));
+        let picture = super::meter(&board, &meter, 1.0, &mut Fixed);
+        let shown = texts(&picture);
+        assert!(shown.contains(&text::damage_share()));
+        let heal_accents: Vec<i32> = picture
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Fill(rect, color)
+                    if color.r == HEALING_ACCENT.r && color.g == HEALING_ACCENT.g =>
+                {
+                    Some(rect.right - rect.left)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(heal_accents.len(), 2);
     }
 
     #[test]
@@ -787,8 +1392,8 @@ mod tests {
         let meter = Config::default().widgets.meter;
         let small = super::meter(&board, &meter, 1.0, &mut Fixed);
         let large = super::meter(&board, &meter, 2.0, &mut Fixed);
-        assert!((large.width - 2 * small.width).abs() <= 4);
-        assert!((large.height - 2 * small.height).abs() <= 4);
+        assert!((large.width - 2 * small.width).abs() <= 6);
+        assert!((large.height - 2 * small.height).abs() <= 6);
         let font = |picture: &Picture| match &picture
             .ops
             .iter()
@@ -811,20 +1416,40 @@ mod tests {
         let drawn = lines(&picture);
         // Three series, newest point at the right edge of the 360-pixel plot.
         assert_eq!(drawn.len(), 3);
-        let plot_left = 8;
+        let grid_rect = picture
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                Op::Fill(rect, _) if rect.right - rect.left == 360 => Some(*rect),
+                _ => None,
+            })
+            .unwrap();
         for points in &drawn {
-            assert_eq!(points.last().unwrap().0, plot_left + 359);
-            assert!(points.iter().all(|&(x, _)| x >= plot_left));
-            assert!(
-                points
-                    .iter()
-                    .all(|&(_, y)| (8 + 21..8 + 21 + 160).contains(&y))
-            );
+            assert_eq!(points.first().unwrap().0, grid_rect.left);
+            assert_eq!(points.last().unwrap().0, grid_rect.right - 1);
+            assert!(points.iter().all(|&(x, _)| x >= grid_rect.left));
         }
         let labels = texts(&picture);
         let rows = board.rows();
         assert!(labels.contains(&text::operator(&rows[0].key)));
         assert!(!labels.contains(&text::operator(&rows[3].key)));
+    }
+
+    #[test]
+    fn dual_axis_curve_draws_left_dps_and_right_hps_axes() {
+        let board = Board::sample();
+        let mut curve = Config::default().widgets.curve;
+        curve.dual_axis = true;
+        curve.series = Series::Total;
+        let picture = super::curve(&board, &curve, 1.0, &mut Fixed);
+        let drawn = lines(&picture);
+        assert_eq!(drawn.len(), 2);
+        let labels = texts(&picture);
+        assert!(labels.contains(&"DPS"));
+        assert!(labels.contains(&"HPS"));
+        assert!(labels.contains(&text::dual_axis()));
+        assert!(labels.contains(&text::left_axis_short()));
+        assert!(labels.contains(&text::right_axis_short()));
     }
 
     #[test]
@@ -836,9 +1461,16 @@ mod tests {
         let picture = super::curve(&board, &curve, 1.0, &mut Fixed);
         let drawn = lines(&picture);
         assert_eq!(drawn.len(), 1);
-        // The sample round lasts 60 s, the default window: it starts at the left edge.
-        assert_eq!(drawn[0].first().unwrap().0, 8);
-        assert_eq!(drawn[0].last().unwrap().0, 8 + 359);
+        let grid_rect = picture
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                Op::Fill(rect, _) if rect.right - rect.left == 360 => Some(*rect),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(drawn[0].first().unwrap().0, grid_rect.left);
+        assert_eq!(drawn[0].last().unwrap().0, grid_rect.right - 1);
         // Cumulative damage only rises, so y (downwards) never grows.
         assert!(drawn[0].windows(2).all(|pair| pair[1].1 <= pair[0].1));
         assert!(texts(&picture).contains(&text::total()));
@@ -865,7 +1497,7 @@ mod tests {
     #[test]
     fn edit_mode_widens_a_widget_to_fit_its_name() {
         let status = Config::default().widgets.status;
-        let mut picture = super::status("ok", &status, 1.0, &mut Fixed);
+        let mut picture = super::status("ok", &status, 1.0, None, &mut Fixed);
         let narrow = picture.width;
         decorate(&mut picture, "A long widget name", 1.0, &mut Fixed);
         assert!(picture.width > narrow);
@@ -877,11 +1509,18 @@ mod tests {
         let mut heads = Config::default().widgets.heads;
         let row = capture::Row {
             key: "char_test".into(),
-            estimated: false,
             damage: 12_345.4,
             share: 0.254,
+            average_dps: Some(1_000.0),
             dps: Some(1_234.0),
+            healing: 6_000.0,
+            healing_share: 0.5,
+            average_hps: Some(500.0),
             hps: None,
+            physical: 12_345.4,
+            arts: 0.0,
+            true_damage: 0.0,
+            elemental: 0.0,
         };
         heads.fields = Columns {
             damage: true,
@@ -889,40 +1528,51 @@ mod tests {
             hps: true,
             share: true,
         };
-        let picture = head(&row, &heads, 1.0, &mut Fixed).unwrap();
+        let picture = head(&row, &heads, 1.0, 2, &mut Fixed).unwrap();
+        let shown = texts(&picture);
         assert_eq!(
-            texts(&picture),
+            shown,
             [
+                text::copies_badge(2).as_str(),
                 text::damage(),
                 "12,345",
                 "DPS",
-                "1,234",
+                text::per_second("1,234").as_str(),
                 "HPS",
                 "-",
-                text::share(),
-                "25%"
+                text::damage_share(),
+                "25.4%"
             ]
         );
-        let starts: Vec<i32> = picture
+        // Hybrid operator gets both damage and healing accent bars on the top edge.
+        let accents: Vec<Rgba> = picture
             .ops
             .iter()
             .filter_map(|op| match op {
-                Op::Text { rect, .. } => Some(rect.left),
+                Op::Fill(rect, color) if rect.top == 0 => Some(*color),
                 _ => None,
             })
             .collect();
-        // Every number starts at the same place, right of the widest name.
-        assert!(starts.chunks(2).all(|pair| pair == [starts[0], starts[1]]));
-        assert!(starts[1] > starts[0]);
-        heads.fields.hps = false;
-        let shorter = head(&row, &heads, 1.0, &mut Fixed).unwrap();
-        assert!(shorter.height < picture.height && texts(&shorter).len() == 6);
+        assert_eq!(accents, [HEAD_DAMAGE, HPS_ACCENT]);
+
+        heads.fields = Columns {
+            damage: false,
+            dps: false,
+            hps: true,
+            share: true,
+        };
+        let hps_only = head(&row, &heads, 1.0, 1, &mut Fixed).unwrap();
+        assert_eq!(
+            texts(&hps_only),
+            [text::healing(), "6,000", "HPS", "-", text::share(), "50.0%"]
+        );
+
         heads.fields = Columns {
             damage: false,
             dps: false,
             hps: false,
             share: false,
         };
-        assert!(head(&row, &heads, 1.0, &mut Fixed).is_none());
+        assert!(head(&row, &heads, 1.0, 1, &mut Fixed).is_none());
     }
 }

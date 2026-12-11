@@ -134,6 +134,10 @@ pub fn main() {
     let mut app = App {
         commands: commands(),
         wine,
+        live: options.live,
+        paused: false,
+        live_revision: 0,
+        last_live_key: String::new(),
         output,
         not_before,
         collector,
@@ -156,6 +160,7 @@ pub fn main() {
         next_lookup: now,
         quit: false,
     };
+    app.emit_live();
     app.run(controller);
 }
 
@@ -221,6 +226,10 @@ impl Drag {
 struct App {
     commands: Receiver<Command>,
     wine: bool,
+    live: bool,
+    paused: bool,
+    live_revision: u64,
+    last_live_key: String,
     output: PathBuf,
     not_before: u128,
     collector: Collector,
@@ -280,14 +289,21 @@ impl App {
         }
         if now >= self.next_poll {
             self.next_poll = now + POLL;
-            if let Some(exit) = self.collector.poll(&mut self.board, now) {
-                // Without the collector there is nothing to show; a launcher shows why it ended.
-                fail(&exit);
+            if self.collector.poll() {
+                // Without the collector there is nothing to show; a launcher (the GUI) shows why
+                // it ended and can start again.
+                fail(self.collector.status());
             }
-            if self.tail.is_none() {
-                self.problem =
-                    match capture::find_capture(&self.output, self.collector.id(), self.not_before)
-                    {
+            if !self.paused {
+                if let Some(phase) = self.collector.phase() {
+                    self.board.follow(phase, now);
+                }
+                if self.tail.is_none() {
+                    self.problem = match capture::find_capture(
+                        &self.output,
+                        self.collector.id(),
+                        self.not_before,
+                    ) {
                         Ok(Some(path)) => match Tail::open(&path) {
                             Ok(tail) => {
                                 self.tail = Some(tail);
@@ -298,19 +314,22 @@ impl App {
                         Ok(None) => None,
                         Err(error) => Some(text::cannot_read(&self.output, error)),
                     };
+                }
+                if let Some(tail) = &mut self.tail {
+                    self.problem = tail
+                        .poll(&mut self.board)
+                        .err()
+                        .map(text::cannot_read_capture);
+                }
+                self.board.expire(now);
             }
-            if let Some(tail) = &mut self.tail {
-                self.problem = tail
-                    .poll(&mut self.board, now)
-                    .err()
-                    .map(text::cannot_read_capture);
-            }
-            self.board.expire(now);
             self.rebuild = true;
+            self.emit_live();
         }
         if now >= self.next_lookup {
             self.next_lookup = now + LOOKUP;
             self.lookup(now);
+            self.emit_live();
         }
         self.follow_mouse();
         self.place();
@@ -349,8 +368,99 @@ impl App {
                     }
                 }
             }
+            Command::Pause => {
+                self.paused = true;
+                self.emit_live();
+            }
+            Command::Resume => {
+                self.paused = false;
+                self.emit_live();
+            }
+            Command::ShowGame => {
+                if let Some(game) = &self.game {
+                    game::show(game.hwnd);
+                }
+            }
         }
         self.rebuild = true;
+        self.emit_live();
+    }
+
+    fn live_phase(&self) -> (&'static str, Option<String>) {
+        if self.paused {
+            return ("paused", self.problem.clone());
+        }
+        let raw = self.collector.status();
+        let detail = self.problem.clone().or_else(|| {
+            matches!(
+                raw,
+                "Multiple game clients detected; not selecting one."
+                    | "Client or data layout unsupported; waiting for a different process."
+                    | "Waiting for the authorized read-only worker."
+                    | "No validated frame at this tick; nothing was written."
+            )
+            .then(|| text::collector_line(raw).to_owned())
+        });
+        let phase = match raw {
+            "Client or data layout unsupported; waiting for a different process." => "error",
+            "Waiting for the authorized read-only worker." => "starting",
+            "Waiting for the official Windows client."
+            | "Multiple game clients detected; not selecting one."
+                if self.board.is_empty() =>
+            {
+                "waitingGame"
+            }
+            _ if self.board.phase() == Some(capture::Phase::Battle) => {
+                if self.board.is_empty() {
+                    "waitingDamage"
+                } else if self.board.is_round_ended() {
+                    "ended"
+                } else {
+                    "live"
+                }
+            }
+            _ if self.board.phase() == Some(capture::Phase::Preparation) => "waitingBattle",
+            _ if self.board.is_empty() => {
+                if self.game.is_some() {
+                    "waitingBattle"
+                } else {
+                    "waitingGame"
+                }
+            }
+            _ => "live",
+        };
+        (phase, detail)
+    }
+
+    fn emit_live(&mut self) {
+        if !self.live {
+            return;
+        }
+        let (phase, detail) = self.live_phase();
+        // Compare with revision 0 so identical snapshots do not flood stdout.
+        let key = capture::live_snapshot_json(
+            &self.board,
+            phase,
+            detail.as_deref(),
+            self.paused,
+            0,
+            |id| text::operator(id).to_owned(),
+        );
+        if key == self.last_live_key {
+            return;
+        }
+        self.last_live_key = key;
+        self.live_revision += 1;
+        let line = capture::live_snapshot_json(
+            &self.board,
+            phase,
+            detail.as_deref(),
+            self.paused,
+            self.live_revision,
+            |id| text::operator(id).to_owned(),
+        );
+        let mut out = io::stdout().lock();
+        let _ = writeln!(out, "{line}").and_then(|()| out.flush());
     }
 
     /// Edit mode: a press starts a drag, the pointer moves the widget until release, and the
@@ -470,6 +580,7 @@ impl App {
     }
 
     fn place(&mut self) {
+        let (phase, _) = self.live_phase();
         let Some(game) = &mut self.game else {
             return;
         };
@@ -497,10 +608,20 @@ impl App {
         if self.rebuild || base != self.base {
             self.rebuild = false;
             self.base = base;
-            let status = self.problem.as_ref().map_or_else(
-                || self.collector.status(&self.board),
-                |problem| text::qualify(problem, self.board.estimated()),
-            );
+            let status = if self.paused {
+                text::paused().to_owned()
+            } else {
+                self.problem
+                    .clone()
+                    .unwrap_or_else(|| text::collector_line(self.collector.status()).to_owned())
+            };
+            let status_dot = Some(match phase {
+                "live" => config::Rgba::rgb(46, 229, 157),
+                "error" => config::Rgba::rgb(255, 107, 107),
+                "paused" | "stalled" | "delayed" => config::Rgba::rgb(255, 183, 77),
+                "starting" | "syncing" => config::Rgba::rgb(79, 195, 247),
+                _ => config::Rgba::rgb(144, 164, 174),
+            });
             let scene = Scene {
                 config: &self.config,
                 board: if self.edit && self.board.is_empty() {
@@ -510,6 +631,7 @@ impl App {
                 },
                 edit: self.edit,
                 status: &status,
+                status_dot,
             };
             for (id, window) in &mut game.widgets {
                 window.set(scene.picture(*id, base, &mut self.painter));
@@ -637,6 +759,7 @@ struct Scene<'a> {
     board: &'a Board,
     edit: bool,
     status: &'a str,
+    status_dot: Option<config::Rgba>,
 }
 
 impl Scene<'_> {
@@ -652,7 +775,13 @@ impl Scene<'_> {
         let any = self.edit || !self.board.is_empty();
         let mut picture = match id {
             WidgetId::Meter => any.then(|| view::meter(self.board, &widgets.meter, scale, painter)),
-            WidgetId::Status => Some(view::status(self.status, &widgets.status, scale, painter)),
+            WidgetId::Status => Some(view::status(
+                self.status,
+                &widgets.status,
+                scale,
+                self.status_dot,
+                painter,
+            )),
             WidgetId::Curve => any.then(|| view::curve(self.board, &widgets.curve, scale, painter)),
         }?;
         picture.background = config::Rgba::or(&common.background, config::Rgba::rgb(16, 20, 24));
@@ -670,6 +799,10 @@ impl Scene<'_> {
         let Some(placement) = self.board.placement().filter(|_| cfg.enabled) else {
             return Vec::new();
         };
+        let mut copies_by_key: HashMap<&str, usize> = HashMap::new();
+        for unit in &placement.units {
+            *copies_by_key.entry(unit.key.as_str()).or_insert(0) += 1;
+        }
         let rows: HashMap<String, capture::Row> = self
             .board
             .rows()
@@ -681,7 +814,8 @@ impl Scene<'_> {
             .iter()
             .filter_map(|unit| {
                 let row = rows.get(&unit.key)?;
-                let mut picture = view::head(row, cfg, base * cfg.scale, painter)?;
+                let copies = copies_by_key.get(unit.key.as_str()).copied().unwrap_or(1);
+                let mut picture = view::head(row, cfg, base * cfg.scale, copies, painter)?;
                 picture.background =
                     config::Rgba::or(&cfg.background, config::Rgba::rgb(16, 20, 24));
                 picture.opacity = (cfg.opacity * 255.0).round() as u8;

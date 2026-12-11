@@ -11,11 +11,11 @@ use windows_sys::Win32::{
     Graphics::Gdi::{
         AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
         BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-        CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT,
-        DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
-        FW_BOLD, FW_NORMAL, FillRect, GdiFlush, GetDC, GetTextExtentPoint32W, HDC, HFONT,
-        OUT_DEFAULT_PRECIS, PS_SOLID, Polyline, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
-        TRANSPARENT,
+        CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS,
+        DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject,
+        DrawTextW, FW_BOLD, FW_NORMAL, FillRect, GdiFlush, GetDC, GetTextExtentPoint32W, HDC,
+        HFONT, OUT_DEFAULT_PRECIS, PS_SOLID, Polyline, ReleaseDC, SelectObject, SetBkMode,
+        SetTextColor, TRANSPARENT,
     },
     UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow},
 };
@@ -146,6 +146,7 @@ impl Painter {
                         let mut rect = win32(rect);
                         let align = match align {
                             Align::Left => DT_LEFT,
+                            Align::Center => DT_CENTER,
                             Align::Right => DT_RIGHT,
                         };
                         let format =

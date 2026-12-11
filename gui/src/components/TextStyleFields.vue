@@ -19,7 +19,7 @@ const macFonts = [
   'Helvetica Neue',
 ];
 const winFonts = ['Microsoft YaHei', 'Segoe UI', 'SimHei', 'SimSun', 'Arial', 'Consolas'];
-const fonts = computed(() => (live.nativeStats ? macFonts : winFonts));
+const fonts = computed(() => (live.isMacos ? macFonts : winFonts));
 
 function update<K extends keyof TextStyle>(key: K, value: TextStyle[K]) {
   style.value = { ...style.value, [key]: value };

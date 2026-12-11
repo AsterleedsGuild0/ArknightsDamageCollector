@@ -1097,7 +1097,7 @@ const errorMessages = computed(() => {
           :disabled="overlay.busy"
           :loading="overlay.busy"
           @click="live.start"
-          >{{ t('live.start') }}</v-btn
+          >{{ t(live.isMacos ? 'live.start' : 'live.startOverlay') }}</v-btn
         >
         <v-btn
           v-else

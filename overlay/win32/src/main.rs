@@ -10,9 +10,6 @@ mod capture;
 mod config;
 mod names;
 mod options;
-#[path = "../../../src/protocol.rs"]
-mod protocol;
-mod status;
 mod text;
 mod view;
 

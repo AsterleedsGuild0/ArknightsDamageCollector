@@ -89,6 +89,7 @@ const en = {
     trueDamage: 'True',
     elemental: 'Elemental',
     start: 'Start game and statistics',
+    startOverlay: 'Start overlay and statistics',
     pause: 'Pause collection',
     resume: 'Resume collection',
     showGame: 'Show game',

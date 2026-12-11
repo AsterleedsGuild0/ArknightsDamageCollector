@@ -86,6 +86,7 @@ const zhCN: Messages = {
     trueDamage: '真实',
     elemental: '元素',
     start: '启动游戏与统计',
+    startOverlay: '启动统计与浮窗',
     pause: '暂停采集',
     resume: '继续采集',
     showGame: '显示游戏',

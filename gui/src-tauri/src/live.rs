@@ -1,12 +1,10 @@
-//! Typed presentation stream. Native reads stay in the existing collector; this module only
-//! validates and forwards presentation messages from the macOS UI bridge.
+//! Typed presentation stream. Native reads stay in the platform collector; this module only
+//! validates and forwards presentation messages from the overlay or macOS UI bridge.
 use serde::{Deserialize, Serialize};
-#[cfg(any(target_os = "macos", test))]
 use std::io::{self, BufRead};
 use std::sync::{Arc, Mutex, PoisonError};
 use tauri::ipc::Channel;
 
-#[cfg(any(target_os = "macos", test))]
 const MAX_MESSAGE: usize = 256 * 1024;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -64,7 +62,6 @@ pub struct Row {
     pub share: f64,
 }
 
-#[cfg(any(target_os = "macos", test))]
 impl Snapshot {
     fn valid(&self) -> bool {
         let number = |v: f64| v.is_finite() && v >= 0.0;
@@ -145,13 +142,11 @@ impl Snapshot {
 }
 
 /// Reads a complete bounded message; a trailing partial message is an error, never a zero frame.
-#[cfg(any(target_os = "macos", test))]
 pub enum Message {
     Snapshot(Box<Snapshot>),
     Layout(crate::settings::LayoutReport),
 }
 
-#[cfg(any(target_os = "macos", test))]
 pub fn read<R: BufRead>(reader: &mut R) -> io::Result<Option<Message>> {
     let mut bytes = Vec::new();
     loop {
@@ -184,7 +179,8 @@ pub fn read<R: BufRead>(reader: &mut R) -> io::Result<Option<Message>> {
         let layout = serde_json::from_slice(json).map_err(io::Error::other)?;
         return Ok(Some(Message::Layout(layout)));
     }
-    let value: Snapshot = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    let payload = bytes.strip_prefix(b"live ").unwrap_or(&bytes);
+    let value: Snapshot = serde_json::from_slice(payload).map_err(io::Error::other)?;
     if !value.valid() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -195,7 +191,6 @@ pub fn read<R: BufRead>(reader: &mut R) -> io::Result<Option<Message>> {
 }
 
 struct State {
-    #[cfg(any(target_os = "macos", test))]
     generation: u64,
     snapshot: Snapshot,
     channel: Option<Channel<Snapshot>>,
@@ -207,7 +202,6 @@ pub struct Feed(Arc<Mutex<State>>);
 impl Default for Feed {
     fn default() -> Self {
         Self(Arc::new(Mutex::new(State {
-            #[cfg(any(target_os = "macos", test))]
             generation: 0,
             snapshot: Snapshot {
                 phase: "stopped".into(),
@@ -225,7 +219,6 @@ impl Feed {
         state.channel = Some(channel);
     }
 
-    #[cfg(any(target_os = "macos", test))]
     pub fn begin(&self) -> u64 {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         state.generation += 1;
@@ -247,7 +240,6 @@ impl Feed {
         state.generation
     }
 
-    #[cfg(any(target_os = "macos", test))]
     pub fn publish(&self, generation: u64, mut snapshot: Snapshot) {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if generation != state.generation {
@@ -263,7 +255,6 @@ impl Feed {
         }
     }
 
-    #[cfg(any(target_os = "macos", test))]
     pub fn stop(&self, generation: u64, failure: Option<String>) {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if generation != state.generation {
@@ -334,6 +325,12 @@ mod tests {
         assert!(matches!(
             read(&mut reader).unwrap(),
             Some(Message::Snapshot(_))
+        ));
+        let mut prefixed =
+            BufReader::new(&b"live {\"phase\":\"live\",\"revision\":2,\"rows\":[]}\n"[..]);
+        assert!(matches!(
+            read(&mut prefixed).unwrap(),
+            Some(Message::Snapshot(s)) if s.phase == "live" && s.revision == 2
         ));
         assert!(read(&mut BufReader::new(&b"layout []\n"[..])).is_err());
         assert!(read(&mut BufReader::new(&b"layout {}"[..])).is_err());

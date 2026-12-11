@@ -217,16 +217,6 @@ async fn start_overlay(
             eprintln!("Cannot report layout save failure {error:?}: {notify}");
         }
     };
-    #[cfg(not(target_os = "macos"))]
-    let (overlay, mut input) = Overlay::start(
-        // The initial layout revision uniquely identifies this overlay for exit reports.
-        revision,
-        &launcher::overlay_path()?,
-        &settings,
-        names.as_deref(),
-        on_layout,
-    )?;
-    #[cfg(target_os = "macos")]
     let (overlay, mut input) = Overlay::start(
         // The initial layout revision uniquely identifies this overlay for exit reports.
         revision,
@@ -361,12 +351,16 @@ fn system_languages() -> Vec<String> {
 #[serde(rename_all = "camelCase")]
 struct RuntimeCapabilities {
     native_stats: bool,
+    auto_start: bool,
+    platform: &'static str,
 }
 
 #[tauri::command]
 fn runtime_capabilities() -> RuntimeCapabilities {
     RuntimeCapabilities {
-        native_stats: cfg!(target_os = "macos"),
+        native_stats: true,
+        auto_start: cfg!(target_os = "macos"),
+        platform: std::env::consts::OS,
     }
 }
 
@@ -385,34 +379,24 @@ enum LiveAction {
 
 #[tauri::command]
 async fn live_action(session: State<'_, Session>, action: LiveAction) -> Result<(), Error> {
-    #[cfg(target_os = "macos")]
-    {
-        let mut lifecycle = lock(&session.lifecycle);
-        let sent = session
-            .send(&mut lifecycle, |input| {
-                input.send(match action {
-                    LiveAction::Pause => "pause",
-                    LiveAction::Resume => "resume",
-                    LiveAction::ShowGame => "show-game",
-                })
+    let mut lifecycle = lock(&session.lifecycle);
+    let sent = session
+        .send(&mut lifecycle, |input| {
+            input.send(match action {
+                LiveAction::Pause => "pause",
+                LiveAction::Resume => "resume",
+                LiveAction::ShowGame => "show-game",
             })
-            .map_err(|error| Error::LiveAction {
-                detail: error.to_string(),
-            })?;
-        if !sent {
-            return Err(Error::LiveAction {
-                detail: "The live session is stopped.".into(),
-            });
-        }
-        Ok(())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (session, action);
-        Err(Error::LiveAction {
-            detail: "Native live statistics are unavailable on this platform.".into(),
         })
+        .map_err(|error| Error::LiveAction {
+            detail: error.to_string(),
+        })?;
+    if !sent {
+        return Err(Error::LiveAction {
+            detail: "The live session is stopped.".into(),
+        });
     }
+    Ok(())
 }
 
 /// Brings the open window forward when the GUI is started again; the new start then exits.

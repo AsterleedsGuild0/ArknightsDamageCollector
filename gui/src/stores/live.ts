@@ -31,6 +31,9 @@ const MAX_HISTORY_ROUNDS = 19;
 
 export const useLiveStore = defineStore('live', () => {
   const nativeStats = ref(false);
+  const autoStart = ref(false);
+  const platform = ref('windows');
+  const isMacos = computed(() => platform.value === 'macos');
   const snapshot = shallowRef<LiveSnapshot>({
     phase: 'stopped',
     detail: null,
@@ -62,9 +65,13 @@ export const useLiveStore = defineStore('live', () => {
 
   async function load() {
     try {
-      nativeStats.value = (await runtimeCapabilities()).nativeStats;
+      const capabilities = await runtimeCapabilities();
+      nativeStats.value = capabilities.nativeStats;
+      autoStart.value = capabilities.autoStart;
+      platform.value = capabilities.platform;
     } catch {
       nativeStats.value = false;
+      autoStart.value = false;
     }
   }
 
@@ -174,7 +181,7 @@ export const useLiveStore = defineStore('live', () => {
     if (!(await ensureSubscribed())) return;
     const overlay = useOverlayStore();
     await overlay.refresh();
-    if (!overlay.running && !overlay.busy) await overlay.start();
+    if (autoStart.value && !overlay.running && !overlay.busy) await overlay.start();
   }
 
   async function start() {
@@ -199,6 +206,9 @@ export const useLiveStore = defineStore('live', () => {
 
   return {
     nativeStats,
+    autoStart,
+    platform,
+    isMacos,
     snapshot,
     trend,
     peakDps,

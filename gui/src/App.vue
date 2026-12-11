@@ -35,7 +35,7 @@ const themeModes: { value: ThemeMode; title: string; icon: string }[] = [
 ];
 
 function readSavedTheme(): ThemeMode {
-  if (!live.nativeStats || typeof window === 'undefined') return 'system';
+  if (typeof window === 'undefined') return 'system';
   try {
     const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
     if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
@@ -46,7 +46,7 @@ function readSavedTheme(): ThemeMode {
 }
 
 const themeMode = ref<ThemeMode>(readSavedTheme());
-if (live.nativeStats && themeMode.value !== 'system') {
+if (themeMode.value !== 'system') {
   void theme.change(themeMode.value);
 }
 
@@ -75,10 +75,7 @@ type PageId = (typeof pages)[number]['id'];
 
 const visiblePages = computed(() => pages.filter((item) => item.id !== 'live' || live.nativeStats));
 const current = ref<PageId>(live.nativeStats ? 'live' : 'control');
-const narrowQuery =
-  live.nativeStats && typeof window !== 'undefined'
-    ? window.matchMedia('(max-width: 1040px)')
-    : null;
+const narrowQuery = typeof window !== 'undefined' ? window.matchMedia('(max-width: 1040px)') : null;
 const rail = ref(narrowQuery ? narrowQuery.matches : false);
 const onNarrowChange = (event: MediaQueryListEvent) => {
   rail.value = event.matches;
@@ -87,11 +84,16 @@ const page = computed(
   () => pages.find((item) => item.id === current.value) ?? visiblePages.value[0],
 );
 const statusColor = computed(() => {
+  if (overlay.failed || live.snapshot.phase === 'error') return 'error';
   if (!live.nativeStats) return overlay.running ? 'primary' : undefined;
-  if (live.snapshot.phase === 'error') return 'error';
   if (live.snapshot.phase === 'live') return 'success';
   if (['paused', 'delayed', 'stalled'].includes(live.snapshot.phase)) return 'warning';
   return overlay.running ? 'primary' : undefined;
+});
+const statusText = computed(() => {
+  if (!live.nativeStats) return overlay.label;
+  if (!overlay.running && overlay.exit) return overlay.label;
+  return live.label;
 });
 
 const overlay = useOverlayStore();
@@ -158,9 +160,9 @@ onUnmounted(() => {
       <v-app-bar-title>{{ t(page.title) }}</v-app-bar-title>
       <template #append>
         <v-chip :color="statusColor" :size="live.nativeStats ? 'small' : undefined" class="mr-2">
-          {{ live.nativeStats ? live.label : overlay.label }}
+          {{ statusText }}
         </v-chip>
-        <v-menu v-if="live.nativeStats" location="bottom end">
+        <v-menu location="bottom end">
           <template #activator="{ props }">
             <v-btn v-bind="props" :icon="themeIcon" :title="t('live.theme')" class="mr-1" />
           </template>

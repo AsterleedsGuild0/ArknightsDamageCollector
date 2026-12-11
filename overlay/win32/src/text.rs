@@ -3,10 +3,8 @@
 use crate::{
     config::{Metric, WidgetId},
     names::Names,
-    protocol::{Event, Phase},
 };
 use std::{
-    borrow::Cow,
     fmt::Display,
     path::Path,
     sync::{
@@ -125,6 +123,14 @@ pub fn damage() -> &'static str {
     text!("Damage", "伤害")
 }
 
+pub fn healing() -> &'static str {
+    text!("Healing", "治疗")
+}
+
+pub fn damage_healing() -> &'static str {
+    text!("Damage / Healing", "伤害 / 治疗")
+}
+
 pub fn damage_after(seconds: f64) -> String {
     text!(
         format!("Damage   {seconds:.0} s"),
@@ -132,24 +138,18 @@ pub fn damage_after(seconds: f64) -> String {
     )
 }
 
-pub fn estimated() -> &'static str {
-    estimate_in(lang())
+pub fn healing_after(seconds: f64) -> String {
+    text!(
+        format!("Healing   {seconds:.0} s"),
+        format!("治疗   {seconds:.0} 秒"),
+    )
 }
 
-fn estimate_in(lang: Lang) -> &'static str {
-    match lang {
-        Lang::English => "Estimated",
-        Lang::SimplifiedChinese => "估算",
-    }
-}
-
-/// Mark the numbers on each independent widget; a disabled status widget is not a disclaimer.
-pub fn qualify(line: &str, is_estimate: bool) -> Cow<'_, str> {
-    if is_estimate {
-        format!("{} · {line}", estimated()).into()
-    } else {
-        line.into()
-    }
+pub fn damage_healing_after(seconds: f64) -> String {
+    text!(
+        format!("Damage / Healing   {seconds:.0} s"),
+        format!("伤害 / 治疗   {seconds:.0} 秒"),
+    )
 }
 
 pub fn per_second(value: &str) -> String {
@@ -158,6 +158,30 @@ pub fn per_second(value: &str) -> String {
 
 pub fn share() -> &'static str {
     text!("Share", "占比")
+}
+
+pub fn damage_share() -> &'static str {
+    text!("Dmg %", "伤占比")
+}
+
+pub fn healing_share() -> &'static str {
+    text!("Heal %", "疗占比")
+}
+
+pub fn dual_axis() -> &'static str {
+    text!("DPS / HPS", "DPS / HPS 双轴")
+}
+
+pub fn left_axis_short() -> &'static str {
+    text!("L", "左")
+}
+
+pub fn right_axis_short() -> &'static str {
+    text!("R", "右")
+}
+
+pub fn copies_badge(count: usize) -> String {
+    text!(format!("×{count} combined"), format!("×{count} 合并"))
 }
 
 /// The curve of all operators together.
@@ -197,48 +221,15 @@ pub fn starting_collector() -> &'static str {
     text!("Starting the collector.", "正在启动采集器。")
 }
 
-pub fn phase(event: Event) -> &'static str {
-    phase_in(lang(), event)
+pub fn paused() -> &'static str {
+    text!("Collection paused.", "已暂停采集。")
 }
 
-fn phase_in(lang: Lang, event: Event) -> &'static str {
-    if lang == Lang::English {
-        return event.message();
-    }
-    match event.phase {
-        Phase::Preparing => "正在准备下一场战斗。",
-        Phase::Starting => "战斗即将开始，正在等待干员统计。",
-        Phase::Capturing => "正在记录你的战斗。",
-        Phase::Settling if event.round_marker == 0 => "正在等待结算。",
-        Phase::Settling => "你的战斗已结束，正在等待结算。",
-        Phase::Spectating => "正在观战，保留你的上场统计。",
-        Phase::Uncertain => "无法确认你的战区，正在等待本方视角。",
-        Phase::Paused => "战斗已暂停。",
-        Phase::Waiting => "正在等待下一阶段。",
-        Phase::Restarting => "正在重新开始战斗。",
-        Phase::Loading => "正在等待带有干员统计的战斗。",
-        Phase::Rechecking => "本次读取未通过校验，没有写入记录。",
-    }
-}
-
-/// Ordinary collector notices that retire the previous worker, and their Chinese text.
-/// They carry no local battle identity and must never start a round.
-pub fn disconnected_notice(line: &str) -> Option<&'static str> {
-    Some(match line {
-        "Waiting for the official Windows client." => "正在等待官方 Windows 客户端。",
-        "Multiple game clients detected; not selecting one." => {
-            "检测到多个游戏客户端，不会自行选择其中一个。"
-        }
-        "Client or data layout unsupported; waiting for a different process." => {
-            "客户端或数据布局不受支持，正在等待其他进程。"
-        }
-        "Waiting for the authorized read-only worker." => "正在等待已授权的只读工作进程。",
-        _ => return None,
-    })
-}
-
-/// Human diagnostics remain separate from typed lifecycle events; unknown lines (including
-/// system error descriptions) are shown verbatim.
+/// A line the collector printed, in the current language. Its fixed messages (`Status::message`,
+/// and the low-integrity, single-instance and UAC-cancel errors in `src/main.rs`) are matched by
+/// their text, so change both together; anything else, such as an error with the system's
+/// description, is shown as is. The UAC-cancel error reaches users of the GUI, so it is reworded
+/// in English too.
 pub fn collector_line(line: &str) -> &str {
     if line == "uac_launch: consent cancelled (os error 1223)" {
         return text!(
@@ -249,10 +240,22 @@ pub fn collector_line(line: &str) -> &str {
     if lang() == Lang::English {
         return line;
     }
-    if let Some(notice) = disconnected_notice(line) {
-        return notice;
-    }
     match line {
+        "Waiting for the official Windows client." => "正在等待官方 Windows 客户端。",
+        "Multiple game clients detected; not selecting one." => {
+            "检测到多个游戏客户端，不会自行选择其中一个。"
+        }
+        "Client or data layout unsupported; waiting for a different process." => {
+            "客户端或数据布局不受支持，正在等待其他进程。"
+        }
+        "Waiting for a battle with operator counters." => "正在等待带有干员伤害统计的战斗。",
+        "Waiting for the next battle to start." => "正在等待下一场战斗开始。",
+        "Battle started; waiting for operator counters." => "战斗已开始，正在等待干员伤害统计。",
+        "Waiting for the authorized read-only worker." => "正在等待已授权的只读工作进程。",
+        "No validated frame at this tick; nothing was written." => {
+            "本次读取未通过校验，没有写入记录。"
+        }
+        "Capturing validated damage frames." => "正在记录已校验的伤害数据。",
         "single_instance: another collector is already running" => "已有另一个采集器在运行。",
         "check_integrity: this process runs below medium integrity, so capture did not start; its program file may carry a Low integrity label inherited from its folder, or whatever started it may run restricted" => {
             "采集器进程的完整性级别低于 Medium，采集未启动。程序文件可能继承了所在目录的 Low 完整性标签，也可能是启动环境限制了进程。"
@@ -421,52 +424,6 @@ mod tests {
         assert_eq!(Lang::detect(["zh-Hant-CN"]), Lang::English);
         assert_eq!(Lang::detect(["ja-JP", "fr"]), Lang::English);
         assert_eq!(Lang::detect([]), Lang::English);
-    }
-
-    #[test]
-    fn the_lifecycle_and_estimate_badge_are_distinct_in_both_languages() {
-        for (phase, en, zh) in [
-            (
-                Phase::Preparing,
-                "Preparing for the next battle.",
-                "正在准备下一场战斗。",
-            ),
-            (
-                Phase::Starting,
-                "Battle starting; waiting for operator counters.",
-                "战斗即将开始，正在等待干员统计。",
-            ),
-            (
-                Phase::Capturing,
-                "Recording your battle.",
-                "正在记录你的战斗。",
-            ),
-            (
-                Phase::Settling,
-                "Your battle has ended; waiting for settlement.",
-                "你的战斗已结束，正在等待结算。",
-            ),
-            (
-                Phase::Spectating,
-                "Spectating; keeping your last totals.",
-                "正在观战，保留你的上场统计。",
-            ),
-        ] {
-            let event = crate::capture::fixture::event(1, 1, phase);
-            assert_eq!(phase_in(Lang::English, event), en);
-            assert_eq!(phase_in(Lang::SimplifiedChinese, event), zh);
-        }
-        let spectator = crate::capture::fixture::event(2, 0, Phase::Settling);
-        assert_eq!(
-            phase_in(Lang::English, spectator),
-            "Waiting for settlement."
-        );
-        assert_eq!(
-            phase_in(Lang::SimplifiedChinese, spectator),
-            "正在等待结算。"
-        );
-        assert_eq!(estimate_in(Lang::English), "Estimated");
-        assert_eq!(estimate_in(Lang::SimplifiedChinese), "估算");
     }
 
     #[test]

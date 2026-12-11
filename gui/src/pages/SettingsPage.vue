@@ -43,7 +43,7 @@ const outcomeText = computed(() => {
   if (outcome?.kind === 'updated') {
     const text = t('operators.updated', { source: source(outcome.url) });
     return overlay.running
-      ? text + t(live.nativeStats ? 'live.restartNames' : 'operators.restart')
+      ? text + t(live.isMacos ? 'live.restartNames' : 'operators.restart')
       : text;
   }
   if (outcome?.kind === 'upToDate') return t('operators.upToDate', { source: source(outcome.url) });
@@ -80,7 +80,7 @@ async function save() {
             v-model="settings.draft.outputDir"
             :label="t('settings.captureDir')"
             :placeholder="t('settings.captureDirPlaceholder')"
-            :hint="t(live.nativeStats ? 'live.captureDirHint' : 'settings.captureDirHint')"
+            :hint="t(live.isMacos ? 'live.captureDirHint' : 'settings.captureDirHint')"
             persistent-hint
           />
         </v-tabs-window-item>

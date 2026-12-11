@@ -18,7 +18,8 @@ use windows_sys::{
         UI::WindowsAndMessaging::{
             EnumWindows, GWL_EXSTYLE, GetClassNameW, GetClientRect, GetCursorPos,
             GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-            IsIconic, IsWindow, IsWindowVisible, WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+            IsIconic, IsWindow, IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow,
+            WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
         },
     },
     core::BOOL,
@@ -100,6 +101,20 @@ pub fn is_alive(hwnd: HWND) -> bool {
 pub fn is_foreground(hwnd: HWND) -> bool {
     // SAFETY: No arguments.
     unsafe { GetForegroundWindow() == hwnd }
+}
+
+/// Restores a minimized game window and brings it forward.
+pub fn show(hwnd: HWND) {
+    // SAFETY: `hwnd` is checked with IsWindow; Win32 calls ignore stale handles safely.
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            return;
+        }
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        SetForegroundWindow(hwnd);
+    }
 }
 
 /// Whether the window shows on the current desktop: visible and not cloaked, as a window on

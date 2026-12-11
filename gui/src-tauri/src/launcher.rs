@@ -2,19 +2,37 @@
 //! the overlay runs directly; elsewhere it joins the running game's Wine/Proton session.
 use crate::{
     error::Error,
+    live::{self, Feed},
     settings::{LayoutReport, OverlayConfig, Settings},
 };
 use std::{
-    io::{self, BufRead, BufReader, BufWriter, Write},
+    io::{self, BufRead, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex, PoisonError},
-    thread,
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 /// How long Stop waits for the overlay's last `layout` line once the overlay is gone.
 const LAYOUT_DRAIN: Duration = Duration::from_secs(2);
+/// Brief drain when polling detects an unexpected exit, so stderr diagnostics are captured.
+const EXIT_DRAIN: Duration = Duration::from_millis(200);
+
+fn drain(handle: &mut Option<JoinHandle<()>>, timeout: Duration) {
+    let Some(worker) = handle.as_ref() else {
+        return;
+    };
+    let deadline = Instant::now() + timeout;
+    while !worker.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    if worker.is_finished()
+        && let Some(worker) = handle.take()
+    {
+        let _ = worker.join();
+    }
+}
 
 const COLLECTOR_EXE: &str = "arknights-damage-collector.exe";
 
@@ -38,7 +56,8 @@ pub struct Overlay {
     child: Child,
     /// Last edit command accepted by this process's pipe; never carried into the next run.
     pub editing: bool,
-    layout_reader: thread::JoinHandle<()>,
+    layout_reader: Option<JoinHandle<()>>,
+    stderr_reader: Option<JoinHandle<()>>,
     last_line: Arc<Mutex<Option<String>>>,
     /// Which of this GUI's overlays this is.
     id: u64,
@@ -48,6 +67,8 @@ pub struct Overlay {
     /// `wine`, with the overlay's Windows path as the first argument.
     program: String,
     args: Vec<String>,
+    feed: Feed,
+    generation: u64,
     /// Kill-on-close job holding the overlay and the collector it starts. Stop ends the job; if
     /// this program dies first, Windows ends it when the handle closes.
     #[cfg(windows)]
@@ -58,9 +79,13 @@ pub struct Overlay {
 pub struct Input(BufWriter<ChildStdin>);
 
 impl Input {
-    pub fn language(&mut self, code: &str) -> io::Result<()> {
-        writeln!(self.0, "lang {code}")?;
+    pub fn send(&mut self, command: &str) -> io::Result<()> {
+        writeln!(self.0, "{command}")?;
         self.0.flush()
+    }
+
+    pub fn language(&mut self, code: &str) -> io::Result<()> {
+        self.send(&format!("lang {code}"))
     }
 
     pub fn update(&mut self, revision: u64, config: &OverlayConfig) -> io::Result<()> {
@@ -76,9 +101,7 @@ impl Input {
     }
 
     pub fn edit(&mut self, on: bool) -> io::Result<()> {
-        self.0
-            .write_all(if on { b"edit on\n" } else { b"edit off\n" })?;
-        self.0.flush()
+        self.send(if on { "edit on" } else { "edit off" })
     }
 }
 
@@ -90,6 +113,7 @@ impl Overlay {
         overlay: &Path,
         settings: &Settings,
         operators: Option<&Path>,
+        feed: &Feed,
         on_layout: impl Fn(LayoutReport) + Send + 'static,
     ) -> Result<(Self, Input), Error> {
         let mut command = command(overlay, settings, operators)?;
@@ -115,28 +139,41 @@ impl Overlay {
             end(&|gui| gui == me || !proton::is_running(gui), None)?;
             command.spawn().map_err(Error::start)?
         };
+        let generation = feed.begin();
         let last_line = Arc::new(Mutex::new(None));
-        if let Some(stderr) = child.stderr.take() {
+        let stderr_reader = child.stderr.take().map(|stderr| {
             // The overlay writes why it exits to stderr; keep the latest line until the pipe closes.
             let last_line = Arc::clone(&last_line);
             thread::spawn(move || {
-                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                    let line = line.trim();
-                    if !line.is_empty() {
-                        *last_line.lock().unwrap_or_else(PoisonError::into_inner) =
-                            Some(line.to_owned());
+                let mut reader = BufReader::new(stderr);
+                loop {
+                    let mut line = String::new();
+                    match reader.by_ref().take(4096).read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let trimmed = line.trim();
+                            if !trimmed.is_empty() {
+                                *last_line.lock().unwrap_or_else(PoisonError::into_inner) =
+                                    Some(trimmed.to_owned());
+                            }
+                        }
                     }
                 }
-            });
-        }
+            })
+        });
         let input = Input(BufWriter::new(child.stdin.take().expect("stdin is piped")));
         let stdout = child.stdout.take().expect("stdout is piped");
+        let live_feed = feed.clone();
         let layout_reader = thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if let Some(json) = line.strip_prefix("layout ")
-                    && let Ok(layout) = serde_json::from_str(json)
-                {
-                    on_layout(layout);
+            let mut reader = BufReader::new(stdout);
+            loop {
+                match live::read(&mut reader) {
+                    Ok(Some(live::Message::Snapshot(snapshot))) => {
+                        live_feed.publish(generation, *snapshot)
+                    }
+                    Ok(Some(live::Message::Layout(layout))) => on_layout(layout),
+                    Ok(None) => break,
+                    Err(_) => break,
                 }
             }
         });
@@ -144,12 +181,15 @@ impl Overlay {
             Self {
                 child,
                 editing: false,
-                layout_reader,
+                layout_reader: Some(layout_reader),
+                stderr_reader,
                 last_line,
                 id,
                 collector: overlay.with_file_name(COLLECTOR_EXE),
                 program,
                 args,
+                feed: feed.clone(),
+                generation,
                 #[cfg(windows)]
                 job,
             },
@@ -159,7 +199,17 @@ impl Overlay {
 
     /// `Some` once the overlay has exited on its own.
     pub fn exit_status(&mut self) -> io::Result<Option<ExitStatus>> {
-        self.child.try_wait()
+        let status = self.child.try_wait()?;
+        if let Some(status) = status {
+            drain(&mut self.stderr_reader, EXIT_DRAIN);
+            drain(&mut self.layout_reader, EXIT_DRAIN);
+            let failure = (!status.success()).then(|| {
+                self.last_message()
+                    .unwrap_or_else(|| format!("Overlay exited: {status}"))
+            });
+            self.feed.stop(self.generation, failure);
+        }
+        Ok(status)
     }
 
     /// The overlay's latest stderr line, which states why it exited.
@@ -199,10 +249,9 @@ impl Overlay {
         self.child.wait().map_err(Error::stop)?;
         // Save the last move before another overlay can start with the saved layout. The pipe
         // closes once no process holds it; an inherited copy left open must not hold up Stop.
-        let deadline = Instant::now() + LAYOUT_DRAIN;
-        while !self.layout_reader.is_finished() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(20));
-        }
+        drain(&mut self.layout_reader, LAYOUT_DRAIN);
+        drain(&mut self.stderr_reader, EXIT_DRAIN);
+        self.feed.stop(self.generation, None);
         Ok(())
     }
 }
@@ -214,10 +263,12 @@ fn command(
     operators: Option<&Path>,
 ) -> Result<Command, Error> {
     let mut command = Command::new(overlay);
-    command.args(settings.overlay_args(
-        settings.output_dir().map(Into::into),
-        operators.map(Into::into),
-    ));
+    command
+        .args(settings.overlay_args(
+            settings.output_dir().map(Into::into),
+            operators.map(Into::into),
+        ))
+        .arg("--live");
     Ok(command)
 }
 
@@ -426,6 +477,7 @@ fn command(
     command
         .arg(proton::windows_path(overlay))
         .args(settings.overlay_args(output, operators))
+        .arg("--live")
         .env(proton::STARTER_VAR, std::process::id().to_string());
     Ok(command)
 }
