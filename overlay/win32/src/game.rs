@@ -1,9 +1,13 @@
 //! Finds the official client's window and its client area in screen pixels.
+use crate::view::Rect;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use windows_sys::{
     Win32::{
-        Foundation::{HWND, LPARAM, POINT, RECT},
-        Graphics::Gdi::ClientToScreen,
+        Foundation::{HWND, LPARAM, POINT, RECT, S_OK},
+        Graphics::{
+            Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+            Gdi::ClientToScreen,
+        },
         System::{
             LibraryLoader::{GetModuleHandleW, GetProcAddress},
             Threading::{
@@ -12,8 +16,9 @@ use windows_sys::{
             },
         },
         UI::WindowsAndMessaging::{
-            EnumWindows, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow,
-            GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+            EnumWindows, GWL_EXSTYLE, GetClassNameW, GetClientRect, GetCursorPos,
+            GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+            IsIconic, IsWindow, IsWindowVisible, WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
         },
     },
     core::BOOL,
@@ -95,6 +100,89 @@ pub fn is_alive(hwnd: HWND) -> bool {
 pub fn is_foreground(hwnd: HWND) -> bool {
     // SAFETY: No arguments.
     unsafe { GetForegroundWindow() == hwnd }
+}
+
+/// Whether the window shows on the current desktop: visible and not cloaked, as a window on
+/// another virtual desktop is. Windows in front of it do not count.
+pub fn is_on_screen(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: Both calls accept any handle; `cloaked` is a valid out buffer of the size passed.
+    unsafe {
+        IsWindowVisible(hwnd) != 0
+            && (DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED as u32,
+                (&raw mut cloaked).cast(),
+                size_of::<u32>() as u32,
+            ) != S_OK
+                || cloaked == 0)
+    }
+}
+
+/// Screen bounds of visible, non-minimized normal windows above the game in the Z order.
+/// Layered click-through windows are skipped; `WS_EX_TRANSPARENT` alone is not sufficient.
+/// Returns false when the game is missing from the Z order, so the cover cannot be known.
+pub fn covering(game: HWND, covered: &mut Vec<Rect>) -> bool {
+    covered.clear();
+    let mut front = Front {
+        game,
+        found: false,
+        covered,
+    };
+    // SAFETY: The callback only runs during this call, while `front` is alive.
+    unsafe { EnumWindows(Some(in_front), (&raw mut front) as LPARAM) };
+    front.found
+}
+
+struct Front<'a> {
+    game: HWND,
+    found: bool,
+    covered: &'a mut Vec<Rect>,
+}
+
+unsafe extern "system" fn in_front(hwnd: HWND, front: LPARAM) -> BOOL {
+    // SAFETY: `covering` passes a pointer to its live `Front`.
+    let front = unsafe { &mut *(front as *mut Front<'_>) };
+    if hwnd == front.game {
+        front.found = true;
+        return 0;
+    }
+    if let Some(bounds) = covering_bounds(hwnd) {
+        front.covered.push(bounds);
+    }
+    1
+}
+
+fn covering_bounds(hwnd: HWND) -> Option<Rect> {
+    let click_through = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+    // SAFETY: The calls accept any handle and only read; bounds is a valid out buffer.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if style & WS_EX_TOPMOST != 0
+            || style & click_through == click_through
+            || !is_on_screen(hwnd)
+            || IsIconic(hwnd) != 0
+        {
+            return None;
+        }
+        // The visible frame excludes the invisible resize borders of GetWindowRect.
+        let mut bounds = RECT::default();
+        let framed = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+            (&raw mut bounds).cast(),
+            size_of::<RECT>() as u32,
+        ) == S_OK;
+        if !framed && GetWindowRect(hwnd, &mut bounds) == 0 {
+            return None;
+        }
+        Some(Rect {
+            left: bounds.left,
+            top: bounds.top,
+            right: bounds.right,
+            bottom: bounds.bottom,
+        })
+    }
 }
 
 /// The pointer in screen pixels, if known.

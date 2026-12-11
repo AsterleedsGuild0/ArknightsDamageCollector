@@ -11,7 +11,7 @@ use crate::{
     options::{self, Command},
     paint::Painter,
     text,
-    view::{self, Picture},
+    view::{self, Picture, Rect},
     wide,
     widget::{self, Input, Window},
 };
@@ -192,6 +192,7 @@ struct Game {
     widgets: Vec<(WidgetId, Window)>,
     ghost: Window,
     heads: Vec<(Option<UnitTile>, Window)>,
+    covered: Vec<Rect>,
 }
 
 /// A widget following the pointer in edit mode, held at `offset` from its top-left corner.
@@ -440,6 +441,7 @@ impl App {
                     widgets,
                     ghost,
                     heads: Vec::new(),
+                    covered: Vec::new(),
                 });
                 self.seen_game = true;
                 self.rebuild = true;
@@ -469,11 +471,18 @@ impl App {
         let Some(game) = &mut self.game else {
             return;
         };
-        // Widgets are topmost, so outside edit mode they only show while the game is the active
-        // window.
-        let client = (!self.hidden && (self.edit || game::is_foreground(game.hwnd)))
+        // On Windows, losing focus does not hide the widgets. If the game is no longer
+        // in the Z order, there is no reliable cover to apply to any widget this tick.
+        let visible = !self.hidden
+            && if self.wine {
+                self.edit || game::is_foreground(game.hwnd)
+            } else {
+                game::is_on_screen(game.hwnd)
+            };
+        let client = visible
             .then(|| game::client_rect(game.hwnd))
-            .flatten();
+            .flatten()
+            .filter(|_| self.wine || game::covering(game.hwnd, &mut game.covered));
         let Some(client) = client else {
             let widgets = game.widgets.iter_mut().map(|(_, window)| window);
             for window in widgets.chain(game.heads.iter_mut().map(|(_, window)| window)) {
@@ -539,14 +548,17 @@ impl App {
             } else {
                 target
             };
-            if let Err(error) = window.show(&mut self.painter, at) {
+            if let Err(error) = window.show(&mut self.painter, at, &game.covered) {
                 fail(&text::cannot_draw_widget(error));
             }
         }
         // The held widget's copy shows where it will land.
         let (picture, at) = preview.unzip();
         game.ghost.set(picture);
-        if let Err(error) = game.ghost.show(&mut self.painter, at.unwrap_or_default()) {
+        if let Err(error) = game
+            .ghost
+            .show(&mut self.painter, at.unwrap_or_default(), &[])
+        {
             fail(&text::cannot_draw_widget(error));
         }
         // Labels follow the operators; their place is only known for maps the battle camera
@@ -576,7 +588,7 @@ impl App {
                 client.left + (spot.x - f64::from(width) / 2.0).round() as i32,
                 client.top + bottom.round() as i32 - height,
             );
-            if let Err(error) = window.show(&mut self.painter, at) {
+            if let Err(error) = window.show(&mut self.painter, at, &game.covered) {
                 fail(&text::cannot_draw_widget(error));
             }
         }

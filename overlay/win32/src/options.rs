@@ -9,9 +9,10 @@ pub const USAGE: &str = "Usage: arknights-damage-overlay [--collector <exe>] [--
     Starts arknights-damage-collector (default: next to this program) and shows per-operator\n\
     damage in widgets over the game window. On Windows, use the tray icon to hide the widgets or\n\
     exit; the overlay also exits a few seconds after the game closes. Under Wine/Proton there is\n\
-    no tray, and the overlay exits if the game window does not appear within a minute. The\n\
-    widgets show while the game window is active; under Wine/Proton they appear once the pointer\n\
-    is over the game. They clear when a battle starts.\n\n\
+    no tray, and the overlay exits if the game window does not appear within a minute. On Windows,\n\
+    widgets show while the game is on screen and not minimized, behind normal windows in front of\n\
+    it. Under Wine/Proton, outside edit mode they show only while the game is active and first\n\
+    appear when the pointer is over it. They clear when a battle starts.\n\n\
     --output-dir: capture directory passed to the collector\n\
     (default: %LOCALAPPDATA%\\ArknightsDamageCollector\\captures).\n\
     --allow-uac: allows the collector to ask once for UAC if Windows denies its read handle.\n\

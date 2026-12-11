@@ -1,7 +1,10 @@
 //! The layered windows widgets are drawn in: click-through, except in edit mode, where they take
-//! the mouse so the user can move and scale them. No pixel is ever fully transparent, because
-//! Wine with xwayland-satellite draws alpha 0 as black: each window is sized to its widget.
-use crate::{paint::Painter, view::Picture, wide};
+//! the mouse so the user can move and scale them.
+use crate::{
+    paint::Painter,
+    view::{Picture, Rect},
+    wide,
+};
 use std::{
     cell::RefCell,
     io,
@@ -113,6 +116,8 @@ pub struct Window {
     painted: bool,
     at: (i32, i32),
     shown: bool,
+    /// Covered parts of the painted bitmap, in widget coordinates.
+    holes: Vec<Rect>,
 }
 
 impl Window {
@@ -146,6 +151,7 @@ impl Window {
             painted: false,
             at: (0, 0),
             shown: false,
+            holes: Vec::new(),
         })
     }
 
@@ -195,14 +201,22 @@ impl Window {
         }
     }
 
-    /// Shows the content at `(x, y)`, painting it if it changed; hides a widget without content.
-    pub fn show(&mut self, painter: &mut Painter, at: (i32, i32)) -> io::Result<()> {
+    /// Shows the content at `at`, repainting if the picture or its covered parts changed.
+    pub fn show(
+        &mut self,
+        painter: &mut Painter,
+        at: (i32, i32),
+        covered: &[Rect],
+    ) -> io::Result<()> {
         let Some(picture) = &self.content else {
             self.hide();
             return Ok(());
         };
-        if !self.painted {
-            painter.paint(self.hwnd, picture, at)?;
+        let holes = covered_parts(covered, at, (picture.width, picture.height));
+        if !self.painted || !holes.clone().eq(self.holes.iter().copied()) {
+            self.holes.clear();
+            self.holes.extend(holes);
+            painter.paint(self.hwnd, picture, at, &self.holes)?;
             self.painted = true;
             self.at = at;
         } else if self.at != at {
@@ -252,5 +266,47 @@ impl Drop for Window {
     fn drop(&mut self) {
         // SAFETY: `hwnd` is owned by this window and destroyed once.
         unsafe { DestroyWindow(self.hwnd) };
+    }
+}
+
+/// Intersect screen-pixel cover with this window and translate it into bitmap pixels.
+fn covered_parts(
+    covered: &[Rect],
+    (x, y): (i32, i32),
+    (width, height): (i32, i32),
+) -> impl Iterator<Item = Rect> + Clone + '_ {
+    covered.iter().filter_map(move |bounds| {
+        let rect = Rect {
+            left: bounds.left.max(x) - x,
+            top: bounds.top.max(y) - y,
+            right: bounds.right.min(x + width) - x,
+            bottom: bounds.bottom.min(y + height) - y,
+        };
+        (rect.left < rect.right && rect.top < rect.bottom).then_some(rect)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moving_widgets_clip_cover_in_their_own_coordinates() {
+        let rect = |left, top, right, bottom| Rect {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let covered = [rect(-40, 110, 20, 150), rect(60, 0, 90, 130)];
+        assert_eq!(
+            covered_parts(&covered, (-20, 100), (80, 30)).collect::<Vec<_>>(),
+            [rect(0, 10, 40, 30)]
+        );
+        assert_eq!(
+            covered_parts(&covered, (10, 105), (80, 30)).collect::<Vec<_>>(),
+            [rect(0, 5, 10, 30), rect(50, 0, 80, 25)]
+        );
+        assert_eq!(covered_parts(&covered, (100, 100), (80, 30)).next(), None);
     }
 }

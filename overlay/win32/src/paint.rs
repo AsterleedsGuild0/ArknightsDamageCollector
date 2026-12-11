@@ -85,8 +85,14 @@ impl Painter {
         }
     }
 
-    /// Paints `picture` into the layered window `hwnd`, which moves to `at` and takes its size.
-    pub fn paint(&mut self, hwnd: HWND, picture: &Picture, at: (i32, i32)) -> io::Result<()> {
+    /// Paints `picture` into the layered window at `at`, with `holes` in bitmap coordinates.
+    pub fn paint(
+        &mut self,
+        hwnd: HWND,
+        picture: &Picture,
+        at: (i32, i32),
+        holes: &[Rect],
+    ) -> io::Result<()> {
         let (width, height) = (picture.width, picture.height);
         let background = Rgba {
             a: 255,
@@ -174,13 +180,14 @@ impl Painter {
             let key = pixel(background);
             let see_through = premultiplied(key, fade(picture.background.a));
             let drawn = fade(255);
-            for value in pixels {
+            for value in pixels.iter_mut() {
                 *value = if *value & 0x00FF_FFFF == key {
                     see_through
                 } else {
                     premultiplied(*value, drawn)
                 };
             }
+            clear_covered(pixels, width as usize, holes);
 
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
@@ -237,6 +244,16 @@ impl Drop for Painter {
     }
 }
 
+/// Erase covered pixels after premultiplication. Wine supplies no holes: alpha 0 there is black.
+fn clear_covered(pixels: &mut [u32], width: usize, holes: &[Rect]) {
+    for hole in holes {
+        for row in hole.top as usize..hole.bottom as usize {
+            let start = row * width;
+            pixels[start + hole.left as usize..start + hole.right as usize].fill(0);
+        }
+    }
+}
+
 /// `color` drawn over the opaque `background`.
 fn over(color: Rgba, background: Rgba) -> Rgba {
     let mix = |top: u8, bottom: u8| {
@@ -280,5 +297,42 @@ unsafe fn fill(dc: HDC, rect: &Rect, color: Rgba) {
         let brush = CreateSolidBrush(colorref(color));
         FillRect(dc, &win32(rect), brush);
         DeleteObject(brush);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn covered_parts_erase_alpha_and_color_without_touching_visible_pixels() {
+        let original = 0x8844_2211;
+        let mut pixels = [original; 12];
+        clear_covered(&mut pixels, 4, &[]);
+        assert_eq!(pixels, [original; 12]);
+        clear_covered(
+            &mut pixels,
+            4,
+            &[
+                Rect {
+                    left: 1,
+                    top: 0,
+                    right: 3,
+                    bottom: 2,
+                },
+                Rect {
+                    left: 2,
+                    top: 1,
+                    right: 4,
+                    bottom: 3,
+                },
+            ],
+        );
+        assert_eq!(
+            pixels,
+            [
+                original, 0, 0, original, original, 0, 0, 0, original, original, 0, 0
+            ]
+        );
     }
 }
