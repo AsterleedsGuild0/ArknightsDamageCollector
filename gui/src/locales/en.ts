@@ -24,12 +24,10 @@ const en = {
   live: {
     placementUnavailable:
       'Operator positions are currently unavailable. Labels will appear when valid positions are received.',
-    title: 'Live battle statistics',
     group: 'Group {number}',
     updated: 'Last observation {time}',
     total: 'Total damage',
     average: 'Average DPS',
-    seconds: 'Battle seconds',
     secondsValue: '{seconds} s',
     recent: 'Recent 5 s DPS',
     healing: 'Total healing',

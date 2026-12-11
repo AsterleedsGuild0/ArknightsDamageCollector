@@ -16,7 +16,9 @@ do {
                observed_epoch: 1000 + seconds)
     }
     session.connected = true
+    let beforeLiveCount = states.count
     try session.accept(sample(30, 1, 100)); now = 2
+    try expect(states.count == beforeLiveCount + 1, "Phase transition during accept emits once without duplicating snapshots")
     try session.accept(sample(60, 2, 250))
     try expect(states.last?.total == 250 && states.last?.averageDps == 125 && states.last?.recentDps == 150,
                "Cumulative snapshots, game-time average, and team recent DPS reach the presentation")

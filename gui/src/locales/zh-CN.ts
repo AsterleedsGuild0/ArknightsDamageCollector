@@ -22,12 +22,10 @@ const zhCN: Messages = {
   },
   live: {
     placementUnavailable: '当前未获取到可用的干员位置，收到有效位置后会显示头顶标签。',
-    title: '实时战斗统计',
     group: '第 {number} 组',
     updated: '最后观测 {time}',
     total: '总伤害',
     average: '平均 DPS',
-    seconds: '战斗秒数',
     secondsValue: '{seconds} 秒',
     recent: '近 5 秒 DPS',
     healing: '总治疗量',

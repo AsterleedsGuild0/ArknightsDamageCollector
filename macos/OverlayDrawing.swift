@@ -61,11 +61,25 @@ func overlayGrouped(_ value: Double?) -> String {
     return overlayFormatter.string(from: NSNumber(value: value)) ?? "—"
 }
 
+private func overlayRate(_ value: Double?, suffix: Bool) -> String {
+    guard let value = value, value.isFinite else { return "—" }
+    let formatted = overlayGrouped(value)
+    return suffix && formatted != "—" ? formatted + "/s" : formatted
+}
+
+private func overlayAxisValue(_ value: Double) -> String {
+    guard value.isFinite else { return "—" }
+    if value.truncatingRemainder(dividingBy: 1) != 0 {
+        return String(format: "%.1f", value)
+    }
+    return overlayGrouped(value)
+}
+
 private func overlayCell(_ row: LiveRow, _ field: String, suffix: Bool = true) -> String {
     switch field {
     case "damage": return overlayGrouped(row.total)
-    case "dps": return overlayGrouped(row.recentDps) + (suffix && row.recentDps != nil ? "/s" : "")
-    case "hps": return overlayGrouped(row.recentHps) + (suffix && row.recentHps != nil ? "/s" : "")
+    case "dps": return overlayRate(row.recentDps, suffix: suffix)
+    case "hps": return overlayRate(row.recentHps, suffix: suffix)
     default: return String(format: "%.1f%%", row.share * 100)
     }
 }
@@ -188,7 +202,7 @@ func overlayCurve(_ history: OverlayHistory, widget: OverlayWidget, chinese: Boo
                  NSRect(x: plot.minX + 2 * scale, y: plot.minY, width: max(0, plot.width - 4 * scale), height: axis.line), axis)
     if plot.height >= axis.line * 3 {
         let midStyle = OverlayTextStyle(font: axis.font, color: axis.color.withAlphaComponent(axis.color.alphaComponent * 0.72))
-        picture.text(overlayGrouped(ceiling / 2) + suffix,
+        picture.text(overlayAxisValue(ceiling / 2) + suffix,
                      NSRect(x: plot.minX + 2 * scale, y: plot.minY + plot.height / 2, width: max(0, plot.width - 4 * scale), height: axis.line), midStyle)
     }
     return picture
@@ -280,11 +294,13 @@ final class OverlayCanvas: NSView {
                              .foregroundColor: NSColor.white, .paragraphStyle: paragraph])
         }
         NSGraphicsContext.restoreGraphicsState()
-        let borderRect = bounds.insetBy(dx: 0.5, dy: 0.5)
-        let border = NSBezierPath(roundedRect: borderRect, xRadius: max(0, radius - 0.5), yRadius: max(0, radius - 0.5))
-        border.lineWidth = 1
-        (editTitle != nil ? NSColor.systemGreen : NSColor.white.withAlphaComponent(0.12)).setStroke()
-        border.stroke()
+        if bounds.width > 1 && bounds.height > 1 && (editTitle != nil || background.alphaComponent > 0.01) {
+            let borderRect = bounds.insetBy(dx: 0.5, dy: 0.5)
+            let border = NSBezierPath(roundedRect: borderRect, xRadius: max(0, radius - 0.5), yRadius: max(0, radius - 0.5))
+            border.lineWidth = 1
+            (editTitle != nil ? NSColor.systemGreen : NSColor.white.withAlphaComponent(0.12)).setStroke()
+            border.stroke()
+        }
     }
 }
 

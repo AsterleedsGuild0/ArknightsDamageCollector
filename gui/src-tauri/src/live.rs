@@ -380,6 +380,7 @@ mod tests {
         });
         let decoded: Snapshot = serde_json::from_value(value.clone()).unwrap();
         assert!(decoded.valid());
+        assert_eq!(decoded.recent_dps, Some(120.0));
         assert_eq!(decoded.rows[0].healing, Some(300.0));
         value["rows"][0]["healing"] = (-1).into();
         let mut invalid = serde_json::to_vec(&value).unwrap();
@@ -388,11 +389,12 @@ mod tests {
         for key in ["healing", "averageHps", "recentHps"] {
             value["rows"][0].as_object_mut().unwrap().remove(key);
         }
-        for key in ["totalHealing", "averageHps", "recentHps"] {
+        for key in ["recentDps", "totalHealing", "averageHps", "recentHps"] {
             value.as_object_mut().unwrap().remove(key);
         }
         let legacy: Snapshot = serde_json::from_value(value).unwrap();
         assert!(legacy.valid());
+        assert_eq!(legacy.recent_dps, None);
         assert_eq!(legacy.total_healing, None);
         assert_eq!(legacy.rows[0].healing, None);
 
@@ -403,6 +405,7 @@ mod tests {
         {
             let state = feed.0.lock().unwrap();
             assert_eq!(state.snapshot.total_healing, Some(300.0));
+            assert_eq!(state.snapshot.recent_dps, None);
             assert_eq!(state.snapshot.recent_hps, None);
             assert_eq!(state.snapshot.rows[0].recent_hps, None);
         }
@@ -411,6 +414,7 @@ mod tests {
         let state = feed.0.lock().unwrap();
         assert_eq!(state.snapshot.total_healing, Some(300.0));
         assert_eq!(state.snapshot.rows[0].healing, Some(300.0));
+        assert_eq!(state.snapshot.recent_dps, None);
         assert_eq!(state.snapshot.recent_hps, None);
         assert_eq!(state.snapshot.rows[0].recent_hps, None);
     }

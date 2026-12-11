@@ -170,5 +170,22 @@ do {
     let emptyPaletteCurve = overlayCurve(history, widget: OverlayWidget(id: "curve", values: emptyPaletteValues), chinese: false)
     try expect(emptyPaletteCurve.size.width > 0 && emptyPaletteCurve.size.height > 0,
                "An empty curve palette falls back safely without dividing by zero")
+    let lowRateHistory = OverlayHistory()
+    var lowSnap = LivePresentation(phase: "live", gameSeconds: 1, round: 1)
+    lowSnap.rows = [row("char_guard", damage: 3, healing: 0, rate: 3)]
+    lowRateHistory.observe(lowSnap, now: 1)
+    lowSnap.gameSeconds = 2; lowRateHistory.observe(lowSnap, now: 2)
+    let lowCurveText = overlayCurve(lowRateHistory, widget: config.widget("curve"), chinese: false).operations.compactMap { op -> String? in
+        if case let .text(value, _, _, _) = op { return value }; return nil
+    }
+    try expect(lowCurveText.contains("5/s") && lowCurveText.contains("2.5/s"),
+               "Half-integer curve midpoint labels preserve one decimal instead of rounding down")
+    var nonFiniteSnap = LivePresentation(phase: "live", gameSeconds: 1, round: 1)
+    nonFiniteSnap.rows = [row("char_guard", damage: 100, healing: 0, rate: .nan)]
+    let nonFiniteMeterText = overlayMeter(nonFiniteSnap, widget: config.widget("meter"), chinese: false).operations.compactMap { op -> String? in
+        if case let .text(value, _, _, _) = op { return value }; return nil
+    }
+    try expect(nonFiniteMeterText.contains("—") && !nonFiniteMeterText.contains("—/s"),
+               "Non-finite rates render as unavailable without a trailing unit suffix")
     print("Native overlay: \(checks) assertions passed; synthetic fixtures only")
 } catch { fputs("\(error)\n", stderr); exit(1) }

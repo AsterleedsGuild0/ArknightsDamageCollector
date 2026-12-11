@@ -100,7 +100,7 @@ const timeFormat = computed(
 
 /** Readable value: grouped integer for >= 100, 1 decimal for small positives, 0 for zero, — for null. */
 function formatAmount(value: number | null | undefined): string {
-  if (value === null || value === undefined) return '—';
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
   if (value === 0) return '0';
   return Math.abs(value) >= 100
     ? intFormat.value.format(value)
@@ -108,18 +108,23 @@ function formatAmount(value: number | null | undefined): string {
 }
 
 function formatRate(value: number | null | undefined): string {
-  if (value === null || value === undefined) return '—';
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
   return `${formatAmount(value)}/s`;
 }
 
 function formatExact(value: number | null | undefined, suffix = ''): string | undefined {
-  if (value === null || value === undefined) return undefined;
+  if (value === null || value === undefined || !Number.isFinite(value)) return undefined;
   return `${exactFormat.value.format(value)}${suffix}`;
 }
 
 function formatShare(ratio: number | null): string {
-  if (ratio === null) return '—';
+  if (ratio === null || !Number.isFinite(ratio)) return '—';
   return `${oneDecimalFormat.value.format(ratio * 100)}%`;
+}
+
+function formatExactShare(ratio: number | null): string | undefined {
+  if (ratio === null || !Number.isFinite(ratio)) return undefined;
+  return `${exactFormat.value.format(ratio * 100)}%`;
 }
 
 function healingShare(row: LiveRow): number | null {
@@ -132,6 +137,12 @@ const secondsLabel = computed(() =>
   live.snapshot.gameSeconds === null
     ? '—'
     : t('live.secondsValue', { seconds: oneDecimalFormat.value.format(live.snapshot.gameSeconds) }),
+);
+
+const secondsExactTitle = computed(() =>
+  live.snapshot.gameSeconds === null
+    ? undefined
+    : t('live.secondsValue', { seconds: exactFormat.value.format(live.snapshot.gameSeconds) }),
 );
 
 const observed = computed(() =>
@@ -196,6 +207,19 @@ const rows = computed(() => {
   });
 });
 
+const displayRows = computed(() =>
+  rows.value.map((row) => ({
+    row,
+    share: metric.value === 'damage' ? row.share : healingShare(row),
+  })),
+);
+
+function rankBadgeClass(row: LiveRow, index: number): string {
+  if (!sortDesc.value || index >= 3) return '';
+  const value = sortValue(row, sortKey.value);
+  return value !== null && value > 0 ? `rank-badge--top-${index + 1}` : '';
+}
+
 const maxMetric = computed(() => {
   let peak = 0;
   for (const row of rows.value) {
@@ -249,7 +273,7 @@ const errorBanner = computed(() => {
               size="small"
               variant="tonal"
               :prepend-icon="mdiClockOutline"
-              :title="formatExact(live.snapshot.gameSeconds, ' s')"
+              :title="secondsExactTitle"
               class="tabular"
             >
               {{ secondsLabel }}
@@ -291,10 +315,7 @@ const errorBanner = computed(() => {
                 <div class="sub-label">{{ t('live.recent') }}</div>
                 <div
                   class="sub-value tabular"
-                  :class="{
-                    'text-medium-emphasis':
-                      live.snapshot.recentDps === null || live.snapshot.recentDps === undefined,
-                  }"
+                  :class="{ 'text-medium-emphasis': live.snapshot.recentDps === null }"
                   :title="formatExact(live.snapshot.recentDps, '/s')"
                 >
                   {{ formatRate(live.snapshot.recentDps) }}
@@ -543,9 +564,9 @@ const errorBanner = computed(() => {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="(row, index) in rows" :key="row.id">
+          <tr v-for="({ row, share }, index) in displayRows" :key="row.id">
             <td class="rank-col">
-              <span :class="['rank-badge', index < 3 ? `rank-badge--top-${index + 1}` : '']">
+              <span :class="['rank-badge', rankBadgeClass(row, index)]">
                 {{ index + 1 }}
               </span>
             </td>
@@ -577,12 +598,8 @@ const errorBanner = computed(() => {
             >
               {{ formatAmount(metric === 'damage' ? row.total : row.healing) }}
             </td>
-            <td
-              :class="{
-                'cell-muted': metric === 'damage' ? row.share === 0 : !healingShare(row),
-              }"
-            >
-              {{ formatShare(metric === 'damage' ? row.share : healingShare(row)) }}
+            <td :class="{ 'cell-muted': !share }" :title="formatExactShare(share)">
+              {{ formatShare(share) }}
             </td>
             <td
               :class="{

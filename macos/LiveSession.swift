@@ -228,7 +228,8 @@ final class LiveSession {
                     var waiting = sample; waiting.status = "waiting"
                     history.observe(waiting); sourceStatus = "waiting"
                     lastAdvance = nil; lastSample = nil
-                    refreshHealth(); emit(); return nil
+                    if !refreshHealth() { emit() }
+                    return nil
                 }
             }
             if lastSample?.battle_token != sample.battle_token || lastSample?.frame != sample.frame || lastSample?.game_seconds != sample.game_seconds {
@@ -236,22 +237,23 @@ final class LiveSession {
             }
             lastSample = sample
             let changed = history.observe(sample)
-            refreshHealth(); emit()
+            if !refreshHealth() { emit() }
             return changed ? history.display : nil
         }
         if sample.status == "waiting" { history.observe(sample); lastAdvance = nil; lastSample = nil; battleWasActive = false }
         else { history.suspendRecent() }
-        refreshHealth(); emit(); return nil
+        if !refreshHealth() { emit() }
+        return nil
     }
 
-    func refreshHealth() {
-        guard monitoring, connected, blockedPID == nil, let received = lastReceived else { return }
-        if clock() - received > 3 { history.suspendRecent(); setPhase("delayed") }
-        else if sourceStatus == "waiting" { setPhase("waitingBattle") }
-        else if sourceStatus != "live" { setPhase("syncing") }
-        else if history.current == nil { setPhase(history.display?.last.ended == 1 ? "ended" : "waitingDamage") }
-        else if let advance = lastAdvance, clock() - advance > 3 { history.suspendRecent(); setPhase("stalled") }
-        else { setPhase("live") }
+    @discardableResult func refreshHealth() -> Bool {
+        guard monitoring, connected, blockedPID == nil, let received = lastReceived else { return false }
+        if clock() - received > 3 { history.suspendRecent(); return setPhase("delayed") }
+        else if sourceStatus == "waiting" { return setPhase("waitingBattle") }
+        else if sourceStatus != "live" { return setPhase("syncing") }
+        else if history.current == nil { return setPhase(history.display?.last.ended == 1 ? "ended" : "waitingDamage") }
+        else if let advance = lastAdvance, clock() - advance > 3 { history.suspendRecent(); return setPhase("stalled") }
+        else { return setPhase("live") }
     }
 
     func close() {
