@@ -150,7 +150,10 @@ export const useLiveStore = defineStore('live', () => {
     if (!nativeStats.value) return false;
     if (channel) return true;
     const next = new Channel<LiveSnapshot>((value) => {
-      if (value.revision >= snapshot.value.revision) {
+      if (
+        value.revision > snapshot.value.revision ||
+        (value.revision === 0 && snapshot.value.revision === 0)
+      ) {
         const previous = snapshot.value;
         snapshot.value = value;
         recordTrend(previous, value);

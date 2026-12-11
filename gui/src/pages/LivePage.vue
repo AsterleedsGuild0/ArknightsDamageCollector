@@ -782,9 +782,12 @@ const maxHealing = computed(() => {
   return peak;
 });
 
+const sharedRowPeak = computed(() => Math.max(maxDamage.value, maxHealing.value));
+
 function damageSegments(row: LiveRow) {
-  if (maxDamage.value <= 0 || row.total <= 0) return [];
-  const scale = (row.total / maxDamage.value) * 100;
+  const denominator = metric.value === 'all' ? sharedRowPeak.value : maxDamage.value;
+  if (denominator <= 0 || row.total <= 0) return [];
+  const scale = (row.total / denominator) * 100;
   return [
     { key: 'physical', cls: 'type-physical', width: (row.physical / row.total) * scale },
     { key: 'arts', cls: 'type-arts', width: (row.arts / row.total) * scale },
@@ -794,8 +797,9 @@ function damageSegments(row: LiveRow) {
 }
 
 function healingBarWidth(row: LiveRow): number {
-  if (maxHealing.value <= 0 || !row.healing || row.healing <= 0) return 0;
-  return (row.healing / maxHealing.value) * 100;
+  const denominator = metric.value === 'all' ? sharedRowPeak.value : maxHealing.value;
+  if (denominator <= 0 || !row.healing || row.healing <= 0) return 0;
+  return (row.healing / denominator) * 100;
 }
 
 function operatorDamageBreakdown(row: LiveRow) {
@@ -840,11 +844,20 @@ const expandedSparklines = computed(() => {
     .filter((v): v is number => v !== null && Number.isFinite(v));
   const hasDps = dpsValues.some((v) => v > 0);
   const hasHps = hpsValues.some((v) => v > 0);
-  // Scale DPS and HPS independently to their own peaks so HPS is never flattened by higher DPS.
-  const dps = hasDps ? buildSparkline(points, (p) => p.operators[id]?.dps ?? null, 204, 50) : null;
-  const hps = hasHps ? buildSparkline(points, (p) => p.operators[id]?.hps ?? null, 204, 50) : null;
+  // Share one physical vertical ceiling when DPS and HPS share the same axis-less waveform box.
+  const sharedCeiling = Math.max(
+    hasDps ? Math.max(...dpsValues) : 0,
+    hasHps ? Math.max(...hpsValues) : 0,
+    1,
+  );
+  const dps = hasDps
+    ? buildSparkline(points, (p) => p.operators[id]?.dps ?? null, 220, 50, sharedCeiling)
+    : null;
+  const hps = hasHps
+    ? buildSparkline(points, (p) => p.operators[id]?.hps ?? null, 220, 50, sharedCeiling)
+    : null;
   if (!dps && !hps) return null;
-  return { dps, hps };
+  return { dps, hps, both: Boolean(dps && hps) };
 });
 
 async function copyBattleSummary() {
@@ -870,17 +883,19 @@ async function copyBattleSummary() {
   lines.push('');
   const list = rows.value.slice(0, 12);
   list.forEach((row, index) => {
+    const copies = unitDeploymentInfo(row.id)?.count ?? 0;
+    const label = copies > 1 ? `${row.name} ×${copies}` : row.name;
     if (metric.value === 'damage') {
       lines.push(
-        `${index + 1}. ${row.name} — ${formatAmount(row.total)} (${formatShare(row.share)}, ${formatRate(row.averageDps)})`,
+        `${index + 1}. ${label} — ${formatAmount(row.total)} (${formatShare(row.share)}, ${formatRate(row.averageDps)})`,
       );
     } else if (metric.value === 'healing') {
       lines.push(
-        `${index + 1}. ${row.name} — ${formatAmount(row.healing)} (${formatShare(healingShare(row))}, ${formatRate(row.averageHps)})`,
+        `${index + 1}. ${label} — ${formatAmount(row.healing)} (${formatShare(healingShare(row))}, ${formatRate(row.averageHps)})`,
       );
     } else {
       lines.push(
-        `${index + 1}. ${row.name} — ${t('live.operatorDamage')} ${formatAmount(row.total)} (${formatShare(row.share)}) | ${t('live.operatorHealing')} ${formatAmount(row.healing)} (${formatShare(healingShare(row))})`,
+        `${index + 1}. ${label} — ${t('live.operatorDamage')} ${formatAmount(row.total)} (${formatShare(row.share)}) | ${t('live.operatorHealing')} ${formatAmount(row.healing)} (${formatShare(healingShare(row))})`,
       );
     }
   });
@@ -917,12 +932,21 @@ async function copyExitReport() {
   if (isCurrentExit(exit)) copiedReport.value = { exit, error };
 }
 
-const errorBanner = computed(() => {
-  if (live.error) return live.error;
-  if (overlay.error) return overlay.error;
-  const exitMessage = overlay.exit?.message;
-  if (exitMessage && exitMessage !== live.snapshot.detail) return exitMessage;
-  return null;
+const snapshotWarning = computed(() =>
+  live.snapshot.detail && live.snapshot.phase !== 'error' ? live.snapshot.detail : null,
+);
+
+const errorMessages = computed(() => {
+  const list: string[] = [];
+  const push = (text: string | null | undefined) => {
+    const clean = text?.trim();
+    if (clean && !list.includes(clean)) list.push(clean);
+  };
+  if (live.snapshot.phase === 'error') push(live.snapshot.detail);
+  push(live.error);
+  push(overlay.error);
+  push(overlay.exit?.message);
+  return list;
 });
 </script>
 
@@ -1110,22 +1134,20 @@ const errorBanner = computed(() => {
       </div>
     </div>
 
+    <v-alert v-if="snapshotWarning" type="warning" variant="tonal" density="compact" class="mb-3">{{
+      snapshotWarning
+    }}</v-alert>
     <v-alert
-      v-if="live.snapshot.detail"
-      :type="live.snapshot.phase === 'error' ? 'error' : 'warning'"
-      variant="tonal"
-      density="compact"
-      class="mb-3"
-      >{{ live.snapshot.detail }}</v-alert
-    >
-    <v-alert
-      v-if="errorBanner || overlay.failed"
+      v-if="errorMessages.length > 0 || overlay.failed"
       type="error"
       variant="tonal"
       density="compact"
       class="mb-3"
     >
-      <div>{{ errorBanner ?? t('control.exitedSilently') }}</div>
+      <template v-if="errorMessages.length > 0">
+        <div v-for="message in errorMessages" :key="message">{{ message }}</div>
+      </template>
+      <div v-else>{{ t('control.exitedSilently') }}</div>
       <div v-if="overlay.failed && overlay.exit" class="d-flex align-center flex-wrap ga-2 mt-1">
         <v-btn :prepend-icon="mdiContentCopy" variant="text" size="small" @click="copyExitReport">
           {{ t('report.copy') }}
@@ -1168,12 +1190,7 @@ const errorBanner = computed(() => {
               showTrend = !showTrend;
             "
           >
-            <svg
-              class="sparkline sparkline--damage"
-              viewBox="0 0 120 34"
-              preserveAspectRatio="none"
-              aria-hidden="true"
-            >
+            <svg class="sparkline sparkline--damage" viewBox="0 0 120 34" aria-hidden="true">
               <path
                 v-for="(area, idx) in dpsSparkline.areas"
                 :key="`da-${idx}`"
@@ -1293,12 +1310,7 @@ const errorBanner = computed(() => {
               showTrend = !showTrend;
             "
           >
-            <svg
-              class="sparkline sparkline--healing"
-              viewBox="0 0 120 34"
-              preserveAspectRatio="none"
-              aria-hidden="true"
-            >
+            <svg class="sparkline sparkline--healing" viewBox="0 0 120 34" aria-hidden="true">
               <path
                 v-for="(area, idx) in hpsSparkline.areas"
                 :key="`ha-${idx}`"
@@ -2238,10 +2250,12 @@ const errorBanner = computed(() => {
                     </div>
                   </div>
 
-                  <!-- Col 3: Personal 60s Dual Waveform -->
+                  <!-- Col 3: Personal Recent 60s Shared-Scale Waveform -->
                   <div v-if="expandedSparklines" class="inspector-block inspector-block--spark">
                     <div class="d-flex align-center justify-space-between ga-2 text-caption mb-1">
-                      <span class="text-medium-emphasis">{{ t('live.trendChart') }}</span>
+                      <span class="text-medium-emphasis"
+                        >{{ t('live.trendChart') }} · {{ t('live.peak') }}</span
+                      >
                       <span class="d-flex align-center ga-2 tabular">
                         <span v-if="expandedSparklines.dps" class="spark-peak spark-peak--damage">
                           DPS {{ formatRate(expandedSparklines.dps.peak) }}
@@ -2251,12 +2265,7 @@ const errorBanner = computed(() => {
                         </span>
                       </span>
                     </div>
-                    <svg
-                      class="detail-spark-svg"
-                      viewBox="0 0 204 50"
-                      preserveAspectRatio="none"
-                      aria-hidden="true"
-                    >
+                    <svg class="detail-spark-svg" viewBox="0 0 220 50" aria-hidden="true">
                       <g v-if="expandedSparklines.dps" class="sparkline--damage">
                         <path
                           v-for="(area, idx) in expandedSparklines.dps.areas"
@@ -2289,7 +2298,10 @@ const errorBanner = computed(() => {
                           v-for="(stroke, idx) in expandedSparklines.hps.strokes"
                           :key="`ohs-${idx}`"
                           :d="stroke"
-                          class="sparkline-stroke"
+                          :class="[
+                            'sparkline-stroke',
+                            { 'sparkline-stroke--dashed': expandedSparklines.both },
+                          ]"
                         />
                         <circle
                           v-if="expandedSparklines.hps.dot"
@@ -3263,10 +3275,15 @@ const errorBanner = computed(() => {
   color: var(--text-healing);
 }
 
+.sparkline-stroke--dashed {
+  stroke-dasharray: 4 3;
+}
+
 .detail-spark-svg {
-  width: 100%;
-  max-width: 224px;
-  height: 50px;
+  width: 220px;
+  max-width: 100%;
+  height: auto;
+  aspect-ratio: 220 / 50;
   display: block;
   overflow: visible;
 }

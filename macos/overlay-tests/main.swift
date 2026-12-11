@@ -222,14 +222,84 @@ do {
     }
     try expect(multiCopyMeterText.contains("char_guard ×2"),
                "Meter labels operators with multiple deployed copies on the board")
+    try expect(hpsOnlyMeterText.contains("600"),
+               "HPS-only meter includes per-operator total healing so rows reconcile with team total and share")
+
+    // Regression: combined DPS+HPS meter bars share one physical denominator max(peakDamage, peakHealing).
+    var bothMeterValues = config.widget("meter").values
+    bothMeterValues["columns"] = ["damage": true, "dps": true, "hps": true, "share": true]
+    let bothMeterPic = overlayMeter(dualSnap, widget: OverlayWidget(id: "meter", values: bothMeterValues), chinese: true)
+    let rowBarWidths = bothMeterPic.operations.compactMap { op -> (CGFloat, CGFloat)? in
+        if case let .fill(rect, _, corner) = op, corner > 0, rect.height >= 2 {
+            return (rect.width, rect.height)
+        }
+        return nil
+    }
+    let maxBarWidth = rowBarWidths.map(\.0).max() ?? 1
+    let healAccentWidths = rowBarWidths.filter { $0.1 <= 3.5 }.map(\.0)
+    try expect(healAccentWidths.count == 1 && abs((healAccentWidths[0] / maxBarWidth) - (600.0 / 2000.0)) < 0.02,
+               "Combined DPS+HPS meter scales healing sub-bars against shared peak max(damage, healing)")
+
+    // Regression: curve X-axis stretches observed span [start, latest] edge-to-edge with no empty future gap,
+    // and narrow curve widths expand to keep title and window badge from overlapping.
+    let shortHistory = OverlayHistory()
+    var shortSnap = LivePresentation(phase: "live", gameSeconds: 1, round: 1)
+    shortSnap.rows = [row("char_guard", damage: 1000, healing: 0, rate: 500),
+                      row("char_medic", damage: 50, healing: 400, rate: 200)]
+    shortHistory.observe(shortSnap, now: 1)
+    shortSnap.gameSeconds = 20; shortHistory.observe(shortSnap, now: 20)
+    var shortCurveValues = config.widget("curve").values
+    shortCurveValues["dualAxis"] = true
+    shortCurveValues["width"] = 240.0
+    shortCurveValues["windowSeconds"] = 60.0
+    let shortCurvePic = overlayCurve(shortHistory, widget: OverlayWidget(id: "curve", values: shortCurveValues), chinese: true)
+    let shortCurveTexts = shortCurvePic.operations.compactMap { op -> (String, NSRect)? in
+        if case let .text(value, rect, _, _) = op { return (value, rect) }; return nil
+    }
+    let gridRight = shortCurvePic.operations.compactMap { op -> CGFloat? in
+        if case let .fill(rect, _, 0) = op, rect.height == 1, rect.width > 100 { return rect.maxX }; return nil
+    }.first ?? 0
+    let maxLineX = shortCurvePic.operations.compactMap { op -> CGFloat? in
+        if case let .line(points, _, _, _) = op { return points.map(\.x).max() }; return nil
+    }.filter { $0 <= gridRight + 0.5 }.max() ?? 0
+    try expect(abs(maxLineX - gridRight) < 1.0,
+               "Curve spans full plot width to right axis without leaving an empty future-time void")
+    try expect(!shortCurveTexts.contains(where: { $0.0 == "61秒" }) && shortCurveTexts.contains(where: { $0.0 == "20秒" }),
+               "Curve X-axis end tick reflects the latest observed second rather than an empty future bound")
+
+    var narrowCurveValues = shortCurveValues
+    narrowCurveValues["width"] = 120.0
+    let narrowCurvePic = overlayCurve(shortHistory, widget: OverlayWidget(id: "curve", values: narrowCurveValues), chinese: true)
+    let narrowCurveTexts = narrowCurvePic.operations.compactMap { op -> (String, NSRect)? in
+        if case let .text(value, rect, _, _) = op { return (value, rect) }; return nil
+    }
+    if let titleBox = narrowCurveTexts.first(where: { $0.0.contains("双轴") })?.1,
+       let windowBox = narrowCurveTexts.first(where: { $0.0.contains("近 60 秒") })?.1 {
+        let titleStyle = OverlayTextStyle(config.widget("curve").object("title"), scale: 1)
+        try expect(titleBox.width >= titleStyle.width("DPS · HPS 双轴") - 0.5 && windowBox.maxX <= narrowCurvePic.size.width,
+                   "Narrow curve widens enough to prevent title and duration header overlap")
+    }
 
     var hpsOnlyHeadValues = config.widget("heads").values
     hpsOnlyHeadValues["fields"] = ["damage": false, "dps": false, "hps": true, "share": true]
     let hpsOnlyHeadText = overlayHead(dualSnap.rows[1], widget: OverlayWidget(id: "heads", values: hpsOnlyHeadValues), scale: 1.0, chinese: true, totalHealing: 600, copies: 2)!.operations.compactMap { op -> String? in
         if case let .text(value, _, _, _) = op { return value }; return nil
     }
-    try expect(hpsOnlyHeadText.contains("×2 合并") && hpsOnlyHeadText.contains("100.0%"),
-               "Head cards display multi-copy combined badges and healing share in HPS-only mode")
+    try expect(hpsOnlyHeadText.contains("×2 合并") && hpsOnlyHeadText.contains("600") && hpsOnlyHeadText.contains("500/s") && hpsOnlyHeadText.contains("100.0%"),
+               "Head cards display multi-copy badges, total healing, /s rates, and healing share in HPS-only mode")
+
+    var bothHeadValues = config.widget("heads").values
+    bothHeadValues["fields"] = ["damage": true, "dps": true, "hps": true, "share": true]
+    let hybridHead = overlayHead(dualSnap.rows[1], widget: OverlayWidget(id: "heads", values: bothHeadValues), scale: 1.0, chinese: true, totalHealing: 600)!
+    let hybridAccentBars = hybridHead.operations.filter { if case let .fill(rect, _, 0) = $0 { return rect.minY == 0 }; return false }
+    let hybridHeadText = hybridHead.operations.compactMap { op -> String? in if case let .text(value, _, _, _) = op { return value }; return nil }
+    try expect(hybridAccentBars.count == 2 && hybridHeadText.contains("伤占比") && hybridHeadText.contains("1,000/s") && hybridHeadText.contains("500/s"),
+               "Hybrid head cards render split damage/healing top accent bars, explicit share label, and /s rate units")
+
+    let pingFang = OverlayTextStyle(["font": "PingFang SC", "size": 14.0, "bold": false], scale: 1)
+    let sfMono = OverlayTextStyle(["font": "SF Mono", "size": 14.0, "bold": true], scale: 1)
+    try expect(pingFang.font.pointSize == 14 && sfMono.font.pointSize == 14,
+               "macOS family font names resolve cleanly without crashing")
     let statusPic = overlayStatus("Collecting", widget: config.widget("status"), phase: "live")
     let statusDots = statusPic.operations.filter { if case .fill = $0 { return true }; return false }
     try expect(statusDots.count == 1, "Status pill draws a semantic phase dot when a phase is provided")

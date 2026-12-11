@@ -1,13 +1,25 @@
 <script setup lang="ts">
+import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import type { TextStyle } from '../overlayConfig';
+import { useLiveStore } from '../stores/live';
 import ColorField from './ColorField.vue';
 import WidgetSlider from './WidgetSlider.vue';
 
 defineProps<{ label: string }>();
 const style = defineModel<TextStyle>({ required: true });
 const { t } = useI18n();
-const fonts = ['Microsoft YaHei', 'Segoe UI', 'SimHei', 'SimSun', 'Arial', 'Consolas'];
+const live = useLiveStore();
+const macFonts = [
+  'PingFang SC',
+  'Hiragino Sans GB',
+  'SF Pro',
+  'SF Mono',
+  'Menlo',
+  'Helvetica Neue',
+];
+const winFonts = ['Microsoft YaHei', 'Segoe UI', 'SimHei', 'SimSun', 'Arial', 'Consolas'];
+const fonts = computed(() => (live.nativeStats ? macFonts : winFonts));
 
 function update<K extends keyof TextStyle>(key: K, value: TextStyle[K]) {
   style.value = { ...style.value, [key]: value };

@@ -43,7 +43,7 @@ const en = {
     healingSummary: 'Healing output',
     operatorsCount: '{count} active',
     editOverlay: 'Edit overlay',
-    trendChart: '60 s trend',
+    trendChart: 'Recent 60 s',
     trendTeam: 'Team DPS & HPS',
     trendOperators: 'Top operators',
     peak: 'Peak',
@@ -139,8 +139,8 @@ const en = {
     operatorsTab: 'Operator names',
     keep: "Keep the last battle's damage",
     keepHint:
-      'Keep your totals after battle or while spectating. Set 0 to keep them until your next battle.',
-    keepUntilNext: 'Until your next battle',
+      'Turn off the switch above to set a timeout after a battle ends. A new battle always clears it.',
+    keepUntilNext: 'Keep until next battle',
     keepSeconds: '{seconds} s',
     estimateHint:
       'Recording pauses while you spectate. If you join mid-battle, switch back or miss samples, the overlay marks totals as estimated when they may include another player’s counters.',
@@ -163,6 +163,8 @@ const en = {
     disabled: 'Disabled',
     scale: 'Widget scale',
     opacity: 'Opacity',
+    opacityHint:
+      'Overall widget opacity (combines with background alpha; minimum 10% to keep visible).',
     background: 'Background',
     resetPosition: 'Reset position and scale',
     roles: { title: 'Title', name: 'Names', value: 'Values', text: 'Text', axis: 'Axis labels' },
@@ -175,6 +177,7 @@ const en = {
     fields: 'Visible statistics',
     stats: { damage: 'Damage', dps: 'DPS', hps: 'HPS', share: 'Share' },
     maxRows: 'Maximum rows',
+    rowsValue: '{count} rows',
     barColor: 'Bar color',
     metric: 'Chart metric',
     series: 'Chart lines',
