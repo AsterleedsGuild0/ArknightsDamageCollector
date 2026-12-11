@@ -26,6 +26,7 @@ const zhCN: Messages = {
       '按已保存的设置启动覆盖层。覆盖层会运行采集器，并在游戏窗口上显示每名干员的伤害；停止覆盖层时，采集器也会一同停止。',
     unsaved: '设置有未保存的更改；覆盖层使用的是已保存的设置。',
     exited: '覆盖层已退出：{message}',
+    exitedSilently: '覆盖层已退出，未收到错误信息。',
     start: '启动',
     stop: '停止',
   },
@@ -66,6 +67,32 @@ const zhCN: Messages = {
     skipped:
       '已忽略损坏的名称表 {path}：{detail}。覆盖层会改用下一份可用的名称表，没有则显示代号。',
   },
+  report: {
+    copy: '复制排查信息',
+    contents:
+      '报告包含完整路径、覆盖层的启动参数和界面显示的错误。开启剪贴板同步时，复制的内容可能同步到你的其他设备。',
+    copied: '已复制，可粘贴给本地 AI Agent 排查。',
+    title: '明日方舟伤害覆盖层：问题排查',
+    ask: '请帮我查明下面这次覆盖层为什么退出。只做只读检查：不要提权，不要修改文件或文件夹的完整性标签，不要关闭沙箱，也不要改动程序文件。需要执行会改变系统的操作时，先说明原因和要执行的命令，由我决定。',
+    facts: '本次启动',
+    version: '程序版本：{version}',
+    windows: '系统：Windows',
+    linux: '系统：Linux，覆盖层和采集器运行在游戏的 Proton（Wine）会话中',
+    launch: '启动方式：在 GUI 中点“启动”运行覆盖层，由覆盖层负责启动采集器。',
+    collector: '采集器的预期路径（覆盖层同目录）：{path}',
+    code: '退出码：{code}',
+    unknown: '未知',
+    message: '界面显示的错误：{message}',
+    noMessage: '未收到错误信息',
+    program: 'GUI 启动的程序：{program}',
+    args: '程序参数，按顺序列出（仅供诊断，不是要执行的命令）：',
+    next: '请这样做',
+    check:
+      '分别检查采集器的程序文件、所在文件夹和启动它的环境，例如 icacls 列出的完整性标签，以及启动 GUI 的进程。无法确认的标为不确定。',
+    found: '如果找到原因，请给出证据和修复步骤。',
+    issue:
+      '如果证据指向别的原因，或仍无法定位，请为 {url} 整理一份 issue 草稿：Windows 和程序版本、启动方式、界面显示的错误，以及对程序文件、文件夹和启动环境分别确认了什么，不确定的标为不确定。隐去路径中的用户名和个人目录，不要附带采集文件（*.jsonl）。',
+  },
   errors: {
     configDir: '无法定位配置目录：{detail}',
     readSettings: '无法读取 {path}：{detail}',
@@ -85,6 +112,7 @@ const zhCN: Messages = {
     stopTimedOut: '覆盖层或采集器没有退出。',
     overlayStatus: '无法读取覆盖层状态：{detail}',
     overlayLanguage: '无法切换覆盖层语言：{detail}',
+    clipboard: '无法写入剪贴板：{detail}',
     dataDir: '无法定位数据目录：{detail}',
     readOperators: '无法读取 {path}：{detail}',
     writeOperators: '无法写入 {path}：{detail}',

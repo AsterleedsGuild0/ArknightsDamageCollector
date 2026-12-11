@@ -13,11 +13,14 @@ export const useOverlayStore = defineStore('overlay', () => {
   const status = ref<OverlayStatus>({ state: 'stopped' });
   const failure = ref<unknown>(null);
   const busy = ref(false);
+  let refreshRequest = 0;
+  let acceptedRefresh = 0;
 
   const running = computed(() => status.value.state === 'running');
-  const exitMessage = computed(() =>
-    status.value.state === 'exited' ? status.value.message : null,
-  );
+  /** The overlay's exit, once it has exited on its own. */
+  const exit = computed(() => (status.value.state === 'exited' ? status.value : null));
+  /** The overlay exited with an error, which its troubleshooting report helps with. */
+  const failed = computed(() => exit.value !== null && exit.value.code !== 0);
   /** The last failure, in the current language. */
   const error = computed(() => (failure.value === null ? null : errorText(failure.value)));
   const label = computed(() => {
@@ -34,11 +37,21 @@ export const useOverlayStore = defineStore('overlay', () => {
     }
   });
 
+  // Polls can overlap the refresh after Start or Stop. A late response must not roll back
+  // the status or report an error from a refresh we have already passed.
+  function acceptRefresh(request: number) {
+    if (request < acceptedRefresh) return false;
+    acceptedRefresh = request;
+    return true;
+  }
+
   async function refresh() {
+    const request = ++refreshRequest;
     try {
-      status.value = await overlayStatus();
+      const next = await overlayStatus();
+      if (acceptRefresh(request)) status.value = next;
     } catch (cause) {
-      failure.value = cause;
+      if (acceptRefresh(request)) failure.value = cause;
     }
   }
 
@@ -71,7 +84,8 @@ export const useOverlayStore = defineStore('overlay', () => {
     error,
     busy,
     running,
-    exitMessage,
+    exit,
+    failed,
     label,
     refresh,
     // The overlay starts in the GUI's language and follows it while running.

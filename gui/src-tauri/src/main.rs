@@ -14,7 +14,10 @@ use serde::Serialize;
 use settings::{Language, Settings};
 use std::{
     path::PathBuf,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tauri::{AppHandle, Manager, RunEvent, State};
 
@@ -30,6 +33,8 @@ struct Session {
     /// applies this latest value, not the one it was called with, so the last switch wins even
     /// when switches wait behind a slow start in any order.
     language: Mutex<Language>,
+    /// Numbers overlay start attempts so identical failures are still distinguishable.
+    started: AtomicU64,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -41,10 +46,23 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 enum OverlayStatus {
     Stopped,
     Running,
-    Exited {
-        code: Option<i32>,
-        message: Option<String>,
-    },
+    Exited(Exit),
+}
+
+/// Everything the Overlay page shows and copies about one exit, read at once, so its warning, the
+/// troubleshooting report and the note on copying it always describe the same exit.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Exit {
+    /// Which of this GUI's overlays exited.
+    id: u64,
+    code: Option<i32>,
+    message: Option<String>,
+    version: &'static str,
+    os: &'static str,
+    collector: String,
+    program: String,
+    args: Vec<String>,
 }
 
 fn settings_path(app: &AppHandle) -> Result<PathBuf, Error> {
@@ -112,7 +130,8 @@ async fn start_overlay(
         ..load_settings(app)?
     };
     settings.validate()?;
-    let overlay = Overlay::start(&launcher::overlay_path()?, &settings, names.as_deref())?;
+    let id = session.started.fetch_add(1, Ordering::Relaxed) + 1;
+    let overlay = Overlay::start(id, &launcher::overlay_path()?, &settings, names.as_deref())?;
     *lock(&session.overlay) = Some(overlay);
     Ok(())
 }
@@ -141,11 +160,29 @@ fn overlay_status(session: State<'_, Session>) -> Result<OverlayStatus, Error> {
         })?;
     Ok(match status {
         None => OverlayStatus::Running,
-        Some(status) => OverlayStatus::Exited {
+        Some(status) => OverlayStatus::Exited(Exit {
+            id: overlay.id(),
             code: status.code(),
             message: overlay.last_message(),
-        },
+            version: env!("CARGO_PKG_VERSION"),
+            os: std::env::consts::OS,
+            collector: overlay.collector().display().to_string(),
+            program: overlay.program().to_owned(),
+            args: overlay.args().to_vec(),
+        }),
     })
+}
+
+/// Puts `text` on the system clipboard. In a live test under niri, the WebView's
+/// `navigator.clipboard.writeText` resolved on WebKitGTK, but the text never reached the clipboard.
+#[tauri::command]
+fn copy_text(app: AppHandle, text: String) -> Result<(), Error> {
+    use tauri_plugin_clipboard_manager::ClipboardExt;
+    app.clipboard()
+        .write_text(text)
+        .map_err(|error| Error::Clipboard {
+            detail: error.to_string(),
+        })
 }
 
 #[tauri::command]
@@ -215,6 +252,7 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             show_window(app)
         }))
+        .plugin(tauri_plugin_clipboard_manager::init())
         .manage(Session::default())
         .invoke_handler(tauri::generate_handler![
             load_settings,
@@ -222,6 +260,7 @@ fn main() {
             start_overlay,
             stop_overlay,
             overlay_status,
+            copy_text,
             set_overlay_language,
             system_languages,
             operator_table,
