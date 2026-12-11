@@ -5,10 +5,14 @@ import {
   mdiMenu,
   mdiPlayCircleOutline,
   mdiPulse,
+  mdiThemeLightDark,
   mdiTranslate,
+  mdiWeatherNight,
+  mdiWeatherSunny,
 } from '@mdi/js';
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { useTheme } from 'vuetify';
 import type { Language } from './api';
 import ControlPage from './pages/ControlPage.vue';
 import SettingsPage from './pages/SettingsPage.vue';
@@ -19,7 +23,48 @@ import { useOverlayStore } from './stores/overlay';
 import { useSettingsStore } from './stores/settings';
 
 const { t } = useI18n();
+const theme = useTheme();
 const live = useLiveStore();
+
+type ThemeMode = 'system' | 'light' | 'dark';
+const THEME_STORAGE_KEY = 'adc-theme';
+const themeModes: { value: ThemeMode; title: string; icon: string }[] = [
+  { value: 'system', title: 'live.themeSystem', icon: mdiThemeLightDark },
+  { value: 'light', title: 'live.themeLight', icon: mdiWeatherSunny },
+  { value: 'dark', title: 'live.themeDark', icon: mdiWeatherNight },
+];
+
+function readSavedTheme(): ThemeMode {
+  if (!live.nativeStats || typeof window === 'undefined') return 'system';
+  try {
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
+  } catch {
+    // Ignore storage restrictions and follow system theme.
+  }
+  return 'system';
+}
+
+const themeMode = ref<ThemeMode>(readSavedTheme());
+if (live.nativeStats && themeMode.value !== 'system') {
+  void theme.change(themeMode.value);
+}
+
+const themeIcon = computed(() => {
+  if (themeMode.value === 'light') return mdiWeatherSunny;
+  if (themeMode.value === 'dark') return mdiWeatherNight;
+  return mdiThemeLightDark;
+});
+
+function changeTheme(mode: ThemeMode) {
+  themeMode.value = mode;
+  void theme.change(mode);
+  try {
+    window.localStorage.setItem(THEME_STORAGE_KEY, mode);
+  } catch {
+    // Ignore storage restrictions.
+  }
+}
 
 const pages = [
   { id: 'live', title: 'pages.live', icon: mdiPulse, component: LivePage },
@@ -115,6 +160,22 @@ onUnmounted(() => {
         <v-chip :color="statusColor" :size="live.nativeStats ? 'small' : undefined" class="mr-2">
           {{ live.nativeStats ? live.label : overlay.label }}
         </v-chip>
+        <v-menu v-if="live.nativeStats" location="bottom end">
+          <template #activator="{ props }">
+            <v-btn v-bind="props" :icon="themeIcon" :title="t('live.theme')" class="mr-1" />
+          </template>
+          <v-list density="compact">
+            <v-list-item
+              v-for="item in themeModes"
+              :key="item.value"
+              :prepend-icon="item.icon"
+              :title="t(item.title)"
+              :active="themeMode === item.value"
+              color="primary"
+              @click="changeTheme(item.value)"
+            />
+          </v-list>
+        </v-menu>
         <v-menu location="bottom end">
           <template #activator="{ props }">
             <v-btn

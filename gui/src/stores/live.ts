@@ -12,6 +12,23 @@ export interface LiveTrendPoint {
   operators: Record<string, { dps: number | null; hps: number | null }>;
 }
 
+export interface OperatorPeak {
+  dps: number | null;
+  hps: number | null;
+}
+
+export interface LiveRoundRecord {
+  id: number;
+  round: number;
+  snapshot: LiveSnapshot;
+  trend: LiveTrendPoint[];
+  peakDps: number | null;
+  peakHps: number | null;
+  operatorPeaks: Record<string, OperatorPeak>;
+}
+
+const MAX_HISTORY_ROUNDS = 19;
+
 export const useLiveStore = defineStore('live', () => {
   const nativeStats = ref(false);
   const snapshot = shallowRef<LiveSnapshot>({
@@ -32,11 +49,16 @@ export const useLiveStore = defineStore('live', () => {
     board: null,
   });
   const trend = shallowRef<LiveTrendPoint[]>([]);
+  const peakDps = ref<number | null>(null);
+  const peakHps = ref<number | null>(null);
+  const operatorPeaks = shallowRef<Record<string, OperatorPeak>>({});
+  const history = shallowRef<LiveRoundRecord[]>([]);
   const failure = ref<unknown>(null);
   const busy = ref(false);
   const error = computed(() => (failure.value === null ? null : errorText(failure.value)));
   const label = computed(() => i18n.global.t(`live.phases.${snapshot.value.phase}`));
   let channel: Channel<LiveSnapshot> | undefined;
+  let archiveSeq = 0;
 
   async function load() {
     try {
@@ -46,12 +68,69 @@ export const useLiveStore = defineStore('live', () => {
     }
   }
 
+  function updatePeaks(next: LiveSnapshot) {
+    if (next.phase !== 'live') return;
+    if (next.recentDps !== null && Number.isFinite(next.recentDps)) {
+      peakDps.value =
+        peakDps.value === null ? next.recentDps : Math.max(peakDps.value, next.recentDps);
+    }
+    if (next.recentHps !== null && Number.isFinite(next.recentHps)) {
+      peakHps.value =
+        peakHps.value === null ? next.recentHps : Math.max(peakHps.value, next.recentHps);
+    }
+    let changed = false;
+    const current = operatorPeaks.value;
+    const updated: Record<string, OperatorPeak> = { ...current };
+    for (const row of next.rows) {
+      const existing = updated[row.id] ?? { dps: null, hps: null };
+      let nextDps = existing.dps;
+      let nextHps = existing.hps;
+      if (row.recentDps !== null && Number.isFinite(row.recentDps)) {
+        nextDps = nextDps === null ? row.recentDps : Math.max(nextDps, row.recentDps);
+      }
+      if (row.recentHps !== null && Number.isFinite(row.recentHps)) {
+        nextHps = nextHps === null ? row.recentHps : Math.max(nextHps, row.recentHps);
+      }
+      if (nextDps !== existing.dps || nextHps !== existing.hps) {
+        updated[row.id] = { dps: nextDps, hps: nextHps };
+        changed = true;
+      }
+    }
+    if (changed) operatorPeaks.value = updated;
+  }
+
   function recordTrend(prev: LiveSnapshot, next: LiveSnapshot) {
     const changedRound = next.round !== prev.round;
-    const clockReset = (next.gameSeconds ?? 0) < (prev.gameSeconds ?? 0);
-    if (changedRound || clockReset || next.rows.length === 0) {
+    const clockReset =
+      prev.gameSeconds !== null && next.gameSeconds !== null && next.gameSeconds < prev.gameSeconds;
+    if (changedRound || clockReset) {
+      if (prev.round !== null && prev.rows.length > 0) {
+        const entry: LiveRoundRecord = {
+          id: ++archiveSeq,
+          round: prev.round,
+          snapshot: prev,
+          trend: trend.value,
+          peakDps: peakDps.value,
+          peakHps: peakHps.value,
+          operatorPeaks: operatorPeaks.value,
+        };
+        const nextHistory = [entry, ...history.value];
+        history.value =
+          nextHistory.length > MAX_HISTORY_ROUNDS
+            ? nextHistory.slice(0, MAX_HISTORY_ROUNDS)
+            : nextHistory;
+      }
       trend.value = [];
+      peakDps.value = null;
+      peakHps.value = null;
+      operatorPeaks.value = {};
+    } else if (next.rows.length === 0) {
+      trend.value = [];
+      peakDps.value = null;
+      peakHps.value = null;
+      operatorPeaks.value = {};
     }
+    updatePeaks(next);
     if (next.phase !== 'live' || next.gameSeconds === null) return;
     const seconds = next.gameSeconds;
     const current = trend.value;
@@ -115,5 +194,20 @@ export const useLiveStore = defineStore('live', () => {
     }
   }
 
-  return { nativeStats, snapshot, trend, error, label, busy, load, connect, start, action };
+  return {
+    nativeStats,
+    snapshot,
+    trend,
+    peakDps,
+    peakHps,
+    operatorPeaks,
+    history,
+    error,
+    label,
+    busy,
+    load,
+    connect,
+    start,
+    action,
+  };
 });
