@@ -60,21 +60,28 @@ final class OverlayConfiguration {
     }
 
     // A form update replaces styling but preserves placed coordinates it did not edit.
-    func update(_ update: OverlayUpdate) {
+    // Returns explicitly supplied coordinates per widget so an active drag can rebase its baseline.
+    @discardableResult func update(_ update: OverlayUpdate) -> [String: [String: Double]] {
         let previousWidgets = value["widgets"] as? [String: Any] ?? [:]
         replace(update.config)
         var widgets = value["widgets"] as? [String: Any] ?? [:]
         let suppliedWidgets = update.config["widgets"] as? [String: Any] ?? [:]
+        var explicit: [String: [String: Double]] = [:]
         for id in ["meter", "status", "curve"] {
             var widget = widgets[id] as? [String: Any] ?? [:]
             let previous = previousWidgets[id] as? [String: Any] ?? [:]
             let supplied = suppliedWidgets[id] as? [String: Any] ?? [:]
-            for key in ["x", "y", "scale"] where overlayNumber(supplied[key]) == nil {
-                if let existing = previous[key] { widget[key] = existing }
+            for key in ["x", "y", "scale"] {
+                if overlayNumber(supplied[key]) == nil {
+                    if let existing = previous[key] { widget[key] = existing }
+                } else if let applied = overlayNumber(widget[key]) {
+                    explicit[id, default: [:]][key] = applied
+                }
             }
             widgets[id] = widget
         }
         value["widgets"] = widgets; revision = update.revision
+        return explicit
     }
 
     func widget(_ id: String) -> OverlayWidget {

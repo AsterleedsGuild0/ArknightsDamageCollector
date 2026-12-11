@@ -26,7 +26,7 @@ export function reportText(exit: OverlayExit): string {
     `## ${t('report.facts')}`,
     '',
     `- ${t('report.version', { version: exit.version })}`,
-    `- ${exit.os === 'windows' ? t('report.windows') : t('report.linux')}`,
+    `- ${exit.os === 'windows' ? t('report.windows') : exit.os === 'macos' ? t('live.reportMacos') : t('report.linux')}`,
     `- ${t('report.launch')}`,
     `- ${t('report.collector', { path: code(exit.collector) })}`,
     `- ${t('report.code', { code: exit.code ?? t('report.unknown') })}`,

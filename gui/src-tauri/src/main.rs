@@ -228,6 +228,8 @@ async fn start_overlay(
     )?;
     #[cfg(target_os = "macos")]
     let (overlay, mut input) = Overlay::start(
+        // The initial layout revision uniquely identifies this overlay for exit reports.
+        revision,
         &launcher::overlay_path()?,
         &settings,
         names.as_deref(),

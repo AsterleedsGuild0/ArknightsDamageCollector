@@ -56,6 +56,7 @@ const zhCN: Messages = {
     note: '平均 DPS、HPS 按游戏战斗时间计算；近 5 秒使用窗口内可用样本，暂停或延迟时清空。治疗量沿用客户端计数，过量治疗是否计入尚未验证。回合间保留最后观测值，不保证是最终结算。',
     captureDirHint:
       '填写 macOS 绝对路径；留空使用 Application Support/ArknightsDamageCollector/Captures。下次启动覆盖层时生效。',
+    reportMacos: '系统：macOS（Apple Silicon），通过原生桥接和统计采集器运行',
     restartNames: '重新启动覆盖层后使用更新的名称。',
     groups: {
       active: '本回合',

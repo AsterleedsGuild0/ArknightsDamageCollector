@@ -9,7 +9,7 @@ private final class OverlayWindow {
     let panel: WidgetPanel
     let canvas: OverlayCanvas
     var version = -1
-    var dragOrigin: (point: NSPoint, frame: NSRect, coordinates: [String: Double])?
+    var dragOrigin: (point: NSPoint, frame: NSRect, press: [String: Double], baseline: [String: Double])?
     var dragChanges: [String: Double] = [:]
 
     init() {
@@ -83,7 +83,16 @@ final class NativeOverlay {
     }
 
     func update(_ value: OverlayUpdate) {
-        configuration.update(value); configured = true; version += 1; refresh()
+        let explicit = configuration.update(value)
+        for (id, coords) in explicit {
+            guard let window = windows[id], var origin = window.dragOrigin else { continue }
+            // Advance only axes explicitly persisted by the form save, matching upstream rebase semantics.
+            for key in ["x", "y"] {
+                if let persisted = coords[key] { origin.baseline[key] = persisted }
+            }
+            window.dragOrigin = origin
+        }
+        configured = true; version += 1; refresh()
     }
 
     func edit(_ on: Bool) {
@@ -204,7 +213,8 @@ final class NativeOverlay {
             window.canvas.pressed = { [weak self, weak window] point in
                 guard let self = self, self.editing, let window = window else { return }
                 let widget = self.configuration.widget(id)
-                window.dragOrigin = (point, window.panel.frame, ["x": widget.number("x"), "y": widget.number("y")])
+                let initial = ["x": widget.number("x"), "y": widget.number("y")]
+                window.dragOrigin = (point, window.panel.frame, initial, initial)
                 window.dragChanges.removeAll()
             }
             window.canvas.dragged = { [weak self, weak window] point, finished in
@@ -220,8 +230,8 @@ final class NativeOverlay {
                 window.panel.setFrameOrigin(NSPoint(x: x, y: y))
                 let movedX = point.x != origin.point.x || window.dragChanges["x"] != nil
                 let movedY = point.y != origin.point.y || window.dragChanges["y"] != nil
-                let normalizedX = point.x == origin.point.x ? origin.coordinates["x"]! : (x - game.frame.minX) / game.frame.width
-                let normalizedY = point.y == origin.point.y ? origin.coordinates["y"]! : (game.frame.maxY - y - window.panel.frame.height) / game.frame.height
+                let normalizedX = point.x == origin.point.x ? origin.press["x"]! : (x - game.frame.minX) / game.frame.width
+                let normalizedY = point.y == origin.point.y ? origin.press["y"]! : (game.frame.maxY - y - window.panel.frame.height) / game.frame.height
                 window.dragChanges = self.configuration.move(id, x: movedX ? normalizedX : nil, y: movedY ? normalizedY : nil)
             }
             window.canvas.scrolled = { [weak self, weak window] amount in
@@ -247,7 +257,7 @@ final class NativeOverlay {
         let widget = configuration.widget(id)
         let changes = Dictionary(uniqueKeysWithValues: window.dragChanges.keys.compactMap { key -> (String, Double)? in
             let value = widget.number(key)
-            return origin.coordinates[key] == value ? nil : (key, value)
+            return origin.baseline[key] == value ? nil : (key, value)
         })
         window.dragOrigin = nil; window.dragChanges.removeAll()
         if !changes.isEmpty { onLayout(configuration.revision, id, changes) }

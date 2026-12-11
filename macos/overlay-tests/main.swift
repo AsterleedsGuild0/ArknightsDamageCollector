@@ -30,9 +30,10 @@ do {
                config.widget("meter").number("maxRows") == 5,
                "A delayed appearance save preserves the position and scale changed by a gesture")
     let reset = OverlayUpdate(data: Data(#"{"revision":5,"config":{"widgets":{"meter":{"scale":2}}}}"#.utf8))!
-    config.update(reset)
-    try expect(config.widget("meter").scale == 2 && config.widget("meter").number("x") == 0.7,
-               "An explicit scale edit replaces scale without restoring a stale position")
+    let explicitScale = config.update(reset)
+    try expect(config.widget("meter").scale == 2 && config.widget("meter").number("x") == 0.7 &&
+               explicitScale["meter"] == ["scale": 2],
+               "An explicit scale edit replaces scale without restoring a stale position and reports only explicit axes")
     try expect(OverlayUpdate(data: Data(#"{"revision":-1,"config":{}}"#.utf8)) == nil &&
                OverlayUpdate(data: Data(#"{"revision":true,"config":{}}"#.utf8)) == nil &&
                OverlayUpdate(data: Data(#"{"revision":1,"config":[]}"#.utf8)) == nil,

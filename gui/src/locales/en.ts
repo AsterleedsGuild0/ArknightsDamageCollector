@@ -59,6 +59,7 @@ const en = {
     note: 'Average DPS and HPS use game battle time. Recent rates use available samples within five game seconds and clear on pause or delay. Healing follows the client counter; overhealing treatment is unverified. Retained totals are last observations, not guaranteed final settlement.',
     captureDirHint:
       'An absolute macOS path. Leave empty for Application Support/ArknightsDamageCollector/Captures. Changes apply on the next overlay start.',
+    reportMacos: 'System: macOS (Apple Silicon), with the native UI bridge and metrics reader',
     restartNames: ' Restart the overlay to use the updated names.',
     groups: {
       active: 'Current battle',

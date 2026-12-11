@@ -59,6 +59,10 @@ pub struct Overlay {
     child: Child,
     pub editing: bool,
     last_line: Arc<Mutex<Option<String>>>,
+    id: u64,
+    collector: PathBuf,
+    program: String,
+    args: Vec<String>,
     reader: Option<JoinHandle<()>>,
     stderr_reader: Option<JoinHandle<()>>,
     feed: Feed,
@@ -98,6 +102,7 @@ impl Input {
 
 impl Overlay {
     pub fn start(
+        id: u64,
         bridge: &Path,
         settings: &Settings,
         operators: Option<&Path>,
@@ -109,10 +114,9 @@ impl Overlay {
                 path: bridge.display().to_string(),
             });
         }
+        let resources = bridge.parent().expect("bridge has a parent");
         let mut command = Command::new(bridge);
-        command
-            .arg("--resources")
-            .arg(bridge.parent().expect("bridge has a parent"));
+        command.arg("--resources").arg(resources);
         if let Some(path) = settings.output_dir() {
             command.arg("--output-dir").arg(path);
         }
@@ -122,6 +126,12 @@ impl Overlay {
         if let Some(language) = settings.language.code() {
             command.arg("--lang").arg(language);
         }
+        let program = command.get_program().to_string_lossy().into_owned();
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let collector = resources.join("Payload/DamageCollector");
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -177,6 +187,10 @@ impl Overlay {
                 child,
                 editing: false,
                 last_line,
+                id,
+                collector,
+                program,
+                args,
                 reader: Some(reader),
                 stderr_reader,
                 feed: feed.clone(),
@@ -206,6 +220,22 @@ impl Overlay {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn collector(&self) -> &Path {
+        &self.collector
+    }
+
+    pub fn program(&self) -> &str {
+        &self.program
+    }
+
+    pub fn args(&self) -> &[String] {
+        &self.args
     }
 
     fn end_with_timeout(&mut self, timeout: Duration) -> Result<(), Error> {
@@ -278,10 +308,17 @@ printf 'layout {"revision":1,"layout":{"meter":{"x":0.42}}}\n'"#,
         let layouts = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&layouts);
         let (overlay, input) =
-            Overlay::start(&path, &Settings::default(), None, &feed, move |report| {
+            Overlay::start(1, &path, &Settings::default(), None, &feed, move |report| {
                 sink.lock().unwrap().push(report);
             })
             .unwrap();
+        assert_eq!(overlay.id(), 1);
+        assert_eq!(overlay.program(), path.to_string_lossy());
+        assert_eq!(
+            overlay.collector(),
+            path.parent().unwrap().join("Payload/DamageCollector")
+        );
+        assert_eq!(overlay.args().len(), 2);
         drop(input);
         overlay.stop().unwrap();
         assert_eq!(layouts.lock().unwrap().len(), 1);
@@ -297,7 +334,7 @@ exit 1"#,
         );
         let feed = Feed::default();
         let (mut overlay, _input) =
-            Overlay::start(&path, &Settings::default(), None, &feed, |_| {}).unwrap();
+            Overlay::start(2, &path, &Settings::default(), None, &feed, |_| {}).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         let status = loop {
             if let Some(status) = overlay.exit_status().unwrap() {
@@ -320,7 +357,7 @@ exit 1"#,
         let path = script("timeout", "sleep 30");
         let feed = Feed::default();
         let (mut overlay, input) =
-            Overlay::start(&path, &Settings::default(), None, &feed, |_| {}).unwrap();
+            Overlay::start(3, &path, &Settings::default(), None, &feed, |_| {}).unwrap();
         drop(input);
         let result = overlay.end_with_timeout(Duration::from_millis(100));
         assert!(matches!(result, Err(Error::StopTimedOut)));

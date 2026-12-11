@@ -317,8 +317,8 @@ function healingBarWidth(row: LiveRow): number {
 const errorBanner = computed(() => {
   if (live.error) return live.error;
   if (overlay.error) return overlay.error;
-  if (overlay.exitMessage && overlay.exitMessage !== live.snapshot.detail)
-    return overlay.exitMessage;
+  const exitMessage = overlay.exit?.message;
+  if (exitMessage && exitMessage !== live.snapshot.detail) return exitMessage;
   return null;
 });
 </script>
