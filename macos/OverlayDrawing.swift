@@ -39,8 +39,9 @@ func overlayColor(_ value: String) -> NSColor {
 
 enum OverlayDraw {
     case fill(NSRect, NSColor, CGFloat = 0)
+    case polygon([NSPoint], NSColor)
     case text(String, NSRect, OverlayTextStyle, NSTextAlignment)
-    case line([NSPoint], NSColor, CGFloat)
+    case line([NSPoint], NSColor, CGFloat, Bool = false)
 }
 
 struct OverlayPicture {
@@ -77,12 +78,29 @@ private func overlayAxisValue(_ value: Double) -> String {
     return overlayGrouped(value)
 }
 
-private func overlayCell(_ row: LiveRow, _ field: String, suffix: Bool = true) -> String {
+private func overlayNiceCeiling(_ maximum: Double) -> Double {
+    let safe = max(1, maximum)
+    let magnitude = pow(10, floor(log10(safe)))
+    let factor = [1.0, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].first { $0 * magnitude >= safe } ?? 10
+    return factor * magnitude
+}
+
+private func overlayShare(_ row: LiveRow, hpsOnly: Bool, totalHealing: Double?) -> String {
+    if hpsOnly {
+        guard let healing = row.healing, let total = totalHealing else { return "—" }
+        let ratio = total > 0 ? healing / total : 0
+        return String(format: "%.1f%%", ratio * 100)
+    }
+    return String(format: "%.1f%%", row.share * 100)
+}
+
+private func overlayCell(_ row: LiveRow, _ field: String, suffix: Bool = true,
+                         hpsOnly: Bool = false, totalHealing: Double? = nil) -> String {
     switch field {
     case "damage": return overlayGrouped(row.total)
     case "dps": return overlayRate(row.recentDps, suffix: suffix)
     case "hps": return overlayRate(row.recentHps, suffix: suffix)
-    default: return String(format: "%.1f%%", row.share * 100)
+    default: return overlayShare(row, hpsOnly: hpsOnly, totalHealing: totalHealing)
     }
 }
 
@@ -101,35 +119,99 @@ func overlayMeter(_ snapshot: LivePresentation, widget: OverlayWidget, chinese: 
     let title = OverlayTextStyle(widget.object("title"), scale: scale)
     let name = OverlayTextStyle(widget.object("name"), scale: scale)
     let value = OverlayTextStyle(widget.object("value"), scale: scale, monospacedDigits: true)
+    let fields = widget.fields("columns")
+    let showDamage = fields.contains("damage") || fields.contains("dps")
+    let showHps = fields.contains("hps")
+    let hpsOnly = showHps && !showDamage
+    let bothModes = showDamage && showHps
+
+    var copiesById: [String: Int] = [:]
+    if let units = snapshot.board?.units {
+        for unit in units { copiesById[unit.key, default: 0] += 1 }
+    }
+    func displayName(_ row: LiveRow) -> String {
+        let count = copiesById[row.id] ?? 0
+        return count > 1 ? "\(row.name) ×\(count)" : row.name
+    }
+
+    let limit = max(0, Int(widget.number("maxRows")))
+    let orderedRows: [LiveRow]
+    if hpsOnly {
+        let healers = snapshot.rows.filter { ($0.healing ?? 0) > 0 || ($0.recentHps ?? 0) > 0 }
+        let source = healers.isEmpty ? snapshot.rows : healers
+        orderedRows = source.sorted {
+            let left = $0.healing ?? -1, right = $1.healing ?? -1
+            if left != right { return left > right }
+            let leftRate = $0.recentHps ?? -1, rightRate = $1.recentHps ?? -1
+            return leftRate == rightRate ? $0.id < $1.id : leftRate > rightRate
+        }
+    } else {
+        orderedRows = snapshot.rows
+    }
+    let rows = Array(orderedRows.prefix(limit))
+
+    let teamDamage = snapshot.total ?? (rows.isEmpty ? nil : snapshot.rows.reduce(0) { $0 + $1.total })
+    let knownHealing = snapshot.rows.allSatisfy { $0.healing != nil } && !snapshot.rows.isEmpty
+    let teamHealing = snapshot.totalHealing ?? (knownHealing ? snapshot.rows.reduce(0) { $0 + ($1.healing ?? 0) } : nil)
+
     var headerSource = widget.object("value")
     headerSource["size"] = (overlayNumber(headerSource["size"]) ?? 16) * 0.72
     headerSource["bold"] = true
     let baseHeader = OverlayTextStyle(headerSource, scale: scale)
     let header = OverlayTextStyle(font: baseHeader.font, color: value.color.withAlphaComponent(value.color.alphaComponent * 0.62))
-    let rows = Array(snapshot.rows.prefix(max(0, Int(widget.number("maxRows")))))
-    let fields = widget.fields("columns")
-    let nameWidth = max(80 * scale, min(240 * scale, rows.map { name.width($0.name) }.max() ?? 0))
+    let hpsHeader = OverlayTextStyle(font: baseHeader.font, color: overlayColor("#6EE7B7").withAlphaComponent(0.86))
+
+    let nameWidth = max(80 * scale, min(250 * scale, rows.map { name.width(displayName($0)) }.max() ?? 0))
     let widths = fields.map { field -> CGFloat in
         let template = field == "damage" ? "12,345,678" : field == "share" ? "100.0%" : "99,999/s"
         return max(value.width(template), max(header.width(overlayLabel(field, chinese: chinese)),
-                    rows.map { value.width(overlayCell($0, field)) }.max() ?? 0))
+                    rows.map { value.width(overlayCell($0, field, hpsOnly: hpsOnly, totalHealing: teamHealing)) }.max() ?? 0))
     }
+
     let result = ["waitingBattle", "waitingDamage", "ended"].contains(snapshot.phase) && !snapshot.rows.isEmpty
-    let heading = overlayLabel(result ? "lastBattle" : "damage", chinese: chinese) + (snapshot.gameSeconds.map { String(format: " · %.1f", $0) + overlayLabel("seconds", chinese: chinese) } ?? "")
-    let teamTotal = snapshot.total ?? (rows.isEmpty ? nil : snapshot.rows.reduce(0) { $0 + $1.total })
-    let teamSummary: String? = teamTotal.map { total in
-        let base = overlayGrouped(total)
-        if let dps = snapshot.recentDps, dps.isFinite {
-            return base + " · " + overlayRate(dps, suffix: true)
+    let headingKey = hpsOnly
+        ? (result ? "lastHealing" : "healing")
+        : (result ? "lastBattle" : (bothModes ? "damageHealing" : "damage"))
+    let heading = overlayLabel(headingKey, chinese: chinese) + (snapshot.gameSeconds.map { String(format: " · %.1f", $0) + overlayLabel("seconds", chinese: chinese) } ?? "")
+
+    let teamSummary: String?
+    if hpsOnly {
+        teamSummary = teamHealing.map { total in
+            let base = overlayGrouped(total)
+            if let hps = snapshot.recentHps, hps.isFinite {
+                return base + " · " + overlayRate(hps, suffix: true)
+            }
+            return base
         }
-        return base
+    } else if bothModes {
+        teamSummary = teamDamage.map { total in
+            var text = overlayGrouped(total)
+            if let dps = snapshot.recentDps, dps.isFinite {
+                text += " · " + overlayRate(dps, suffix: true)
+            }
+            if let hps = snapshot.recentHps, hps.isFinite, hps > 0 {
+                text += " | HPS " + overlayRate(hps, suffix: true)
+            }
+            return text
+        }
+    } else {
+        teamSummary = teamDamage.map { total in
+            let base = overlayGrouped(total)
+            if let dps = snapshot.recentDps, dps.isFinite {
+                return base + " · " + overlayRate(dps, suffix: true)
+            }
+            return base
+        }
     }
+
     var summarySource = widget.object("value")
     summarySource["size"] = (overlayNumber(summarySource["size"]) ?? 16) * 0.82
     summarySource["bold"] = true
     let baseSummary = OverlayTextStyle(summarySource, scale: scale, monospacedDigits: true)
-    let summaryStyle = OverlayTextStyle(font: baseSummary.font, color: value.color.withAlphaComponent(value.color.alphaComponent * 0.8))
+    let summaryColor = hpsOnly ? overlayColor("#6EE7B7") : value.color.withAlphaComponent(value.color.alphaComponent * 0.82)
+    let summaryStyle = OverlayTextStyle(font: baseSummary.font, color: summaryColor)
     let summaryWidth = teamSummary.map { summaryStyle.width($0) + gap } ?? 0
+
     let rowHeight = max(name.line, value.line)
     let headerHeight = rows.isEmpty || fields.isEmpty ? 0 : header.line
     let dividerGap = rows.isEmpty ? 0 : 4 * scale
@@ -137,13 +219,19 @@ func overlayMeter(_ snapshot: LivePresentation, widget: OverlayWidget, chinese: 
     let width = max(2 * pad + inset * 2 + nameWidth + widths.reduce(0, +) + gap * Double(fields.count),
                     title.width(heading) + summaryWidth + 2 * pad)
     var picture = OverlayPicture(size: NSSize(width: width, height: body + rowHeight * Double(rows.count) + pad))
-    let bar = overlayColor(widget.text("barColor"))
+
+    let damageBarColor = overlayColor(widget.text("barColor"))
+    let healingBarColor = overlayColor("#1D6B4A")
+    let healingAccentColor = overlayColor("#34D399")
     let track = NSColor.white.withAlphaComponent(0.04)
     let barInset = 2.5 * scale
     let barRadius = 4 * scale
     let mutedName = OverlayTextStyle(font: name.font, color: name.color.withAlphaComponent(name.color.alphaComponent * 0.52))
     let mutedValue = OverlayTextStyle(font: value.font, color: value.color.withAlphaComponent(value.color.alphaComponent * 0.45))
-    let peak = rows.map(\.total).max() ?? 0
+    let hpsValueStyle = OverlayTextStyle(font: value.font, color: overlayColor("#6EE7B7"))
+
+    let peakDamage = rows.map(\.total).max() ?? 0
+    let peakHealing = rows.compactMap(\.healing).max() ?? 0
     if !rows.isEmpty {
         picture.operations.append(.fill(NSRect(x: pad, y: body - dividerGap / 2, width: width - 2 * pad, height: 1),
                                         NSColor.white.withAlphaComponent(0.12), 0))
@@ -151,15 +239,32 @@ func overlayMeter(_ snapshot: LivePresentation, widget: OverlayWidget, chinese: 
     for (index, row) in rows.enumerated() {
         let top = body + Double(index) * rowHeight
         let barHeight = max(2, rowHeight - barInset * 2)
-        picture.operations.append(.fill(NSRect(x: pad, y: top + barInset, width: width - 2 * pad, height: barHeight), track, barRadius))
-        let ratio = peak > 0 ? min(1, max(0, row.total / peak)) : 0
-        let barWidth = (width - 2 * pad) * ratio
-        if barWidth > 0 {
-            picture.operations.append(.fill(NSRect(x: pad, y: top + barInset, width: barWidth, height: barHeight), bar, barRadius))
+        let trackWidth = width - 2 * pad
+        picture.operations.append(.fill(NSRect(x: pad, y: top + barInset, width: trackWidth, height: barHeight), track, barRadius))
+        if hpsOnly {
+            let ratio = peakHealing > 0 ? min(1, max(0, (row.healing ?? 0) / peakHealing)) : 0
+            let barWidth = trackWidth * ratio
+            if barWidth > 0 {
+                picture.operations.append(.fill(NSRect(x: pad, y: top + barInset, width: barWidth, height: barHeight), healingBarColor, barRadius))
+            }
+        } else {
+            let dmgRatio = peakDamage > 0 ? min(1, max(0, row.total / peakDamage)) : 0
+            let barWidth = trackWidth * dmgRatio
+            if barWidth > 0 {
+                picture.operations.append(.fill(NSRect(x: pad, y: top + barInset, width: barWidth, height: barHeight), damageBarColor, barRadius))
+            }
+            if bothModes, let healing = row.healing, healing > 0, peakHealing > 0 {
+                let healWidth = trackWidth * min(1, max(0, healing / peakHealing))
+                let accentH = max(2, 3 * scale)
+                picture.operations.append(.fill(
+                    NSRect(x: pad, y: top + barInset + barHeight - accentH, width: healWidth, height: accentH),
+                    healingAccentColor.withAlphaComponent(0.85), accentH / 2))
+            }
         }
-        let rowActive = row.total > 0 || (row.healing ?? 0) > 0
-        picture.text(row.name, NSRect(x: pad + inset, y: top, width: nameWidth, height: rowHeight), rowActive ? name : mutedName)
+        let rowActive = hpsOnly ? ((row.healing ?? 0) > 0 || (row.recentHps ?? 0) > 0) : (row.total > 0 || (row.healing ?? 0) > 0)
+        picture.text(displayName(row), NSRect(x: pad + inset, y: top, width: nameWidth, height: rowHeight), rowActive ? name : mutedName)
     }
+
     picture.text(heading, NSRect(x: pad, y: pad, width: max(0, width - 2 * pad - summaryWidth), height: title.line), title)
     if let teamSummary = teamSummary {
         picture.text(teamSummary, NSRect(x: pad, y: pad, width: width - 2 * pad, height: title.line), summaryStyle, .right)
@@ -169,12 +274,14 @@ func overlayMeter(_ snapshot: LivePresentation, widget: OverlayWidget, chinese: 
         for (index, field) in fields.enumerated() {
             x += gap
             picture.text(overlayLabel(field, chinese: chinese), NSRect(x: x, y: pad + title.line,
-                             width: widths[index], height: headerHeight), header, .right)
+                             width: widths[index], height: headerHeight),
+                         field == "hps" ? hpsHeader : header, .right)
             for (rowIndex, row) in rows.enumerated() {
-                let cellText = overlayCell(row, field)
+                let cellText = overlayCell(row, field, hpsOnly: hpsOnly, totalHealing: teamHealing)
                 let muted = cellText == "—" || cellText == "0" || cellText == "0/s" || cellText == "0.0%"
+                let cellStyle = muted ? mutedValue : (field == "hps" ? hpsValueStyle : value)
                 picture.text(cellText, NSRect(x: x, y: body + Double(rowIndex) * rowHeight,
-                                 width: widths[index], height: rowHeight), muted ? mutedValue : value, .right)
+                                 width: widths[index], height: rowHeight), cellStyle, .right)
             }
             x += widths[index]
         }
@@ -198,82 +305,241 @@ func overlayStatus(_ text: String, widget: OverlayWidget, phase: String? = nil) 
     return picture
 }
 
+private struct CurveEntry {
+    let label: String
+    let latestText: String
+    let color: NSColor
+    let isRightAxis: Bool
+    let dashed: Bool
+    let areaFill: Bool
+    let points: [(Double, Double?)]
+}
+
 func overlayCurve(_ history: OverlayHistory, widget: OverlayWidget, chinese: Bool) -> OverlayPicture {
     let scale = widget.scale, pad = 8 * scale, gap = 8 * scale
     let title = OverlayTextStyle(widget.object("title"), scale: scale)
     let axis = OverlayTextStyle(widget.object("axis"), scale: scale, monospacedDigits: true)
     let legendName = OverlayTextStyle(widget.object("axis"), scale: scale)
     let plotWidth = max(1, widget.number("width") * scale), plotHeight = max(1, widget.number("height") * scale)
-    let window = max(1, widget.number("windowSeconds")), metric = widget.text("metric")
+    let window = max(1, widget.number("windowSeconds"))
+    let metric = widget.text("metric")
+    let totalMode = widget.text("series") == "total"
+    let requestedDual = widget.flag("dualAxis")
     let rawPalette = (widget.values["palette"] as? [String]).flatMap { $0.isEmpty ? nil : $0 } ?? ["#49CFF5"]
     let palette = rawPalette.map(overlayColor)
-    let (start, series) = history.series(metric: metric, total: widget.text("series") == "total", window: window, limit: palette.count)
-    let labels = series.map { $0.id == "total" ? overlayLabel("total", chinese: chinese) : $0.name }
-    let suffix = metric == "damage" ? "" : "/s"
-    let maximum = series.flatMap { $0.points.compactMap { $0.1 } }.max() ?? 1
-    let magnitude = pow(10, floor(log10(max(1, maximum))))
-    let ceiling = ([1.0, 2, 5, 10].first { $0 * magnitude >= maximum } ?? 10) * magnitude
-    let topLabel = overlayGrouped(ceiling) + suffix
-    let midLabel = overlayAxisValue(ceiling / 2) + suffix
-    let zeroLabel = "0" + suffix
-    let yAxisGap = 6 * scale
-    let yAxisWidth = max(axis.width(topLabel), max(axis.width(midLabel), axis.width(zeroLabel)))
-    let latestValues: [String] = series.map { line in
-        let lastValue = line.points.last?.1
-        return metric == "damage" ? overlayGrouped(lastValue) : overlayRate(lastValue, suffix: true)
+    let dpsAccent = overlayColor("#7AA2FF")
+    let hpsAccent = overlayColor("#4ADE80")
+    let hpsSecond = overlayColor("#2DD4BF")
+
+    var start = 0.0
+    var entries: [CurveEntry] = []
+    var dualAxis = false
+    var suffix = metric == "damage" ? "" : "/s"
+
+    if requestedDual {
+        suffix = "/s"
+        let (dpsStart, dpsSeries) = history.series(metric: "dps", total: totalMode, window: window,
+                                                   limit: totalMode ? 1 : min(3, palette.count))
+        let (hpsStart, hpsSeries) = history.series(metric: "hps", total: totalMode, window: window,
+                                                   limit: totalMode ? 1 : 2)
+        start = dpsSeries.isEmpty ? hpsStart : (hpsSeries.isEmpty ? dpsStart : min(dpsStart, hpsStart))
+        let hasRightValues = hpsSeries.contains { $0.points.contains { $0.1 != nil } }
+        dualAxis = !dpsSeries.isEmpty && hasRightValues
+
+        for (idx, line) in dpsSeries.enumerated() {
+            let color = totalMode ? dpsAccent : palette[idx % palette.count]
+            let label = totalMode ? "DPS" : line.name
+            entries.append(CurveEntry(
+                label: label,
+                latestText: overlayRate(line.points.last?.1, suffix: true),
+                color: color,
+                isRightAxis: false,
+                dashed: false,
+                areaFill: totalMode,
+                points: line.points
+            ))
+        }
+        if hasRightValues {
+            let hpsColors = [hpsAccent, hpsSecond]
+            for (idx, line) in hpsSeries.enumerated() {
+                let color = hpsColors[idx % hpsColors.count]
+                let label = totalMode ? "HPS" : line.name
+                entries.append(CurveEntry(
+                    label: label,
+                    latestText: overlayRate(line.points.last?.1, suffix: true),
+                    color: color,
+                    isRightAxis: dualAxis,
+                    dashed: !totalMode && dualAxis,
+                    areaFill: totalMode,
+                    points: line.points
+                ))
+            }
+        }
+    } else {
+        let (singleStart, series) = history.series(metric: metric, total: totalMode, window: window, limit: palette.count)
+        start = singleStart
+        for (idx, line) in series.enumerated() {
+            let color = totalMode
+                ? (metric == "hps" ? hpsAccent : dpsAccent)
+                : palette[idx % palette.count]
+            let label = line.id == "total" ? overlayLabel("total", chinese: chinese) : line.name
+            let latest = metric == "damage"
+                ? overlayGrouped(line.points.last?.1)
+                : overlayRate(line.points.last?.1, suffix: true)
+            entries.append(CurveEntry(
+                label: label,
+                latestText: latest,
+                color: color,
+                isRightAxis: false,
+                dashed: false,
+                areaFill: totalMode,
+                points: line.points
+            ))
+        }
     }
-    let swatch = axis.font.pointSize * 2 / 3
-    let legendNameWidth = min(axis.font.pointSize * 8.5, labels.map { legendName.width($0) }.max() ?? 0)
-    let legendValWidth = latestValues.map { axis.width($0) }.max() ?? 0
-    let legendWidth = labels.isEmpty ? 0 : gap + swatch + gap / 2 + legendNameWidth + gap / 2 + legendValWidth
-    let plotTop = pad + title.line + 4 * scale
+
+    let leftMax = entries.filter { !$0.isRightAxis }.flatMap { $0.points.compactMap(\.1) }.max() ?? 1
+    let leftCeiling = overlayNiceCeiling(leftMax)
+    let leftTop = overlayGrouped(leftCeiling) + suffix
+    let leftMid = overlayAxisValue(leftCeiling / 2) + suffix
+    let leftZero = "0" + suffix
+
+    let rightMax = dualAxis ? (entries.filter(\.isRightAxis).flatMap { $0.points.compactMap(\.1) }.max() ?? 1) : 1
+    let rightCeiling = overlayNiceCeiling(rightMax)
+    let rightTop = overlayGrouped(rightCeiling) + suffix
+    let rightMid = overlayAxisValue(rightCeiling / 2) + suffix
+    let rightZero = "0" + suffix
+
+    var axisTitleSource = widget.object("axis")
+    axisTitleSource["size"] = max(8, (overlayNumber(axisTitleSource["size"]) ?? 11) * 0.92)
+    axisTitleSource["bold"] = true
+    let baseAxisTitle = OverlayTextStyle(axisTitleSource, scale: scale)
+    let leftAxisTitleStyle = OverlayTextStyle(font: baseAxisTitle.font, color: (metric == "hps" && !dualAxis) ? hpsAccent : dpsAccent)
+    let rightAxisTitleStyle = OverlayTextStyle(font: baseAxisTitle.font, color: hpsAccent)
+
+    let leftAxisColor = dualAxis ? dpsAccent.withAlphaComponent(0.92) : axis.color
+    let leftAxisStyle = OverlayTextStyle(font: axis.font, color: leftAxisColor)
+    let rightAxisStyle = OverlayTextStyle(font: axis.font, color: hpsAccent.withAlphaComponent(0.92))
+
+    let yAxisGap = 6 * scale
+    let leftAxisWidth = max(leftAxisStyle.width(leftTop), max(leftAxisStyle.width(leftMid), max(leftAxisStyle.width(leftZero), leftAxisTitleStyle.width("DPS"))))
+    let rightAxisWidth = dualAxis ? max(rightAxisStyle.width(rightTop), max(rightAxisStyle.width(rightMid), max(rightAxisStyle.width(rightZero), rightAxisTitleStyle.width("HPS")))) : 0
+
+    let swatchW = max(8 * scale, axis.font.pointSize * 0.9)
+    let tagGap = dualAxis ? 4 * scale : 0
+    let leftTag = overlayLabel("leftAxisShort", chinese: chinese)
+    let rightTag = overlayLabel("rightAxisShort", chinese: chinese)
+    let tagWidth = dualAxis ? max(baseAxisTitle.width(leftTag), baseAxisTitle.width(rightTag)) + 4 * scale : 0
+    let legendNameWidth = min(axis.font.pointSize * 8.5, entries.map { legendName.width($0.label) }.max() ?? 0)
+    let legendValWidth = entries.map { axis.width($0.latestText) }.max() ?? 0
+    let legendWidth = entries.isEmpty ? 0 : gap + swatchW + gap / 2 + tagWidth + tagGap + legendNameWidth + gap / 2 + legendValWidth
+
+    let axisHeaderHeight = dualAxis ? baseAxisTitle.line * 1.3 : 4 * scale
+    let plotTop = pad + title.line + axisHeaderHeight
     let timeAxisHeight = plotWidth >= 140 * scale ? axis.line * 0.9 : 0
-    let contentHeight = max(plotHeight + axis.line * 0.35 + timeAxisHeight, axis.line * Double(labels.count))
-    var picture = OverlayPicture(size: NSSize(width: pad * 2 + yAxisWidth + yAxisGap + plotWidth + legendWidth,
-                                              height: plotTop + contentHeight + pad))
-    let plot = NSRect(x: pad + yAxisWidth + yAxisGap, y: plotTop, width: plotWidth, height: plotHeight)
+    let contentHeight = max(plotHeight + axis.line * 0.35 + timeAxisHeight, axis.line * Double(entries.count))
+    let totalWidth = pad * 2 + leftAxisWidth + yAxisGap + plotWidth + (dualAxis ? yAxisGap + rightAxisWidth : 0) + legendWidth
+    var picture = OverlayPicture(size: NSSize(width: totalWidth, height: plotTop + contentHeight + pad))
+
+    let plot = NSRect(x: pad + leftAxisWidth + yAxisGap, y: plotTop, width: plotWidth, height: plotHeight)
     for step in 0...4 {
-        let alpha: CGFloat = step == 4 ? 0.30 : 0.16
+        let alpha: CGFloat = step == 4 ? 0.30 : 0.14
         picture.operations.append(.fill(NSRect(x: plot.minX, y: plot.minY + plot.height * Double(step) / 4,
                                               width: plot.width, height: 1), axis.color.withAlphaComponent(alpha)))
     }
-    let legendValStyle = OverlayTextStyle(font: axis.font, color: axis.color.withAlphaComponent(min(1, axis.color.alphaComponent * 1.15)))
-    for (index, line) in series.enumerated() {
-        let color = palette[index % palette.count]
+    if dualAxis {
+        picture.operations.append(.fill(NSRect(x: plot.minX, y: plot.minY, width: 1, height: plot.height), dpsAccent.withAlphaComponent(0.45)))
+        picture.operations.append(.fill(NSRect(x: plot.maxX - 1, y: plot.minY, width: 1, height: plot.height), hpsAccent.withAlphaComponent(0.45)))
+        picture.text("DPS", NSRect(x: pad, y: pad + title.line - 1 * scale, width: leftAxisWidth, height: baseAxisTitle.line), leftAxisTitleStyle, .right)
+        picture.text("HPS", NSRect(x: plot.maxX + yAxisGap, y: pad + title.line - 1 * scale, width: rightAxisWidth, height: baseAxisTitle.line), rightAxisTitleStyle, .left)
+    }
+
+    let legendValStyle = OverlayTextStyle(font: axis.font, color: axis.color.withAlphaComponent(min(1, axis.color.alphaComponent * 1.18)))
+    let legendStartX = dualAxis ? (plot.maxX + yAxisGap + rightAxisWidth + gap) : (plot.maxX + gap)
+    for (index, entry) in entries.enumerated() {
+        let ceiling = entry.isRightAxis ? rightCeiling : leftCeiling
         var segment: [NSPoint] = []
-        for (seconds, value) in line.points {
-            if let value = value {
+        func flushSegment() {
+            guard segment.count > 1 else { return }
+            if entry.areaFill, let first = segment.first, let last = segment.last {
+                var area = segment
+                area.append(NSPoint(x: last.x, y: plot.maxY))
+                area.append(NSPoint(x: first.x, y: plot.maxY))
+                picture.operations.append(.polygon(area, entry.color.withAlphaComponent(0.14)))
+            }
+            picture.operations.append(.line(segment, entry.color, widget.number("lineWidth") * scale, entry.dashed))
+        }
+        for (seconds, val) in entry.points {
+            if let val = val {
                 segment.append(NSPoint(x: plot.minX + (seconds - start) / window * plot.width,
-                                       y: plot.maxY - min(1, max(0, value / ceiling)) * plot.height))
+                                       y: plot.maxY - min(1, max(0, val / ceiling)) * plot.height))
             } else {
-                if segment.count > 1 { picture.operations.append(.line(segment, color, widget.number("lineWidth") * scale)) }
+                flushSegment()
                 segment.removeAll(keepingCapacity: true)
             }
         }
-        if segment.count > 1 { picture.operations.append(.line(segment, color, widget.number("lineWidth") * scale)) }
-        let top = plot.minY + Double(index) * axis.line, left = plot.maxX + gap
-        picture.operations.append(.fill(NSRect(x: left, y: top + (axis.line - swatch) / 2, width: swatch, height: swatch), color, max(1, 2 * scale)))
-        picture.text(labels[index], NSRect(x: left + swatch + gap / 2, y: top,
-                         width: legendNameWidth, height: axis.line), legendName)
-        picture.text(latestValues[index], NSRect(x: left + swatch + gap / 2 + legendNameWidth + gap / 2, y: top,
-                         width: legendValWidth, height: axis.line), legendValStyle, .right)
+        flushSegment()
+
+        let top = plot.minY + Double(index) * axis.line
+        let midY = top + axis.line / 2
+        if entry.dashed {
+            picture.operations.append(.line([NSPoint(x: legendStartX, y: midY), NSPoint(x: legendStartX + swatchW, y: midY)],
+                                            entry.color, max(1.5, 2 * scale), true))
+        } else {
+            let lineH = max(2, 3 * scale)
+            picture.operations.append(.fill(NSRect(x: legendStartX, y: midY - lineH / 2, width: swatchW, height: lineH),
+                                            entry.color, lineH / 2))
+        }
+        var cursorX = legendStartX + swatchW + gap / 2
+        if dualAxis {
+            let tag = entry.isRightAxis ? rightTag : leftTag
+            let tagStyle = entry.isRightAxis ? rightAxisTitleStyle : leftAxisTitleStyle
+            let badgeRect = NSRect(x: cursorX, y: top + axis.line * 0.14, width: tagWidth, height: axis.line * 0.72)
+            picture.operations.append(.fill(badgeRect, tagStyle.color.withAlphaComponent(0.16), 3 * scale))
+            picture.text(tag, NSRect(x: cursorX, y: top, width: tagWidth, height: axis.line), tagStyle, .center)
+            cursorX += tagWidth + tagGap
+        }
+        picture.text(entry.label, NSRect(x: cursorX, y: top, width: legendNameWidth, height: axis.line), legendName)
+        picture.text(entry.latestText, NSRect(x: cursorX + legendNameWidth + gap / 2, y: top,
+                                              width: legendValWidth, height: axis.line), legendValStyle, .right)
     }
-    picture.text(overlayLabel(metric, chinese: chinese), NSRect(x: pad, y: pad,
-                     width: picture.size.width - 2 * pad, height: title.line), title)
+
+    let titleText = dualAxis ? overlayLabel("dualAxis", chinese: chinese) : overlayLabel(metric, chinese: chinese)
+    picture.text(titleText, NSRect(x: pad, y: pad, width: picture.size.width - 2 * pad, height: title.line), title)
     picture.text("\(Int(window)) " + overlayLabel("seconds", chinese: chinese), NSRect(x: pad, y: pad,
                      width: picture.size.width - 2 * pad, height: title.line), title, .right)
-    picture.text(topLabel,
-                 NSRect(x: pad, y: max(pad + title.line, plot.minY - axis.line * 0.35), width: yAxisWidth, height: axis.line), axis, .right)
+
+    // Left Y-axis ticks
+    picture.text(leftTop, NSRect(x: pad, y: max(plotTop - axis.line * 0.25, plot.minY - axis.line * 0.35),
+                                 width: leftAxisWidth, height: axis.line), leftAxisStyle, .right)
     if plot.height >= axis.line * 3 {
-        let midStyle = OverlayTextStyle(font: axis.font, color: axis.color.withAlphaComponent(axis.color.alphaComponent * 0.72))
-        picture.text(midLabel,
-                     NSRect(x: pad, y: plot.minY + plot.height / 2 - axis.line / 2, width: yAxisWidth, height: axis.line), midStyle, .right)
+        let midStyle = OverlayTextStyle(font: axis.font, color: leftAxisColor.withAlphaComponent(leftAxisColor.alphaComponent * 0.75))
+        picture.text(leftMid, NSRect(x: pad, y: plot.minY + plot.height / 2 - axis.line / 2,
+                                     width: leftAxisWidth, height: axis.line), midStyle, .right)
     }
     if plot.height >= axis.line * 2 {
-        let zeroStyle = OverlayTextStyle(font: axis.font, color: axis.color.withAlphaComponent(axis.color.alphaComponent * 0.65))
-        picture.text(zeroLabel,
-                     NSRect(x: pad, y: plot.maxY - axis.line * 0.65, width: yAxisWidth, height: axis.line), zeroStyle, .right)
+        let zeroStyle = OverlayTextStyle(font: axis.font, color: leftAxisColor.withAlphaComponent(leftAxisColor.alphaComponent * 0.65))
+        picture.text(leftZero, NSRect(x: pad, y: plot.maxY - axis.line * 0.65,
+                                      width: leftAxisWidth, height: axis.line), zeroStyle, .right)
     }
+
+    // Right Y-axis ticks (HPS in Dual-Axis mode)
+    if dualAxis {
+        let rightX = plot.maxX + yAxisGap
+        picture.text(rightTop, NSRect(x: rightX, y: max(plotTop - axis.line * 0.25, plot.minY - axis.line * 0.35),
+                                      width: rightAxisWidth, height: axis.line), rightAxisStyle, .left)
+        if plot.height >= axis.line * 3 {
+            let midStyle = OverlayTextStyle(font: axis.font, color: hpsAccent.withAlphaComponent(0.72))
+            picture.text(rightMid, NSRect(x: rightX, y: plot.minY + plot.height / 2 - axis.line / 2,
+                                          width: rightAxisWidth, height: axis.line), midStyle, .left)
+        }
+        if plot.height >= axis.line * 2 {
+            let zeroStyle = OverlayTextStyle(font: axis.font, color: hpsAccent.withAlphaComponent(0.62))
+            picture.text(rightZero, NSRect(x: rightX, y: plot.maxY - axis.line * 0.65,
+                                           width: rightAxisWidth, height: axis.line), zeroStyle, .left)
+        }
+    }
+
     if timeAxisHeight > 0 {
         let timeStyle = OverlayTextStyle(font: axis.font, color: axis.color.withAlphaComponent(axis.color.alphaComponent * 0.6))
         let unit = overlayLabel("seconds", chinese: chinese)
@@ -286,27 +552,52 @@ func overlayCurve(_ history: OverlayHistory, widget: OverlayWidget, chinese: Boo
     return picture
 }
 
-func overlayHead(_ row: LiveRow, widget: OverlayWidget, scale: Double, chinese: Bool) -> OverlayPicture? {
+func overlayHead(_ row: LiveRow, widget: OverlayWidget, scale: Double, chinese: Bool,
+                 totalHealing: Double? = nil, copies: Int = 1) -> OverlayPicture? {
     let fields = widget.fields("fields")
     guard !fields.isEmpty else { return nil }
+    let showDamage = fields.contains("damage") || fields.contains("dps")
+    let hpsOnly = fields.contains("hps") && !showDamage
     let baseStyle = OverlayTextStyle(widget.object("text"), scale: scale)
     let labelStyle = OverlayTextStyle(font: baseStyle.font, color: baseStyle.color.withAlphaComponent(baseStyle.color.alphaComponent * 0.78))
     let valueStyle = OverlayTextStyle(widget.object("text"), scale: scale, monospacedDigits: true)
+    let hpsValueStyle = OverlayTextStyle(font: valueStyle.font, color: overlayColor("#6EE7B7"))
     let mutedStyle = OverlayTextStyle(font: valueStyle.font, color: valueStyle.color.withAlphaComponent(valueStyle.color.alphaComponent * 0.5))
+
     let pad = 7 * scale, vertical = 4 * scale, gap = 8 * scale
+    let accentH = max(1.5, 2 * scale)
     let names = fields.map { overlayLabel($0, chinese: chinese) }
-    let values = fields.map { overlayCell(row, $0, suffix: false) }
+    let values = fields.map { overlayCell(row, $0, suffix: false, hpsOnly: hpsOnly, totalHealing: totalHealing) }
     let nameWidth = names.map { labelStyle.width($0) }.max() ?? 0
     let valueWidth = values.map { valueStyle.width($0) }.max() ?? 0
-    var picture = OverlayPicture(size: NSSize(width: pad * 2 + nameWidth + gap + valueWidth,
-                                              height: vertical * 2 + valueStyle.line * Double(fields.count)))
+
+    let copiesText = copies > 1 ? "×\(copies) " + overlayLabel("copies", chinese: chinese) : nil
+    var copiesSource = widget.object("text")
+    copiesSource["size"] = max(8, (overlayNumber(copiesSource["size"]) ?? 13) * 0.78)
+    copiesSource["bold"] = true
+    let copiesBase = OverlayTextStyle(copiesSource, scale: scale)
+    let copiesStyle = OverlayTextStyle(font: copiesBase.font, color: overlayColor("#FCD34D"))
+    let copiesHeight = copiesText != nil ? copiesStyle.line : 0
+    let contentWidth = max(nameWidth + gap + valueWidth, copiesText.map { copiesStyle.width($0) } ?? 0)
+
+    var picture = OverlayPicture(size: NSSize(width: pad * 2 + contentWidth,
+                                              height: accentH + vertical * 2 + copiesHeight + valueStyle.line * Double(fields.count)))
+    let isHealPrimary = hpsOnly || (row.healing ?? 0) > row.total
+    let accentColor = isHealPrimary ? overlayColor("#4ADE80") : overlayColor("#60A5FA")
+    picture.operations.append(.fill(NSRect(x: 0, y: 0, width: picture.size.width, height: accentH), accentColor.withAlphaComponent(0.9), 0))
+
+    if let copiesText = copiesText {
+        picture.text(copiesText, NSRect(x: pad, y: accentH + vertical, width: contentWidth, height: copiesHeight), copiesStyle, .center)
+    }
+    let rowsTop = accentH + vertical + copiesHeight
     for index in fields.indices {
-        let top = vertical + Double(index) * valueStyle.line
+        let top = rowsTop + Double(index) * valueStyle.line
         let cellText = values[index]
         let muted = cellText == "—" || cellText == "0" || cellText == "0.0%"
+        let style = muted ? mutedStyle : (fields[index] == "hps" ? hpsValueStyle : valueStyle)
         picture.text(names[index], NSRect(x: pad, y: top, width: nameWidth, height: valueStyle.line), labelStyle)
-        picture.text(cellText, NSRect(x: pad + nameWidth + gap, y: top, width: valueWidth, height: valueStyle.line),
-                     muted ? mutedStyle : valueStyle, .right)
+        picture.text(cellText, NSRect(x: pad + contentWidth - valueWidth, y: top, width: valueWidth, height: valueStyle.line),
+                     style, .right)
     }
     return picture
 }
@@ -349,12 +640,22 @@ final class OverlayCanvas: NSView {
                 } else {
                     rect.fill()
                 }
-            case let .line(points, color, width):
+            case let .polygon(points, color):
+                guard let first = points.first, points.count >= 3 else { continue }
+                let path = NSBezierPath(); path.move(to: first)
+                points.dropFirst().forEach { path.line(to: $0) }
+                path.close()
+                color.setFill(); path.fill()
+            case let .line(points, color, width, dashed):
                 guard let first = points.first else { continue }
                 let path = NSBezierPath(); path.move(to: first)
                 points.dropFirst().forEach { path.line(to: $0) }
                 path.lineWidth = max(0.5, width)
                 path.lineCapStyle = .round; path.lineJoinStyle = .round
+                if dashed {
+                    let pattern: [CGFloat] = [5, 3.5]
+                    path.setLineDash(pattern, count: 2, phase: 0)
+                }
                 color.setStroke(); path.stroke()
             case let .text(text, rect, style, alignment):
                 let paragraph = NSMutableParagraphStyle()

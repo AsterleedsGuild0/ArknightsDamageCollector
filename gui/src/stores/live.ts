@@ -5,8 +5,6 @@ import { liveAction, runtimeCapabilities, subscribeLive, type LiveSnapshot } fro
 import { errorText, i18n } from '../i18n';
 import { useOverlayStore } from './overlay';
 
-export type LiveDisplayMode = 'both' | 'dps' | 'hps';
-
 export interface LiveTrendPoint {
   seconds: number;
   recentDps: number | null;
@@ -30,31 +28,9 @@ export interface LiveRoundRecord {
 }
 
 const MAX_HISTORY_ROUNDS = 19;
-const DISPLAY_MODE_STORAGE_KEY = 'adc-live-display-mode';
-
-function readSavedDisplayMode(): LiveDisplayMode {
-  if (typeof window === 'undefined') return 'both';
-  try {
-    const saved = window.localStorage.getItem(DISPLAY_MODE_STORAGE_KEY);
-    if (saved === 'both' || saved === 'dps' || saved === 'hps') return saved;
-  } catch {
-    // Ignore storage restrictions.
-  }
-  return 'both';
-}
 
 export const useLiveStore = defineStore('live', () => {
   const nativeStats = ref(false);
-  const displayMode = ref<LiveDisplayMode>(readSavedDisplayMode());
-
-  function setDisplayMode(mode: LiveDisplayMode) {
-    displayMode.value = mode;
-    try {
-      window.localStorage.setItem(DISPLAY_MODE_STORAGE_KEY, mode);
-    } catch {
-      // Ignore storage restrictions.
-    }
-  }
   const snapshot = shallowRef<LiveSnapshot>({
     phase: 'stopped',
     detail: null,
@@ -220,8 +196,6 @@ export const useLiveStore = defineStore('live', () => {
 
   return {
     nativeStats,
-    displayMode,
-    setDisplayMode,
     snapshot,
     trend,
     peakDps,

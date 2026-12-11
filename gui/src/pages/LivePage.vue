@@ -58,13 +58,9 @@ const isDark = computed(() => theme.global.current.value.dark);
 const live = useLiveStore();
 const overlay = useOverlayStore();
 
-const showDamage = computed(() => live.displayMode !== 'hps');
-const showHealing = computed(() => live.displayMode !== 'dps');
-const isDualDisplay = computed(() => live.displayMode === 'both');
-
-const metric = ref<MetricTab>(live.displayMode === 'hps' ? 'healing' : 'damage');
+const metric = ref<MetricTab>('damage');
 const activeOnly = ref(false);
-const sortKey = ref<SortKey>(live.displayMode === 'hps' ? 'healing' : 'total');
+const sortKey = ref<SortKey>('total');
 const sortDesc = ref(true);
 const expandedId = ref<string | null>(null);
 const showTrend = ref(false);
@@ -104,14 +100,6 @@ watch(
     ) {
       selectedHistoryId.value = null;
     }
-  },
-);
-
-watch(
-  () => live.displayMode,
-  (mode) => {
-    if (mode === 'dps' && metric.value !== 'damage') metric.value = 'damage';
-    else if (mode === 'hps' && metric.value !== 'healing') metric.value = 'healing';
   },
 );
 
@@ -297,11 +285,13 @@ const observed = computed(() =>
 );
 
 const boardUnitsById = computed(() => {
-  const map = new Map<string, { col: number; row: number; height: number }>();
+  const map = new Map<string, { col: number; row: number; height: number }[]>();
   const board = viewSnapshot.value.board;
   if (board) {
     for (const unit of board.units) {
-      if (!map.has(unit.key)) map.set(unit.key, unit);
+      const list = map.get(unit.key);
+      if (list) list.push(unit);
+      else map.set(unit.key, [unit]);
     }
   }
   return map;
@@ -313,16 +303,20 @@ const boardSummaryTitle = computed(() => {
   return `${board.level} (${board.width}×${board.height})`;
 });
 
-function unitTileInfo(id: string) {
-  const unit = boardUnitsById.value.get(id);
-  if (!unit) return null;
-  const tile = t('live.boardTile', { col: unit.col, row: unit.row });
-  const elevation = t(unit.height === 1 ? 'live.highGround' : 'live.lowGround');
-  return {
-    tile,
-    elevation,
-    summary: `${t('live.deployed')} · ${tile} · ${elevation}`,
-  };
+function unitDeploymentInfo(id: string) {
+  const units = boardUnitsById.value.get(id);
+  if (!units || units.length === 0) return null;
+  const tiles = units.map((unit) => ({
+    key: `${unit.col}-${unit.row}-${unit.height}`,
+    tile: t('live.boardTile', { col: unit.col, row: unit.row }),
+    elevation: t(unit.height === 1 ? 'live.highGround' : 'live.lowGround'),
+  }));
+  const places = tiles.map((item) => `${item.tile} · ${item.elevation}`).join(' / ');
+  const summary =
+    units.length > 1
+      ? `${t('live.deployed')} ×${units.length} · ${places} · ${t('live.combinedCopies', { count: units.length })}`
+      : `${t('live.deployed')} · ${places}`;
+  return { count: units.length, tiles, summary };
 }
 
 const damageActiveCount = computed(
@@ -464,9 +458,7 @@ const hpsSparkline = computed(() => buildSparkline(viewTrend.value, (point) => p
 const displayPeakDps = computed(() => viewPeakDps.value ?? dpsSparkline.value.peak);
 const displayPeakHps = computed(() => viewPeakHps.value ?? hpsSparkline.value.peak);
 const hasTrend = computed(
-  () =>
-    (showDamage.value && dpsSparkline.value.strokes.length > 0) ||
-    (showHealing.value && hpsSparkline.value.strokes.length > 0),
+  () => dpsSparkline.value.strokes.length > 0 || hpsSparkline.value.strokes.length > 0,
 );
 
 const CHART_WIDTH = 820;
@@ -507,55 +499,29 @@ const trendChart = computed(() => {
   const rightAxisColor = hpsColor;
 
   if (trendMode.value === 'team') {
-    if (live.displayMode === 'both') {
-      const hasHps = points.some((p) => p.recentHps !== null && Number.isFinite(p.recentHps));
-      defs = [
-        {
-          id: 'team-dps',
-          label: t('live.recent'),
-          color: dpsColor,
-          axis: 'left',
-          areaFill: true,
-          pick: (p) => p.recentDps,
-        },
-      ];
-      if (hasHps) {
-        defs.push({
-          id: 'team-hps',
-          label: t('live.recentHps'),
-          color: hpsColor,
-          axis: 'right',
-          areaFill: true,
-          pick: (p) => p.recentHps,
-        });
-        rightAxisTitle = 'HPS';
-      }
-    } else if (live.displayMode === 'dps') {
-      defs = [
-        {
-          id: 'team-dps',
-          label: t('live.recent'),
-          color: dpsColor,
-          axis: 'left',
-          areaFill: true,
-          pick: (p) => p.recentDps,
-        },
-      ];
-    } else {
-      leftAxisTitle = 'HPS';
-      leftAxisColor = hpsColor;
-      defs = [
-        {
-          id: 'team-hps',
-          label: t('live.recentHps'),
-          color: hpsColor,
-          axis: 'left',
-          areaFill: true,
-          pick: (p) => p.recentHps,
-        },
-      ];
+    const hasHps = points.some((p) => p.recentHps !== null && Number.isFinite(p.recentHps));
+    defs = [
+      {
+        id: 'team-dps',
+        label: t('live.recent'),
+        color: dpsColor,
+        axis: 'left',
+        areaFill: true,
+        pick: (p) => p.recentDps,
+      },
+    ];
+    if (hasHps) {
+      defs.push({
+        id: 'team-hps',
+        label: t('live.recentHps'),
+        color: hpsColor,
+        axis: 'right',
+        areaFill: true,
+        pick: (p) => p.recentHps,
+      });
+      rightAxisTitle = 'HPS';
     }
-  } else if (live.displayMode === 'both' && metric.value === 'all') {
+  } else if (metric.value === 'all') {
     const dmgPalette = isDark.value ? operatorPaletteDark : operatorPaletteLight;
     const healPalette = isDark.value ? healerPaletteDark : healerPaletteLight;
     const topDamage = [...viewSnapshot.value.rows]
@@ -590,7 +556,7 @@ const trendChart = computed(() => {
       leftAxisColor = hpsColor;
     }
   } else {
-    const useHealing = live.displayMode === 'hps' || metric.value === 'healing';
+    const useHealing = metric.value === 'healing';
     leftAxisTitle = useHealing ? 'HPS' : 'DPS';
     leftAxisColor = useHealing ? hpsColor : dpsColor;
     const palette = isDark.value ? operatorPaletteDark : operatorPaletteLight;
@@ -787,7 +753,7 @@ const displayRows = computed(() =>
     row,
     dmgShare: row.share,
     healShare: healingShare(row),
-    tile: unitTileInfo(row.id),
+    deployment: unitDeploymentInfo(row.id),
     peakDps: operatorPeakDps(row.id),
     peakHps: operatorPeakHps(row.id),
   })),
@@ -866,16 +832,12 @@ const expandedSparklines = computed(() => {
   const id = expandedId.value;
   if (!id) return null;
   const points = viewTrend.value;
-  const dpsValues = showDamage.value
-    ? points
-        .map((p) => p.operators[id]?.dps ?? null)
-        .filter((v): v is number => v !== null && Number.isFinite(v))
-    : [];
-  const hpsValues = showHealing.value
-    ? points
-        .map((p) => p.operators[id]?.hps ?? null)
-        .filter((v): v is number => v !== null && Number.isFinite(v))
-    : [];
+  const dpsValues = points
+    .map((p) => p.operators[id]?.dps ?? null)
+    .filter((v): v is number => v !== null && Number.isFinite(v));
+  const hpsValues = points
+    .map((p) => p.operators[id]?.hps ?? null)
+    .filter((v): v is number => v !== null && Number.isFinite(v));
   const hasDps = dpsValues.some((v) => v > 0);
   const hasHps = hpsValues.some((v) => v > 0);
   // Scale DPS and HPS independently to their own peaks so HPS is never flattened by higher DPS.
@@ -883,14 +845,6 @@ const expandedSparklines = computed(() => {
   const hps = hasHps ? buildSparkline(points, (p) => p.operators[id]?.hps ?? null, 204, 50) : null;
   if (!dps && !hps) return null;
   return { dps, hps };
-});
-
-const inspectorGridClass = computed(() => {
-  const cols =
-    (showDamage.value ? 1 : 0) + (showHealing.value ? 1 : 0) + (expandedSparklines.value ? 1 : 0);
-  if (cols <= 1) return 'inspector-grid--one';
-  if (cols === 2) return 'inspector-grid--two';
-  return '';
 });
 
 async function copyBattleSummary() {
@@ -904,13 +858,11 @@ async function copyBattleSummary() {
     );
   }
   if (snap.gameSeconds !== null) headerParts.push(secondsLabel.value);
-  const lines = [headerParts.join(' | ')];
-  if (showDamage.value) {
-    lines.push(
-      `${t('live.damageSummary')}: ${formatAmount(snap.total)} (${t('live.average')} ${formatRate(snap.averageDps)}, ${t('live.recent')} ${formatRate(snap.recentDps)}, ${t('live.peakDps')} ${formatRate(displayPeakDps.value)})`,
-    );
-  }
-  if (showHealing.value && snap.totalHealing !== null) {
+  const lines = [
+    headerParts.join(' | '),
+    `${t('live.damageSummary')}: ${formatAmount(snap.total)} (${t('live.average')} ${formatRate(snap.averageDps)}, ${t('live.recent')} ${formatRate(snap.recentDps)}, ${t('live.peakDps')} ${formatRate(displayPeakDps.value)})`,
+  ];
+  if (snap.totalHealing !== null) {
     lines.push(
       `${t('live.healingSummary')}: ${formatAmount(snap.totalHealing)} (${t('live.averageHps')} ${formatRate(snap.averageHps)}, ${t('live.recentHps')} ${formatRate(snap.recentHps)}, ${t('live.peakHps')} ${formatRate(displayPeakHps.value)})`,
     );
@@ -1182,10 +1134,10 @@ const errorBanner = computed(() => {
       </div>
     </v-alert>
 
-    <!-- Elevated Dual / Single Hero Telemetry Cards -->
-    <div class="telemetry-grid mb-3" :class="{ 'telemetry-grid--single': !isDualDisplay }">
+    <!-- Elevated Dual Hero Telemetry Cards -->
+    <div class="telemetry-grid mb-3">
       <!-- Team Damage Card -->
-      <section v-if="showDamage" class="telemetry-card telemetry-card--damage">
+      <section class="telemetry-card telemetry-card--damage">
         <div class="telemetry-card-head">
           <div class="telemetry-title telemetry-title--damage">
             <span class="title-badge title-badge--damage">
@@ -1310,7 +1262,7 @@ const errorBanner = computed(() => {
       </section>
 
       <!-- Team Healing Card -->
-      <section v-if="showHealing" class="telemetry-card telemetry-card--healing">
+      <section class="telemetry-card telemetry-card--healing">
         <div class="telemetry-card-head">
           <div class="telemetry-title telemetry-title--healing">
             <span class="title-badge title-badge--healing">
@@ -1450,11 +1402,7 @@ const errorBanner = computed(() => {
               variant="tonal"
               color="primary"
             >
-              <v-btn value="team" size="x-small">{{
-                isDualDisplay
-                  ? t('live.trendTeam')
-                  : t(showDamage ? 'live.damageSummary' : 'live.healingSummary')
-              }}</v-btn>
+              <v-btn value="team" size="x-small">{{ t('live.trendTeam') }}</v-btn>
               <v-btn value="operators" size="x-small">{{ t('live.trendOperators') }}</v-btn>
             </v-btn-toggle>
             <span v-if="hoveredReadout" class="hover-time-pill tabular">
@@ -1678,19 +1626,19 @@ const errorBanner = computed(() => {
     <section class="surface-card">
       <div class="table-toolbar">
         <v-tabs v-model="metric" density="compact" color="primary">
-          <v-tab v-if="showDamage" value="damage">
+          <v-tab value="damage">
             {{ t('live.damageTab') }}
             <span v-if="damageActiveCount > 0" class="tab-badge tabular">{{
               damageActiveCount
             }}</span>
           </v-tab>
-          <v-tab v-if="showHealing" value="healing">
+          <v-tab value="healing">
             {{ t('live.healingTab') }}
             <span v-if="healingActiveCount > 0" class="tab-badge tabular">{{
               healingActiveCount
             }}</span>
           </v-tab>
-          <v-tab v-if="isDualDisplay" value="all">
+          <v-tab value="all">
             {{ t('live.allTab') }}
             <span v-if="viewSnapshot.rows.length > 0" class="tab-badge tabular">{{
               viewSnapshot.rows.length
@@ -2028,7 +1976,9 @@ const errorBanner = computed(() => {
 
         <tbody>
           <template
-            v-for="({ row, dmgShare, healShare, tile, peakDps, peakHps }, index) in displayRows"
+            v-for="(
+              { row, dmgShare, healShare, deployment, peakDps, peakHps }, index
+            ) in displayRows"
             :key="row.id"
           >
             <tr
@@ -2043,12 +1993,18 @@ const errorBanner = computed(() => {
               </td>
               <td
                 class="operator-col sticky-operator"
-                :title="tile ? `${row.id} · ${tile.summary}` : row.id"
+                :title="deployment ? `${row.id} · ${deployment.summary}` : row.id"
               >
                 <div class="operator-name-line">
                   <span class="operator-title-wrap">
-                    <span v-if="tile" class="deployed-dot" :title="tile.summary" />
+                    <span v-if="deployment" class="deployed-dot" :title="deployment.summary" />
                     <span class="operator-name">{{ row.name }}</span>
+                    <span
+                      v-if="deployment && deployment.count > 1"
+                      class="copy-badge tabular"
+                      :title="deployment.summary"
+                      >×{{ deployment.count }}</span
+                    >
                   </span>
                   <v-icon
                     :icon="expandedId === row.id ? mdiChevronDown : mdiChevronRight"
@@ -2201,12 +2157,12 @@ const errorBanner = computed(() => {
               </template>
             </tr>
 
-            <!-- Structured Operator Telemetry Inspector -->
+            <!-- Structured 3-Column Operator Telemetry Inspector -->
             <tr v-if="expandedId === row.id" class="detail-row">
               <td :colspan="tableColumnCount" class="detail-cell">
-                <div class="inspector-grid" :class="inspectorGridClass">
+                <div class="inspector-grid" :class="{ 'inspector-grid--two': !expandedSparklines }">
                   <!-- Col 1: Damage Breakdown -->
-                  <div v-if="showDamage" class="inspector-block">
+                  <div class="inspector-block">
                     <div class="inspector-head">
                       <span class="detail-tag detail-tag--damage">{{
                         t('live.operatorDamage')
@@ -2243,19 +2199,10 @@ const errorBanner = computed(() => {
                         >
                       </div>
                     </div>
-                    <div v-if="!showHealing" class="inspector-meta">
-                      <span v-if="tile" class="meta-pill meta-pill--board tabular">
-                        <span class="deployed-dot" />
-                        {{ tile.tile }} · {{ tile.elevation }}
-                      </span>
-                      <span class="meta-pill detail-id"
-                        >{{ t('live.codename') }}: {{ row.id }}</span
-                      >
-                    </div>
                   </div>
 
                   <!-- Col 2: Healing & Deployment Info -->
-                  <div v-if="showHealing" class="inspector-block">
+                  <div class="inspector-block">
                     <div class="inspector-head">
                       <span class="detail-tag detail-tag--healing">{{
                         t('live.operatorHealing')
@@ -2269,10 +2216,22 @@ const errorBanner = computed(() => {
                       <span>{{ t('live.peak') }} {{ formatRate(peakHps) }}</span>
                     </div>
                     <div class="inspector-meta">
-                      <span v-if="tile" class="meta-pill meta-pill--board tabular">
-                        <span class="deployed-dot" />
-                        {{ tile.tile }} · {{ tile.elevation }}
-                      </span>
+                      <template v-if="deployment">
+                        <span
+                          v-for="item in deployment.tiles"
+                          :key="item.key"
+                          class="meta-pill meta-pill--board tabular"
+                        >
+                          <span class="deployed-dot" />
+                          {{ item.tile }} · {{ item.elevation }}
+                        </span>
+                        <span
+                          v-if="deployment.count > 1"
+                          class="meta-pill meta-pill--copies tabular"
+                        >
+                          {{ t('live.combinedCopies', { count: deployment.count }) }}
+                        </span>
+                      </template>
                       <span class="meta-pill detail-id"
                         >{{ t('live.codename') }}: {{ row.id }}</span
                       >
@@ -2500,15 +2459,6 @@ const errorBanner = computed(() => {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
-}
-
-.telemetry-grid--single {
-  grid-template-columns: minmax(0, 1fr);
-}
-
-.telemetry-grid--single .sparkline {
-  width: 196px;
-  height: 40px;
 }
 
 .telemetry-card {
@@ -3102,6 +3052,18 @@ const errorBanner = computed(() => {
   line-height: 1.25;
 }
 
+.copy-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  height: 16px;
+  border-radius: 4px;
+  font-size: 0.67rem;
+  font-weight: 700;
+  background: var(--rank-gold-bg);
+  color: var(--rank-gold-fg);
+}
+
 .row-chevron {
   opacity: 0.25;
   transition: opacity 140ms ease;
@@ -3157,10 +3119,6 @@ const errorBanner = computed(() => {
 
 .inspector-grid--two {
   grid-template-columns: minmax(210px, 1.25fr) minmax(195px, 1fr);
-}
-
-.inspector-grid--one {
-  grid-template-columns: minmax(0, 1fr);
 }
 
 .inspector-block {
@@ -3259,6 +3217,12 @@ const errorBanner = computed(() => {
   background: rgba(13, 148, 136, 0.12);
   color: var(--board-accent);
   font-weight: 500;
+}
+
+.meta-pill--copies {
+  background: var(--rank-gold-bg);
+  color: var(--rank-gold-fg);
+  font-weight: 600;
 }
 
 .detail-tag {

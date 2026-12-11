@@ -174,7 +174,7 @@ do {
                "An empty curve palette falls back safely without dividing by zero")
     let lowRateHistory = OverlayHistory()
     var lowSnap = LivePresentation(phase: "live", gameSeconds: 1, round: 1)
-    lowSnap.rows = [row("char_guard", damage: 3, healing: 0, rate: 3)]
+    lowSnap.rows = [row("char_guard", damage: 4.5, healing: 0, rate: 4.5)]
     lowRateHistory.observe(lowSnap, now: 1)
     lowSnap.gameSeconds = 2; lowRateHistory.observe(lowSnap, now: 2)
     let lowCurveText = overlayCurve(lowRateHistory, widget: config.widget("curve"), chinese: false).operations.compactMap { op -> String? in
@@ -182,6 +182,54 @@ do {
     }
     try expect(lowCurveText.contains("5/s") && lowCurveText.contains("2.5/s") && lowCurveText.contains("0/s"),
                "Curve Y-axis labels include top, half-integer midpoint, and zero baseline")
+    config.replace(["widgets": ["curve": ["dualAxis": true]]])
+    try expect(config.widget("curve").flag("dualAxis"), "Dual-axis curve flag is accepted from shared defaults")
+    config.replace(["widgets": ["curve": ["dualAxis": "yes"]]])
+    try expect(!config.widget("curve").flag("dualAxis"), "Non-boolean dual-axis curve setting falls back to false")
+    config.replace([:])
+
+    let dualHistory = OverlayHistory()
+    var dualSnap = LivePresentation(phase: "live", gameSeconds: 1, round: 1)
+    dualSnap.total = 2100; dualSnap.recentDps = 2000; dualSnap.totalHealing = 600; dualSnap.recentHps = 500
+    dualSnap.rows = [row("char_guard", damage: 2000, healing: 0, rate: 2000),
+                     row("char_medic", damage: 100, healing: 600, rate: 1000)]
+    dualSnap.board = OverlayPlacement(level: placement.level, width: 55, height: 36, units: [
+        OverlayUnit(key: "char_guard", col: 4, row: 31, height: 0),
+        OverlayUnit(key: "char_guard", col: 6, row: 31, height: 0),
+        OverlayUnit(key: "char_medic", col: 5, row: 30, height: 1),
+    ])
+    dualHistory.observe(dualSnap, now: 1)
+    dualSnap.gameSeconds = 2; dualHistory.observe(dualSnap, now: 2)
+    var dualCurveValues = config.widget("curve").values
+    dualCurveValues["dualAxis"] = true
+    dualCurveValues["series"] = "operators"
+    let dualCurvePic = overlayCurve(dualHistory, widget: OverlayWidget(id: "curve", values: dualCurveValues), chinese: true)
+    let dualCurveText = dualCurvePic.operations.compactMap { op -> String? in if case let .text(value, _, _, _) = op { return value }; return nil }
+    let hasDashedHps = dualCurvePic.operations.contains { if case let .line(_, _, _, dashed) = $0 { return dashed }; return false }
+    try expect(dualCurveText.contains("DPS") && dualCurveText.contains("HPS") && dualCurveText.contains("左") && dualCurveText.contains("右") && hasDashedHps,
+               "Dual-axis operator curve draws independent DPS/HPS axes, left/right tags, and dashed HPS lines")
+
+    var hpsOnlyMeterValues = config.widget("meter").values
+    hpsOnlyMeterValues["columns"] = ["damage": false, "dps": false, "hps": true, "share": true]
+    let hpsOnlyMeterText = overlayMeter(dualSnap, widget: OverlayWidget(id: "meter", values: hpsOnlyMeterValues), chinese: true).operations.compactMap { op -> String? in
+        if case let .text(value, _, _, _) = op { return value }; return nil
+    }
+    try expect(hpsOnlyMeterText.contains(where: { $0.contains("治疗") }) && hpsOnlyMeterText.contains("char_medic") && !hpsOnlyMeterText.contains("char_guard") && hpsOnlyMeterText.contains("100.0%"),
+               "HPS-only meter ranks active healers, uses healing title, and computes healing share")
+
+    let multiCopyMeterText = overlayMeter(dualSnap, widget: config.widget("meter"), chinese: true).operations.compactMap { op -> String? in
+        if case let .text(value, _, _, _) = op { return value }; return nil
+    }
+    try expect(multiCopyMeterText.contains("char_guard ×2"),
+               "Meter labels operators with multiple deployed copies on the board")
+
+    var hpsOnlyHeadValues = config.widget("heads").values
+    hpsOnlyHeadValues["fields"] = ["damage": false, "dps": false, "hps": true, "share": true]
+    let hpsOnlyHeadText = overlayHead(dualSnap.rows[1], widget: OverlayWidget(id: "heads", values: hpsOnlyHeadValues), scale: 1.0, chinese: true, totalHealing: 600, copies: 2)!.operations.compactMap { op -> String? in
+        if case let .text(value, _, _, _) = op { return value }; return nil
+    }
+    try expect(hpsOnlyHeadText.contains("×2 合并") && hpsOnlyHeadText.contains("100.0%"),
+               "Head cards display multi-copy combined badges and healing share in HPS-only mode")
     let statusPic = overlayStatus("Collecting", widget: config.widget("status"), phase: "live")
     let statusDots = statusPic.operations.filter { if case .fill = $0 { return true }; return false }
     try expect(statusDots.count == 1, "Status pill draws a semantic phase dot when a phase is provided")

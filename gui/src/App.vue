@@ -17,7 +17,7 @@ import type { Language } from './api';
 import ControlPage from './pages/ControlPage.vue';
 import SettingsPage from './pages/SettingsPage.vue';
 import LivePage from './pages/LivePage.vue';
-import { useLiveStore, type LiveDisplayMode } from './stores/live';
+import { useLiveStore } from './stores/live';
 import { useOperatorsStore } from './stores/operators';
 import { useOverlayStore } from './stores/overlay';
 import { useSettingsStore } from './stores/settings';
@@ -64,16 +64,6 @@ function changeTheme(mode: ThemeMode) {
   } catch {
     // Ignore storage restrictions.
   }
-}
-
-const displayModes: { value: LiveDisplayMode; label: string }[] = [
-  { value: 'both', label: 'live.displayBoth' },
-  { value: 'dps', label: 'live.displayDps' },
-  { value: 'hps', label: 'live.displayHps' },
-];
-
-function changeDisplayMode(mode: LiveDisplayMode) {
-  live.setDisplayMode(mode);
 }
 
 const pages = [
@@ -167,28 +157,6 @@ onUnmounted(() => {
       </template>
       <v-app-bar-title>{{ t(page.title) }}</v-app-bar-title>
       <template #append>
-        <v-btn-toggle
-          v-if="live.nativeStats && current === 'live'"
-          :model-value="live.displayMode"
-          mandatory
-          density="compact"
-          variant="outlined"
-          color="primary"
-          rounded="pill"
-          class="mr-2 display-mode-toggle"
-          :aria-label="t('live.displayMode')"
-          @update:model-value="(val) => val && changeDisplayMode(val as LiveDisplayMode)"
-        >
-          <v-btn
-            v-for="mode in displayModes"
-            :key="mode.value"
-            :value="mode.value"
-            size="x-small"
-            class="px-2"
-          >
-            {{ t(mode.label) }}
-          </v-btn>
-        </v-btn-toggle>
         <v-chip :color="statusColor" :size="live.nativeStats ? 'small' : undefined" class="mr-2">
           {{ live.nativeStats ? live.label : overlay.label }}
         </v-chip>
@@ -241,17 +209,3 @@ onUnmounted(() => {
     <v-snackbar v-model="languageFailed" color="error">{{ settings.error }}</v-snackbar>
   </v-app>
 </template>
-
-<style scoped>
-.display-mode-toggle {
-  height: 28px !important;
-}
-
-.display-mode-toggle :deep(.v-btn) {
-  height: 28px !important;
-  font-size: 0.72rem;
-  font-weight: 500;
-  letter-spacing: 0;
-  text-transform: none;
-}
-</style>

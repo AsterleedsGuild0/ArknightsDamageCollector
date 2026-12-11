@@ -27,6 +27,7 @@ struct OverlayWidget {
     let id: String
     let values: [String: Any]
     func number(_ name: String) -> Double { overlayNumber(values[name]) ?? 0 }
+    func flag(_ name: String) -> Bool { values[name] as? Bool == true }
     func text(_ name: String) -> String { values[name] as? String ?? "" }
     func object(_ name: String) -> [String: Any] { values[name] as? [String: Any] ?? [:] }
     func fields(_ name: String) -> [String] {

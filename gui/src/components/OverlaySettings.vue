@@ -2,7 +2,13 @@
 import { mdiRestore } from '@mdi/js';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { curveMetrics, curveSeries, overlayDefaults, type PositionedId } from '../overlayConfig';
+import {
+  curveMetrics,
+  curveSeries,
+  overlayDefaults,
+  type PositionedId,
+  type StatFields as StatFieldsMap,
+} from '../overlayConfig';
 import { useSettingsStore } from '../stores/settings';
 import { useLiveStore } from '../stores/live';
 import ColorField from './ColorField.vue';
@@ -10,17 +16,64 @@ import StatFields from './StatFields.vue';
 import TextStyleFields from './TextStyleFields.vue';
 import WidgetSlider from './WidgetSlider.vue';
 
+type OverlayPreset = 'dps' | 'hps' | 'both';
+type CurveMetricChoice = (typeof curveMetrics)[number] | 'dual';
+
 const { t } = useI18n();
 const settings = useSettingsStore();
 const live = useLiveStore();
 const config = computed(() => settings.draft?.overlay);
-const metrics = computed(() =>
-  curveMetrics.map((value) => ({ value, title: t(`widgets.stats.${value}`) })),
-);
+const metrics = computed((): { value: CurveMetricChoice; title: string }[] => {
+  const base: { value: CurveMetricChoice; title: string }[] = curveMetrics.map((value) => ({
+    value,
+    title: t(`widgets.stats.${value}`),
+  }));
+  if (!live.nativeStats) return base;
+  return [base[0], base[1], { value: 'dual', title: t('live.curveDualAxis') }, base[2]];
+});
 const series = computed(() =>
   curveSeries.map((value) => ({ value, title: t(`widgets.seriesChoices.${value}`) })),
 );
+const presets: { value: OverlayPreset; title: string }[] = [
+  { value: 'dps', title: 'live.overlayPresetDps' },
+  { value: 'hps', title: 'live.overlayPresetHps' },
+  { value: 'both', title: 'live.overlayPresetBoth' },
+];
 const plotFields = ['windowSeconds', 'width', 'height', 'lineWidth'] as const;
+
+function currentPreset(fields: StatFieldsMap): OverlayPreset {
+  const hasDamage = fields.damage || fields.dps;
+  if (hasDamage && fields.hps) return 'both';
+  if (fields.hps && !hasDamage) return 'hps';
+  return 'dps';
+}
+
+function applyPreset(fields: StatFieldsMap, preset: OverlayPreset, heads: boolean): StatFieldsMap {
+  const share = heads ? fields.share : true;
+  if (preset === 'hps') return { damage: false, dps: false, hps: true, share };
+  if (preset === 'both') return { damage: true, dps: true, hps: true, share };
+  return { damage: true, dps: true, hps: false, share };
+}
+
+function curveMetricValue(widget: {
+  metric: (typeof curveMetrics)[number];
+  dualAxis: boolean;
+}): CurveMetricChoice {
+  return live.nativeStats && widget.dualAxis ? 'dual' : widget.metric;
+}
+
+function setCurveMetric(
+  widget: { metric: (typeof curveMetrics)[number]; dualAxis: boolean },
+  choice: CurveMetricChoice,
+) {
+  if (choice === 'dual') {
+    widget.metric = 'dps';
+    widget.dualAxis = true;
+  } else {
+    widget.metric = choice;
+    widget.dualAxis = false;
+  }
+}
 
 function resetPosition(id: PositionedId) {
   const { x, y, scale } = overlayDefaults.widgets[id];
@@ -75,22 +128,42 @@ function resetPosition(id: PositionedId) {
             >
           </div>
 
-          <StatFields
-            v-if="'columns' in widget"
-            v-model="widget.columns"
-            :label="t('widgets.columns')"
-          />
+          <template v-if="'columns' in widget">
+            <div v-if="live.nativeStats" class="mt-3">
+              <div class="text-label-large mb-1">{{ t('live.overlayPreset') }}</div>
+              <v-btn-toggle
+                :model-value="currentPreset(widget.columns)"
+                mandatory
+                density="compact"
+                variant="outlined"
+                color="primary"
+                @update:model-value="
+                  (value) =>
+                    value &&
+                    (widget.columns = applyPreset(widget.columns, value as OverlayPreset, false))
+                "
+              >
+                <v-btn v-for="item in presets" :key="item.value" :value="item.value" size="small">
+                  {{ t(item.title) }}
+                </v-btn>
+              </v-btn-toggle>
+            </div>
+            <StatFields v-model="widget.columns" :label="t('widgets.columns')" />
+          </template>
           <template v-if="'maxRows' in widget">
             <WidgetSlider v-model="widget.maxRows" field="maxRows" :label="t('widgets.maxRows')" />
             <ColorField v-model="widget.barColor" :label="t('widgets.barColor')" />
           </template>
           <template v-if="'metric' in widget">
             <v-select
-              v-model="widget.metric"
+              :model-value="curveMetricValue(widget)"
               :items="metrics"
               :label="t('widgets.metric')"
               hide-details
               class="mt-3"
+              @update:model-value="
+                (value) => value && setCurveMetric(widget, value as CurveMetricChoice)
+              "
             />
             <v-select
               v-model="widget.series"
@@ -136,6 +209,25 @@ function resetPosition(id: PositionedId) {
               {{ t('widgets.headsHint') }}
             </v-alert>
             <WidgetSlider v-model="widget.offsetY" field="offsetY" :label="t('widgets.offsetY')" />
+            <div v-if="live.nativeStats" class="mt-3">
+              <div class="text-label-large mb-1">{{ t('live.overlayPreset') }}</div>
+              <v-btn-toggle
+                :model-value="currentPreset(widget.fields)"
+                mandatory
+                density="compact"
+                variant="outlined"
+                color="primary"
+                @update:model-value="
+                  (value) =>
+                    value &&
+                    (widget.fields = applyPreset(widget.fields, value as OverlayPreset, true))
+                "
+              >
+                <v-btn v-for="item in presets" :key="item.value" :value="item.value" size="small">
+                  {{ t(item.title) }}
+                </v-btn>
+              </v-btn-toggle>
+            </div>
             <StatFields v-model="widget.fields" :label="t('widgets.fields')" />
           </template>
 

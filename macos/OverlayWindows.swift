@@ -180,13 +180,17 @@ final class NativeOverlay {
         var shown = Set<String>()
         if widget.enabled, history.latest.phase == "live", let placement = history.latest.board,
            let camera = OverlayCamera(placement: placement, size: game.frame.size) {
+            var copiesById: [String: Int] = [:]
+            for unit in placement.units { copiesById[unit.key, default: 0] += 1 }
             for (index, unit) in placement.units.enumerated() {
                 guard let row = history.latest.rows.first(where: { $0.id == unit.key }) else { continue }
                 let spot = camera.spot(unit)
                 // Same tile-relative scale and offset convention as the upstream labels.
                 let scale = widget.scale * min(3, max(0.75, game.frame.height / 1080))
                 guard scale.isFinite, scale > 0,
-                      let picture = overlayHead(row, widget: widget, scale: scale, chinese: chinese) else { continue }
+                      let picture = overlayHead(row, widget: widget, scale: scale, chinese: chinese,
+                                                totalHealing: history.latest.totalHealing,
+                                                copies: copiesById[unit.key] ?? 1) else { continue }
                 let x = spot.point.x - picture.size.width / 2
                 let y = spot.point.y - spot.tile * 1.3 - picture.size.height - widget.number("offsetY") * scale
                 guard x >= 0, y >= 0, x + picture.size.width <= game.frame.width, y + picture.size.height <= game.frame.height else { continue }
