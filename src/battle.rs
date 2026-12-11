@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::io::{self, ErrorKind};
 
-use crate::record::{Frame, OperatorDamage};
+use crate::record::{Board, Frame, OperatorDamage, UnitTile};
 
 const ROOT_RVA: u64 = 147_274_440;
 const LAZY_ROOT: u64 = 0x2000_0001 | (45_929 << 1);
@@ -31,6 +31,28 @@ const ROW_SIZE: usize = 16;
 const MAX_KEY: usize = 110;
 const MAX_SECONDS: i64 = 259_200;
 const SECOND: i64 = 1 << 32;
+/// `BattleController.m_mapData`, `.<unitManager>k__BackingField` and `.<levelId>k__BackingField`.
+const MAP_DATA: u64 = 360;
+const UNIT_MANAGER: u64 = 704;
+const LEVEL_ID: u64 = 720;
+/// `MapData.map` (`Int16[,]`, row-major tile indices) and `MapData.tiles` (`TileData[]`).
+const MAP_GRID: u64 = 16;
+const MAP_TILES: u64 = 24;
+const ARRAY_BOUNDS: u64 = 16;
+/// `UnitManager.<characters>k__BackingField`, `UnorderedArray<T>.m_items` and `.<count>`.
+const CHARACTERS: u64 = 24;
+const UNIT_ITEMS: u64 = 16;
+const UNIT_COUNT: u64 = 32;
+/// `Unit.<playerSide>k__BackingField`, `Unit.<id>k__BackingField`, `Character.m_rootTile`.
+const UNIT_SIDE: u64 = 32;
+const UNIT_ID: u64 = 328;
+const ROOT_TILE: u64 = 976;
+/// `Tile._data` and `TileData.heightType`.
+const TILE_DATA: u64 = 80;
+const HEIGHT_TYPE: u64 = 24;
+const MAX_UNITS: u64 = 1024;
+const MAX_MAP_SIDE: u64 = 128;
+const MAX_LEVEL: usize = 160;
 
 pub(crate) trait Memory {
     fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()>;
@@ -84,6 +106,20 @@ impl Decoder {
             return Ok(Snapshot::Waiting);
         };
         let operators = reader.operators(&battle)?;
+        // The counters stand once nothing they were read from has moved.
+        reader.same_battle(&battle)?;
+        // Units stand on the map only during a battle; preparation has none to place. Their
+        // places are an extra: a board that cannot be read, or that the game moved on from
+        // while it was read, leaves the damage frame without one rather than losing the frame.
+        let board = if battle.side == 1 {
+            reader
+                .board(&battle)
+                .ok()
+                .flatten()
+                .filter(|_| reader.same_battle(&battle).is_ok())
+        } else {
+            None
+        };
         let (identity, frame, time) = (battle.identity, battle.frame(), battle.time());
         if self.last.is_none_or(|(previous, last_frame, last_time)| {
             identity != previous || frame < last_frame || time < last_time
@@ -106,6 +142,7 @@ impl Decoder {
                 game_seconds: time as f64 / SECOND as f64,
                 ended: battle.state == 3,
                 operators,
+                board,
             },
             phase,
         ))
@@ -255,6 +292,11 @@ impl<M: Memory> Reader<'_, M> {
             require(current == entries, "operator rows changed while reading")?;
         }
         self.same_list(battle.rows, &list)?;
+        Ok(operators)
+    }
+
+    /// Rejects the frame if anything it was read from moved while it was read.
+    fn same_battle(&self, battle: &Battle) -> io::Result<()> {
         let Identity {
             controller,
             native,
@@ -281,31 +323,145 @@ impl<M: Memory> Reader<'_, M> {
                 && word32(&self.bytes::<4>(controller, PLAYER_SIDE)?) == battle.side
                 && self.bytes::<12>(battle.statics, CLOCK)? == battle.tick,
             "battle changed while reading",
+        )
+    }
+
+    /// The tiles this player's deployed operators stand on. Units of the other player, traps,
+    /// and operators not standing on a tile of the map are left out; `None` before the level
+    /// is named.
+    fn board(&self, battle: &Battle) -> io::Result<Option<Board>> {
+        let controller = battle.identity.controller;
+        let level = self.ptr(controller, LEVEL_ID)?;
+        if level == 0 {
+            return Ok(None);
+        }
+        let level = self.ascii(level, MAX_LEVEL, b"_#.-/")?;
+        let map = self.ptr(controller, MAP_DATA)?;
+        self.object(map, "MapData", "Torappu")?;
+        let grid = self.ptr(map, MAP_GRID)?;
+        self.object(grid, "Int16[,]", "System")?;
+        let bounds = self.bytes::<32>(self.ptr(grid, ARRAY_BOUNDS)?, 0)?;
+        let (rows, cols) = (word64(&bounds), word64(&bounds[16..]));
+        require(
+            word32(&bounds[8..]) == 0
+                && word32(&bounds[24..]) == 0
+                && (1..=MAX_MAP_SIDE).contains(&rows)
+                && (1..=MAX_MAP_SIDE).contains(&cols)
+                && self.ptr(grid, ARRAY_LENGTH)? == rows * cols,
+            "invalid map grid",
         )?;
-        Ok(operators)
+        let mut cells = vec![0; (2 * rows * cols) as usize];
+        self.read(grid, ARRAY_DATA, &mut cells)?;
+        let tiles = self.ptr(map, MAP_TILES)?;
+        self.object(tiles, "TileData[]", "Torappu")?;
+        let tile_count = self.ptr(tiles, ARRAY_LENGTH)?;
+        require(
+            (1..=MAX_MAP_SIDE * MAX_MAP_SIDE).contains(&tile_count),
+            "invalid map tiles",
+        )?;
+        let mut tile_data = vec![0; (8 * tile_count) as usize];
+        self.read(tiles, ARRAY_DATA, &mut tile_data)?;
+        let manager = self.ptr(controller, UNIT_MANAGER)?;
+        self.object(manager, "UnitManager", "Torappu.Battle")?;
+        let characters = self.ptr(manager, CHARACTERS)?;
+        self.object(characters, "UnorderedArray`1", "Torappu")?;
+        let items = self.ptr(characters, UNIT_ITEMS)?;
+        self.object(items, "Unit[]", "Torappu.Battle")?;
+        // Slots past the count keep units that left the field, still pointing at their tiles.
+        let count = u64::from(word32(&self.bytes::<4>(characters, UNIT_COUNT)?));
+        require(
+            count <= self.ptr(items, ARRAY_LENGTH)? && count <= MAX_UNITS,
+            "invalid unit count",
+        )?;
+        let mut slots = vec![0; (8 * count) as usize];
+        self.read(items, ARRAY_DATA, &mut slots)?;
+        let mut units = Vec::new();
+        for slot in slots.chunks_exact(8) {
+            let unit = word64(slot);
+            require(pointer(unit), "invalid unit")?;
+            if !self.class_matches(self.ptr(unit, 0)?, "Character", "Torappu.Battle")?
+                || word32(&self.bytes::<4>(unit, UNIT_SIDE)?) != battle.side
+            {
+                continue;
+            }
+            let Some(key) = self.operator_key(self.ptr(unit, UNIT_ID)?)? else {
+                continue;
+            };
+            let tile = self.ptr(unit, ROOT_TILE)?;
+            if tile == 0 {
+                continue;
+            }
+            self.object(tile, "Tile", "Torappu.Battle")?;
+            let data = self.ptr(tile, TILE_DATA)?;
+            self.object(data, "TileData", "Torappu")?;
+            let height = word32(&self.bytes::<4>(data, HEIGHT_TYPE)?);
+            require(height <= 8, "invalid tile height")?;
+            // The tile's place is the one grid cell holding its data's index.
+            let index = tile_data.chunks_exact(8).position(|p| word64(p) == data);
+            let mut places = cells
+                .chunks_exact(2)
+                .enumerate()
+                .filter(|(_, cell)| {
+                    index.is_some_and(|index| {
+                        i16::from_le_bytes([cell[0], cell[1]]) as usize == index
+                    })
+                })
+                .map(|(place, _)| place as u64);
+            if let (Some(place), None) = (places.next(), places.next()) {
+                units.push(UnitTile {
+                    key,
+                    col: (place % cols) as u32,
+                    row: (place / cols) as u32,
+                    height,
+                });
+            }
+        }
+        let mut again = vec![0; slots.len()];
+        self.read(items, ARRAY_DATA, &mut again)?;
+        require(
+            again == slots
+                && self.ptr(controller, UNIT_MANAGER)? == manager
+                && self.ptr(manager, CHARACTERS)? == characters
+                && self.ptr(characters, UNIT_ITEMS)? == items
+                && u64::from(word32(&self.bytes::<4>(characters, UNIT_COUNT)?)) == count
+                && self.ptr(controller, MAP_DATA)? == map
+                && self.ptr(map, MAP_GRID)? == grid
+                && self.ptr(map, MAP_TILES)? == tiles,
+            "units changed while reading",
+        )?;
+        units.sort_by(|a, b| (&a.key, a.row, a.col).cmp(&(&b.key, b.row, b.col)));
+        Ok(Some(Board {
+            level,
+            width: cols as u32,
+            height: rows as u32,
+            units,
+        }))
     }
 
     fn operator_key(&self, object: u64) -> io::Result<Option<String>> {
+        let key = self.ascii(object, MAX_KEY, b"_#.-")?;
+        Ok(key.starts_with("char_").then_some(key))
+    }
+
+    /// A managed string of at most `max` ASCII letters, digits and `extra` characters.
+    fn ascii(&self, object: u64, max: usize, extra: &[u8]) -> io::Result<String> {
         self.object(object, "String", "System")?;
         let length = word32(&self.bytes::<4>(object, 16)?) as usize;
         require(
-            (1..=MAX_KEY).contains(&length),
-            "invalid operator key length",
+            (1..=max.min(MAX_LEVEL)).contains(&length),
+            "invalid string length",
         )?;
-        let mut utf16 = [0; MAX_KEY * 2];
+        let mut utf16 = [0; MAX_LEVEL * 2];
         self.read(object, 20, &mut utf16[..2 * length])?;
-        let mut ascii = [0; MAX_KEY];
-        for (unit, byte) in utf16[..2 * length].chunks_exact(2).zip(&mut ascii) {
+        let mut text = String::with_capacity(length);
+        for unit in utf16[..2 * length].chunks_exact(2) {
             require(
-                unit[1] == 0 && (unit[0].is_ascii_alphanumeric() || b"_#.-".contains(&unit[0])),
-                "invalid operator key",
+                unit[1] == 0 && (unit[0].is_ascii_alphanumeric() || extra.contains(&unit[0])),
+                "invalid string",
             )?;
-            *byte = unit[0];
+            text.push(char::from(unit[0]));
         }
-        let ascii = &ascii[..length];
-        Ok(ascii
-            .starts_with(b"char_")
-            .then(|| String::from_utf8(ascii.to_vec()).expect("validated ASCII")))
+        Ok(text)
     }
 
     fn damage(&self, row: u64) -> io::Result<OperatorDamage> {
@@ -320,12 +476,13 @@ impl<M: Memory> Reader<'_, M> {
             require((0.0..=1e15).contains(&value), "invalid damage counter")?;
             Ok::<_, io::Error>(f64::from(value))
         };
-        // Slot 4 is healing; slot 0 is not one of the tracked damage types.
+        // Slot 0 is not a tracked counter.
         let damage = OperatorDamage {
             physical: at(1)?,
             arts: at(2)?,
             true_damage: at(3)?,
             elemental: at(5)?,
+            healing: at(4)?,
         };
         require(
             self.ptr(row, DAMAGE)? == types,
@@ -457,6 +614,14 @@ mod tests {
     const CLOCK_AT: u64 = 0x18_000 + CLOCK;
     const ENTRIES: u64 = 0x19_000 + ARRAY_DATA;
     const VALUES: u64 = 0x1e_000 + ARRAY_DATA;
+    const MAPD: u64 = 0x50_000;
+    const GRID: u64 = 0x52_000;
+    const TILES: u64 = 0x55_000;
+    const MGR: u64 = 0x59_000;
+    const CHARS: u64 = 0x5b_000;
+    const ITEMS: u64 = 0x5d_000;
+    const LOCAL: u64 = 0x61_000;
+    const OTHER: u64 = 0x62_000;
 
     #[derive(Default)]
     struct Scene {
@@ -516,7 +681,7 @@ mod tests {
             }
             s.list(0x17_000, 0x19_000, 2);
             s.list(0x1d_000, 0x1e_000, 6);
-            for (i, value) in [9999.0_f32, 15.5, 31.0, 7.0, 1234.0, 9.0]
+            for (i, value) in [f32::NAN, 15.5, 31.0, 7.0, 1234.0, 9.0]
                 .into_iter()
                 .enumerate()
             {
@@ -525,7 +690,69 @@ mod tests {
             s.clock(60, 2 * SECOND + SECOND / 2);
             s.u32(CTRL + STATE, 1);
             s.u32(CTRL + PLAYER_SIDE, 1);
+            s.board();
             s
+        }
+
+        /// A 2×3 map whose cells hold tile indices 0 to 5, and three units: a trap, this
+        /// player's operator on the high-ground tile 4 (row 1, column 1), and the other player's.
+        fn board(&mut self) {
+            for (object, class, name, namespace) in [
+                (MAPD, 0x51_000, "MapData", "Torappu"),
+                (GRID, 0x53_000, "Int16[,]", "System"),
+                (TILES, 0x56_000, "TileData[]", "Torappu"),
+                (0x57_400, 0x58_000, "TileData", "Torappu"),
+                (MGR, 0x5a_000, "UnitManager", "Torappu.Battle"),
+                (CHARS, 0x5c_000, "UnorderedArray`1", "Torappu"),
+                (ITEMS, 0x5e_000, "Unit[]", "Torappu.Battle"),
+                (0x60_000, 0x64_000, "Trap", "Torappu.Battle"),
+                (LOCAL, 0x65_000, "Character", "Torappu.Battle"),
+                (0x66_000, 0x67_000, "Tile", "Torappu.Battle"),
+            ] {
+                self.class(class, name, namespace);
+                self.u64(object, class);
+            }
+            self.u64(OTHER, 0x65_000);
+            let level = "Activities/ACT3AUTOCHESS/level_act3autochess_m01";
+            self.u64(0x68_000, 0x26_000);
+            self.u32(0x68_000 + 16, level.len() as u32);
+            for (i, unit) in level.encode_utf16().enumerate() {
+                self.put(0x68_000 + 20 + 2 * i as u64, &unit.to_le_bytes());
+            }
+            for (field, value) in [
+                (CTRL + LEVEL_ID, 0x68_000),
+                (CTRL + MAP_DATA, MAPD),
+                (MAPD + MAP_GRID, GRID),
+                (MAPD + MAP_TILES, TILES),
+                (GRID + ARRAY_BOUNDS, 0x54_000),
+                (0x54_000, 2),
+                (0x54_008, 0),
+                (0x54_010, 3),
+                (0x54_018, 0),
+                (GRID + ARRAY_LENGTH, 6),
+                (TILES + ARRAY_LENGTH, 6),
+                (CTRL + UNIT_MANAGER, MGR),
+                (MGR + CHARACTERS, CHARS),
+                (CHARS + UNIT_ITEMS, ITEMS),
+                (ITEMS + ARRAY_LENGTH, 8),
+                (ITEMS + ARRAY_DATA, 0x60_000),
+                (ITEMS + ARRAY_DATA + 8, LOCAL),
+                (ITEMS + ARRAY_DATA + 16, OTHER),
+                (LOCAL + UNIT_ID, 0x1a_000),
+                (LOCAL + ROOT_TILE, 0x66_000),
+                (0x66_000 + TILE_DATA, 0x57_400),
+            ] {
+                self.u64(field, value);
+            }
+            for index in 0..6u16 {
+                let at = u64::from(index);
+                self.put(GRID + ARRAY_DATA + 2 * at, &index.to_le_bytes());
+                self.u64(TILES + ARRAY_DATA + 8 * at, 0x57_000 + 0x100 * at);
+            }
+            self.u32(0x57_400 + HEIGHT_TYPE, 1);
+            self.u32(CHARS + UNIT_COUNT, 3);
+            self.u32(LOCAL + UNIT_SIDE, 1);
+            self.u32(OTHER + UNIT_SIDE, 2);
         }
 
         fn put(&mut self, address: u64, bytes: &[u8]) {
@@ -593,7 +820,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_only_damage_for_character_keys() {
+    fn reads_damage_and_healing_only_for_character_keys() {
         let frame = live(&mut Decoder::default(), &Scene::new());
         assert_eq!(
             (frame.frame, frame.game_seconds, frame.ended),
@@ -608,6 +835,7 @@ mod tests {
                     arts: 31.0,
                     true_damage: 7.0,
                     elemental: 9.0,
+                    healing: 1234.0,
                 }
             )])
         );
@@ -684,6 +912,93 @@ mod tests {
     }
 
     #[test]
+    fn places_only_this_players_deployed_operators_and_only_during_battles() {
+        let mut scene = Scene::new();
+        let mut decoder = Decoder::default();
+        assert_eq!(
+            live(&mut decoder, &scene).board,
+            Some(Board {
+                level: "Activities/ACT3AUTOCHESS/level_act3autochess_m01".into(),
+                width: 3,
+                height: 2,
+                units: vec![UnitTile {
+                    key: "char_example".into(),
+                    col: 1,
+                    row: 1,
+                    height: 1,
+                }],
+            })
+        );
+        // A unit past the live count has left the field, though it still names its tile.
+        scene.u32(CHARS + UNIT_COUNT, 1);
+        assert_eq!(live(&mut decoder, &scene).board.unwrap().units, []);
+        scene.u32(CHARS + UNIT_COUNT, 3);
+        scene.u32(CTRL + PLAYER_SIDE, 0);
+        scene.clock(3, SECOND / 10);
+        assert_eq!(live(&mut decoder, &scene).board, None);
+    }
+
+    #[test]
+    fn a_board_moving_mid_read_is_left_out_and_a_tile_is_never_guessed() {
+        struct Moving<'a> {
+            scene: &'a Scene,
+            reads: Cell<u32>,
+        }
+        impl Memory for Moving<'_> {
+            fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
+                self.scene.read(address, bytes)?;
+                if address == ITEMS + ARRAY_DATA {
+                    self.reads.set(self.reads.get() + 1);
+                    if self.reads.get() == 2 {
+                        bytes[8] ^= 8;
+                    }
+                }
+                Ok(())
+            }
+        }
+        let mut scene = Scene::new();
+        let mut decoder = Decoder::default();
+        let moving = Moving {
+            scene: &scene,
+            reads: Cell::new(0),
+        };
+        let frame = live(&mut decoder, &moving);
+        assert_eq!((frame.board, frame.operators.len()), (None, 1));
+        // Two cells naming the operator's tile leave its place unknown.
+        scene.put(GRID + ARRAY_DATA, &4u16.to_le_bytes());
+        assert_eq!(live(&mut decoder, &scene).board.unwrap().units, []);
+    }
+
+    #[test]
+    fn a_clock_tick_during_the_board_read_keeps_the_damage_frame_without_a_board() {
+        struct Ticking<'a> {
+            scene: &'a Scene,
+            placing: Cell<bool>,
+        }
+        impl Memory for Ticking<'_> {
+            fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
+                self.scene.read(address, bytes)?;
+                if address == ITEMS + ARRAY_DATA {
+                    self.placing.set(true);
+                }
+                if address == CLOCK_AT && self.placing.get() {
+                    bytes[1] ^= 1;
+                }
+                Ok(())
+            }
+        }
+        let scene = Scene::new();
+        let mut decoder = Decoder::default();
+        assert!(live(&mut decoder, &scene).board.is_some());
+        let ticking = Ticking {
+            scene: &scene,
+            placing: Cell::new(false),
+        };
+        let frame = live(&mut decoder, &ticking);
+        assert_eq!((frame.board, frame.operators.len()), (None, 1));
+    }
+
+    #[test]
     fn rejects_duplicates_wrong_owner_and_bad_damage() {
         let mut scene = Scene::new();
         let mut decoder = Decoder::default();
@@ -697,10 +1012,13 @@ mod tests {
             matches!(decoder.sample(&scene, IMAGE), Err(error) if error.kind() == ErrorKind::InvalidData && error.to_string().contains("owner"))
         );
         scene.u64(LOG + OWNER, CTRL);
-        scene.u32(VALUES + 4, f32::NAN.to_bits());
-        assert!(
-            matches!(decoder.sample(&scene, IMAGE), Err(error) if error.kind() == ErrorKind::InvalidData && error.to_string().contains("counter"))
-        );
+        for slot in [1, 4] {
+            scene.u32(VALUES + 4 * slot, f32::NAN.to_bits());
+            assert!(
+                matches!(decoder.sample(&scene, IMAGE), Err(error) if error.kind() == ErrorKind::InvalidData && error.to_string().contains("counter"))
+            );
+            scene.u32(VALUES + 4 * slot, 0);
+        }
     }
 
     #[test]

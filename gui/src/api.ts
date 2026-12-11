@@ -1,15 +1,12 @@
 import { invoke } from '@tauri-apps/api/core';
+import type { Layout } from './overlayConfig';
 
 /** Mirrors `Language` in `src-tauri/src/settings.rs`; `system` follows the system language. */
 export type Language = 'system' | 'en' | 'zh-CN';
 
 /** Mirrors `Settings` in `src-tauri/src/settings.rs`. */
 export interface Settings {
-  scale: number;
-  anchorX: number;
-  anchorY: number;
-  /** Seconds a battle's damage stays after it ends; 0 keeps it until the next battle starts. */
-  keepSeconds: number;
+  overlay: Record<string, unknown>;
   outputDir: string;
   language: Language;
   autoUpdateOperators: boolean;
@@ -37,7 +34,7 @@ export interface OverlayExit {
 /** Mirrors `OverlayStatus` in `src-tauri/src/main.rs`. */
 export type OverlayStatus =
   | { state: 'stopped' }
-  | { state: 'running' }
+  | { state: 'running'; editing: boolean }
   | ({ state: 'exited' } & OverlayExit);
 
 /** Mirrors `Table` in `src-tauri/src/operators.rs`: the operator name table the overlay uses. */
@@ -72,6 +69,8 @@ export type CommandError =
         | 'stopOverlay'
         | 'overlayStatus'
         | 'overlayLanguage'
+        | 'overlayConfig'
+        | 'overlayEdit'
         | 'clipboard'
         | 'invalidOperators';
       detail: string;
@@ -85,9 +84,6 @@ export type CommandError =
   | { kind: 'gameEnvironment'; variable: string }
   | {
       kind:
-        | 'scaleRange'
-        | 'anchorRange'
-        | 'keepRange'
         | 'relativeCaptureDir'
         | 'operatorsUrl'
         | 'alreadyRunning'
@@ -98,7 +94,9 @@ export type CommandError =
     };
 
 export const loadSettings = () => invoke<Settings>('load_settings');
-export const saveSettings = (settings: Settings) => invoke<void>('save_settings', { settings });
+/** `base`: the widget coordinates the form read; one the form did not change stays as saved. */
+export const saveSettings = (settings: Settings, base: Layout) =>
+  invoke<void>('save_settings', { settings, base });
 /** Starts the overlay in `language`, the one the GUI shows. */
 export const startOverlay = (language: Language) => invoke<void>('start_overlay', { language });
 export const stopOverlay = () => invoke<void>('stop_overlay');
@@ -109,6 +107,7 @@ export const copyText = (text: string) => invoke<void>('copy_text', { text });
 /** Switches a running overlay to `language`, the one the GUI shows. */
 export const setOverlayLanguage = (language: Language) =>
   invoke<void>('set_overlay_language', { language });
+export const setOverlayEdit = (on: boolean) => invoke<void>('set_overlay_edit', { on });
 /** The system's preferred UI languages, most preferred first. */
 export const systemLanguages = () => invoke<string[]>('system_languages');
 /** The table the overlay will use, and damaged ones it passes over. */

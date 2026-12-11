@@ -1,13 +1,20 @@
 //! Starts and stops `arknights-damage-overlay.exe`, which in turn runs the collector. On Windows
 //! the overlay runs directly; elsewhere it joins the running game's Wine/Proton session.
-use crate::{error::Error, settings::Settings};
+use crate::{
+    error::Error,
+    settings::{LayoutReport, OverlayConfig, Settings},
+};
 use std::{
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, BufWriter, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex, PoisonError},
     thread,
+    time::{Duration, Instant},
 };
+
+/// How long Stop waits for the overlay's last `layout` line once the overlay is gone.
+const LAYOUT_DRAIN: Duration = Duration::from_secs(2);
 
 const COLLECTOR_EXE: &str = "arknights-damage-collector.exe";
 
@@ -29,8 +36,9 @@ pub fn overlay_path() -> Result<PathBuf, Error> {
 
 pub struct Overlay {
     child: Child,
-    /// The overlay reads commands from it, such as `lang zh-CN`.
-    stdin: ChildStdin,
+    /// Last edit command accepted by this process's pipe; never carried into the next run.
+    pub editing: bool,
+    layout_reader: thread::JoinHandle<()>,
     last_line: Arc<Mutex<Option<String>>>,
     /// Which of this GUI's overlays this is.
     id: u64,
@@ -46,6 +54,34 @@ pub struct Overlay {
     job: std::os::windows::io::OwnedHandle,
 }
 
+/// Held under the session's lifecycle lock, separately from the child polled for status.
+pub struct Input(BufWriter<ChildStdin>);
+
+impl Input {
+    pub fn language(&mut self, code: &str) -> io::Result<()> {
+        writeln!(self.0, "lang {code}")?;
+        self.0.flush()
+    }
+
+    pub fn update(&mut self, revision: u64, config: &OverlayConfig) -> io::Result<()> {
+        #[derive(serde::Serialize)]
+        struct Update<'a> {
+            revision: u64,
+            config: &'a OverlayConfig,
+        }
+        self.0.write_all(b"update ")?;
+        serde_json::to_writer(&mut self.0, &Update { revision, config })?;
+        self.0.write_all(b"\n")?;
+        self.0.flush()
+    }
+
+    pub fn edit(&mut self, on: bool) -> io::Result<()> {
+        self.0
+            .write_all(if on { b"edit on\n" } else { b"edit off\n" })?;
+        self.0.flush()
+    }
+}
+
 impl Overlay {
     /// `id` numbers this start; `operators` is the name table to pass with `--operators`, as a
     /// local path.
@@ -54,7 +90,8 @@ impl Overlay {
         overlay: &Path,
         settings: &Settings,
         operators: Option<&Path>,
-    ) -> Result<Self, Error> {
+        on_layout: impl Fn(LayoutReport) + Send + 'static,
+    ) -> Result<(Self, Input), Error> {
         let mut command = command(overlay, settings, operators)?;
         let program = command.get_program().to_string_lossy().into_owned();
         let args = command
@@ -63,7 +100,7 @@ impl Overlay {
             .collect();
         command
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(windows)]
         let job = job::kill_on_close().map_err(Error::start)?;
@@ -92,17 +129,32 @@ impl Overlay {
                 }
             });
         }
-        Ok(Self {
-            stdin: child.stdin.take().expect("stdin is piped"),
-            child,
-            last_line,
-            id,
-            collector: overlay.with_file_name(COLLECTOR_EXE),
-            program,
-            args,
-            #[cfg(windows)]
-            job,
-        })
+        let input = Input(BufWriter::new(child.stdin.take().expect("stdin is piped")));
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let layout_reader = thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Some(json) = line.strip_prefix("layout ")
+                    && let Ok(layout) = serde_json::from_str(json)
+                {
+                    on_layout(layout);
+                }
+            }
+        });
+        Ok((
+            Self {
+                child,
+                editing: false,
+                layout_reader,
+                last_line,
+                id,
+                collector: overlay.with_file_name(COLLECTOR_EXE),
+                program,
+                args,
+                #[cfg(windows)]
+                job,
+            },
+            input,
+        ))
     }
 
     /// `Some` once the overlay has exited on its own.
@@ -134,12 +186,6 @@ impl Overlay {
         &self.args
     }
 
-    /// Switches a running overlay's language; `code` is a `--lang` code.
-    pub fn set_language(&mut self, code: &str) -> io::Result<()> {
-        writeln!(self.stdin, "lang {code}")?;
-        self.stdin.flush()
-    }
-
     /// Ends the overlay and the collector, also after the overlay has exited on its own, and
     /// returns once both are gone, so the next start can take their single-instance locks.
     pub fn stop(mut self) -> Result<(), Error> {
@@ -150,7 +196,14 @@ impl Overlay {
             let me = std::process::id();
             end(&|gui| gui == me, Some(&mut self.child))?;
         }
-        self.child.wait().map(drop).map_err(Error::stop)
+        self.child.wait().map_err(Error::stop)?;
+        // Save the last move before another overlay can start with the saved layout. The pipe
+        // closes once no process holds it; an inherited copy left open must not hold up Stop.
+        let deadline = Instant::now() + LAYOUT_DRAIN;
+        while !self.layout_reader.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
     }
 }
 

@@ -45,6 +45,20 @@ async function copyReport() {
   <v-card :title="t('control.title')" :subtitle="t('control.subtitle', { status: overlay.label })">
     <v-card-text>
       <p class="mb-4">{{ t('control.description') }}</p>
+      <v-switch
+        :model-value="overlay.editing"
+        :disabled="!overlay.running || overlay.busy || overlay.changingEdit"
+        :loading="overlay.changingEdit"
+        :label="t('control.editMode')"
+        :hint="t('control.editHint')"
+        color="primary"
+        persistent-hint
+        class="mb-4"
+        @update:model-value="overlay.setEdit($event === true)"
+      />
+      <v-alert v-if="settings.error" type="error" variant="tonal" class="mb-4">
+        {{ settings.error }}
+      </v-alert>
       <v-alert v-if="settings.dirty" type="info" variant="tonal" class="mb-4">
         {{ t('control.unsaved') }}
       </v-alert>

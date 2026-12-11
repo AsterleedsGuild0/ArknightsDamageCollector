@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue';
 import {
   type OverlayStatus,
   overlayStatus,
+  setOverlayEdit,
   setOverlayLanguage,
   startOverlay,
   stopOverlay,
@@ -13,10 +14,12 @@ export const useOverlayStore = defineStore('overlay', () => {
   const status = ref<OverlayStatus>({ state: 'stopped' });
   const failure = ref<unknown>(null);
   const busy = ref(false);
+  const changingEdit = ref(false);
   let refreshRequest = 0;
   let acceptedRefresh = 0;
 
   const running = computed(() => status.value.state === 'running');
+  const editing = computed(() => status.value.state === 'running' && status.value.editing);
   /** The overlay's exit, once it has exited on its own. */
   const exit = computed(() => (status.value.state === 'exited' ? status.value : null));
   /** The overlay exited with an error, which its troubleshooting report helps with. */
@@ -37,8 +40,8 @@ export const useOverlayStore = defineStore('overlay', () => {
     }
   });
 
-  // Polls can overlap the refresh after Start or Stop. A late response must not roll back
-  // the status or report an error from a refresh we have already passed.
+  // Polls can overlap the refresh after Start, Stop or an edit switch. A late response must not
+  // roll back the status or report an error from a refresh we have already passed.
   function acceptRefresh(request: number) {
     if (request < acceptedRefresh) return false;
     acceptedRefresh = request;
@@ -68,6 +71,20 @@ export const useOverlayStore = defineStore('overlay', () => {
     }
   }
 
+  async function setEdit(on: boolean) {
+    if (!running.value || busy.value || changingEdit.value) return;
+    changingEdit.value = true;
+    failure.value = null;
+    try {
+      await setOverlayEdit(on);
+    } catch (cause) {
+      failure.value = cause;
+    } finally {
+      await refresh();
+      changingEdit.value = false;
+    }
+  }
+
   // The overlay shows the GUI's language. Every switch goes to the backend, which passes it on to
   // a running overlay, also one still starting; it stays out of `busy`, which Start and Stop own.
   watch(
@@ -84,6 +101,9 @@ export const useOverlayStore = defineStore('overlay', () => {
     error,
     busy,
     running,
+    editing,
+    changingEdit,
+    setEdit,
     exit,
     failed,
     label,

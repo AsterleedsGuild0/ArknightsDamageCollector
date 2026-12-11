@@ -9,43 +9,61 @@ mod operators;
 mod settings;
 
 use error::Error;
-use launcher::Overlay;
+use launcher::{Input, Overlay};
 use serde::Serialize;
-use settings::{Language, Settings};
+use settings::{Language, LayoutOrder, LayoutReport, OverlayConfig, Settings};
 use std::{
-    path::PathBuf,
-    sync::{
-        Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
-    },
+    io,
+    path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard, PoisonError},
 };
-use tauri::{AppHandle, Manager, RunEvent, State};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
-/// The overlay this GUI started. Start, stop and language switches hold `lifecycle` throughout, so
-/// they run one at a time: a start never overlaps the end of the previous stop, which on Linux
-/// ends every process this GUI started. `overlay` is locked only briefly, so `overlay_status` on
-/// the main thread never waits for a slow start or stop.
+/// Start, stop and stdin commands hold `lifecycle` throughout. Polling `overlay` on the main
+/// thread never waits for a stop, a settings write, or a full stdin pipe.
 #[derive(Default)]
 struct Session {
-    lifecycle: Mutex<()>,
+    lifecycle: Mutex<Option<Input>>,
     overlay: Mutex<Option<Overlay>>,
     /// The language the GUI shows, updated at once on every switch. Whoever holds `lifecycle`
     /// applies this latest value, not the one it was called with, so the last switch wins even
     /// when switches wait behind a slow start in any order.
     language: Mutex<Language>,
-    /// Numbers overlay start attempts so identical failures are still distinguishable.
-    started: AtomicU64,
+    /// Serializes settings writes, layout revisions and GUI notifications. The layout reader
+    /// never takes `lifecycle`, so Stop can drain it.
+    settings: Mutex<LayoutOrder>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+impl Session {
+    fn send(
+        &self,
+        lifecycle: &mut Option<Input>,
+        send: impl FnOnce(&mut Input) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let Some(input) = lifecycle else {
+            return Ok(false);
+        };
+        let running = lock(&self.overlay)
+            .as_mut()
+            .expect("a command pipe belongs to an overlay")
+            .exit_status()?
+            .is_none();
+        if running {
+            send(input)?;
+        }
+        Ok(running)
+    }
+}
+
 #[derive(Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 enum OverlayStatus {
     Stopped,
-    Running,
+    Running { editing: bool },
     Exited(Exit),
 }
 
@@ -84,17 +102,67 @@ fn operators_path(app: &AppHandle) -> Result<PathBuf, Error> {
         })
 }
 
-#[tauri::command]
-fn load_settings(app: AppHandle) -> Result<Settings, Error> {
-    let path = settings_path(&app)?;
-    settings::load(&path).map_err(|error| Error::read_settings(&path, error))
+fn read_settings(path: &Path) -> Result<Settings, Error> {
+    settings::load(path).map_err(|error| Error::read_settings(path, error))
+}
+
+fn write_settings(path: &Path, settings: &Settings) -> Result<(), Error> {
+    settings::save(path, settings).map_err(|error| Error::write_settings(path, error))
 }
 
 #[tauri::command]
-fn save_settings(app: AppHandle, settings: Settings) -> Result<(), Error> {
+fn load_settings(app: AppHandle) -> Result<Settings, Error> {
+    read_settings(&settings_path(&app)?)
+}
+
+/// Saves the form. Only placed coordinates changed from `base` reach the running overlay.
+#[tauri::command]
+async fn save_settings(
+    app: AppHandle,
+    session: State<'_, Session>,
+    mut settings: Settings,
+    base: OverlayConfig,
+) -> Result<(), Error> {
     settings.validate()?;
     let path = settings_path(&app)?;
-    settings::save(&path, &settings).map_err(|error| Error::write_settings(&path, error))
+    let mut lifecycle = lock(&session.lifecycle);
+    let (update, revision) = {
+        let mut order = lock(&session.settings);
+        let (update, edits) = settings.prepare_save(&base, read_settings(&path)?);
+        write_settings(&path, &settings)?;
+        let revision = order.form_saved(&edits);
+        notify_layout(&app, &edits);
+        (update, revision)
+    };
+    session
+        .send(&mut lifecycle, |input| input.update(revision, &update))
+        .map(drop)
+        .map_err(|error| Error::OverlayConfig {
+            detail: error.to_string(),
+        })
+}
+
+fn record_layout(app: &AppHandle, path: &Path, report: LayoutReport) -> Result<(), Error> {
+    let session = app.state::<Session>();
+    let order = lock(&session.settings);
+    let layout = order.accept(report);
+    if !layout.is_empty() {
+        let mut settings = read_settings(path)?;
+        let layout = settings.merge_layout(layout);
+        if !layout.is_empty() {
+            write_settings(path, &settings)?;
+            notify_layout(app, &layout);
+        }
+    }
+    Ok(())
+}
+
+fn notify_layout(app: &AppHandle, layout: &OverlayConfig) {
+    if !layout.is_empty()
+        && let Err(error) = app.emit("overlay-layout", layout)
+    {
+        eprintln!("Cannot notify the GUI of the saved layout: {error}");
+    }
 }
 
 /// Starts the overlay with the saved settings, in the language the GUI shows, so that the overlay
@@ -107,7 +175,7 @@ async fn start_overlay(
     language: Language,
 ) -> Result<(), Error> {
     *lock(&session.language) = language;
-    let _lifecycle = lock(&session.lifecycle);
+    let mut lifecycle = lock(&session.lifecycle);
     let previous = {
         let mut current = lock(&session.overlay);
         if let Some(overlay) = current.as_mut()
@@ -117,6 +185,7 @@ async fn start_overlay(
         }
         current.take()
     };
+    lifecycle.take();
     // It has exited; end anything it left, such as a collector still holding its lock.
     if let Some(previous) = previous {
         previous.stop()?;
@@ -125,21 +194,44 @@ async fn start_overlay(
     let names = operators::current(&operators_path(&app)?, operators::bundled().as_deref())
         .table
         .map(|table| table.path);
-    let settings = Settings {
-        language: *lock(&session.language),
-        ..load_settings(app)?
+    let path = settings_path(&app)?;
+    let (settings, revision) = {
+        let mut order = lock(&session.settings);
+        let settings = Settings {
+            language: *lock(&session.language),
+            ..read_settings(&path)?
+        };
+        (settings, order.start())
     };
     settings.validate()?;
-    let id = session.started.fetch_add(1, Ordering::Relaxed) + 1;
-    let overlay = Overlay::start(id, &launcher::overlay_path()?, &settings, names.as_deref())?;
+    let (overlay, mut input) = Overlay::start(
+        // The initial layout revision uniquely identifies this overlay for exit reports.
+        revision,
+        &launcher::overlay_path()?,
+        &settings,
+        names.as_deref(),
+        move |layout| {
+            if let Err(error) = record_layout(&app, &path, layout)
+                && let Err(notify) = app.emit("overlay-layout-error", &error)
+            {
+                eprintln!("Cannot report layout save failure {error:?}: {notify}");
+            }
+        },
+    )?;
+    if let Err(error) = input.update(revision, &settings.overlay) {
+        overlay.stop()?;
+        return Err(Error::start(error));
+    }
     *lock(&session.overlay) = Some(overlay);
+    *lifecycle = Some(input);
     Ok(())
 }
 
 /// Returns once the overlay and the collector are gone; a start waits for that.
 #[tauri::command]
 async fn stop_overlay(session: State<'_, Session>) -> Result<(), Error> {
-    let _lifecycle = lock(&session.lifecycle);
+    let mut lifecycle = lock(&session.lifecycle);
+    lifecycle.take();
     let overlay = lock(&session.overlay).take();
     match overlay {
         Some(overlay) => overlay.stop(),
@@ -159,7 +251,9 @@ fn overlay_status(session: State<'_, Session>) -> Result<OverlayStatus, Error> {
             detail: error.to_string(),
         })?;
     Ok(match status {
-        None => OverlayStatus::Running,
+        None => OverlayStatus::Running {
+            editing: overlay.editing,
+        },
         Some(status) => OverlayStatus::Exited(Exit {
             id: overlay.id(),
             code: status.code(),
@@ -208,22 +302,34 @@ async fn set_overlay_language(
     language: Language,
 ) -> Result<(), Error> {
     *lock(&session.language) = language;
-    let _lifecycle = lock(&session.lifecycle);
+    let mut lifecycle = lock(&session.lifecycle);
     let Some(code) = lock(&session.language).code() else {
         return Ok(());
     };
-    let mut current = lock(&session.overlay);
-    let Some(overlay) = current.as_mut() else {
-        return Ok(());
-    };
-    let failed = |error: std::io::Error| Error::OverlayLanguage {
-        detail: error.to_string(),
-    };
-    // One that has exited reads nothing; the next start passes the language again.
-    if overlay.exit_status().map_err(failed)?.is_some() {
-        return Ok(());
+    session
+        .send(&mut lifecycle, |input| input.language(code))
+        .map(drop)
+        .map_err(|error| Error::OverlayLanguage {
+            detail: error.to_string(),
+        })
+}
+
+/// Edit mode belongs only to the running process, including across WebView reloads.
+#[tauri::command]
+async fn set_overlay_edit(session: State<'_, Session>, on: bool) -> Result<(), Error> {
+    let mut lifecycle = lock(&session.lifecycle);
+    if session
+        .send(&mut lifecycle, |input| input.edit(on))
+        .map_err(|error| Error::OverlayEdit {
+            detail: error.to_string(),
+        })?
+    {
+        lock(&session.overlay)
+            .as_mut()
+            .expect("running overlay")
+            .editing = on;
     }
-    overlay.set_language(code).map_err(failed)
+    Ok(())
 }
 
 /// The system's preferred UI languages, most preferred first, for "Follow system".
@@ -262,6 +368,7 @@ fn main() {
             overlay_status,
             copy_text,
             set_overlay_language,
+            set_overlay_edit,
             system_languages,
             operator_table,
             save_operators
@@ -276,7 +383,8 @@ fn main() {
         // start or stop in progress has finished.
         if let RunEvent::Exit = event {
             let session = app.state::<Session>();
-            let _lifecycle = lock(&session.lifecycle);
+            let mut lifecycle = lock(&session.lifecycle);
+            lifecycle.take();
             let overlay = lock(&session.overlay).take();
             if let Some(overlay) = overlay
                 && let Err(error) = overlay.stop()
