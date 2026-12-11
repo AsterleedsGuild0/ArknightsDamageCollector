@@ -203,7 +203,19 @@ struct Game {
 struct Drag {
     id: WidgetId,
     offset: (i32, i32),
-    start: (f32, f32),
+    baseline: (f32, f32),
+}
+
+impl Drag {
+    fn changes(&self, config: &Config) -> impl Iterator<Item = (&'static str, f32)> {
+        let common = config.common(self.id);
+        [
+            ("x", self.baseline.0, common.x),
+            ("y", self.baseline.1, common.y),
+        ]
+        .into_iter()
+        .filter_map(|(key, before, after)| (before != after).then_some((key, after)))
+    }
 }
 
 struct App {
@@ -326,7 +338,8 @@ impl App {
             }
             Command::Update(update) => {
                 self.layout_revision = update.revision;
-                self.config = update.apply(&self.config);
+                let baseline = self.drag.as_mut().map(|drag| (drag.id, &mut drag.baseline));
+                self.config = update.apply(&self.config, baseline);
                 self.board.set_keep(keep(&self.config));
             }
             Command::Edit(on) => {
@@ -364,20 +377,13 @@ impl App {
                         self.drag = Some(Drag {
                             id: *id,
                             offset,
-                            start: (common.x, common.y),
+                            baseline: (common.x, common.y),
                         });
                     }
                 }
                 Input::Release => {
                     if let Some(drag) = self.drag.take() {
-                        let common = self.config.common(drag.id);
-                        let changes =
-                            [("x", drag.start.0, common.x), ("y", drag.start.1, common.y)]
-                                .into_iter()
-                                .filter_map(|(key, before, after)| {
-                                    (before != after).then_some((key, after))
-                                });
-                        report(drag.id, self.layout_revision, changes);
+                        report(drag.id, self.layout_revision, drag.changes(&self.config));
                     }
                 }
                 Input::Wheel(hwnd, delta) if self.edit => {
@@ -845,5 +851,66 @@ mod tests {
         // Dragged past either edge, the widget stays inside.
         assert_eq!(span(from, to, fraction(40, from, to, size), size), 100);
         assert_eq!(span(from, to, fraction(1000, from, to, size), size), 900);
+    }
+
+    fn drag_update(drag: &mut Drag, config: &Config, line: &str) -> (u64, Config) {
+        let Some(Ok(Command::Update(update))) = options::command(line) else {
+            panic!("expected a live form update");
+        };
+        (
+            update.revision,
+            update.apply(config, Some((drag.id, &mut drag.baseline))),
+        )
+    }
+
+    #[test]
+    fn releasing_at_the_press_position_after_a_reset_reports_the_move_back() {
+        let id = WidgetId::Meter;
+        let mut config = Config::parse(r#"{"widgets":{"meter":{"x":0.4,"y":0.3}}}"#).unwrap();
+        let mut drag = Drag {
+            id,
+            offset: (0, 0),
+            baseline: (0.4, 0.3),
+        };
+        let common = config.common_mut(id);
+        (common.x, common.y) = (0.6, 0.5);
+
+        let (revision, mut config) = drag_update(
+            &mut drag,
+            &config,
+            r#"update {"revision":2,"config":{"widgets":{"meter":{"x":0.01}}}}"#,
+        );
+        assert_eq!(
+            config::layout_message(id, revision, drag.changes(&config)).as_deref(),
+            Some(r#"layout {"layout":{"meter":{"y":0.5}},"revision":2}"#)
+        );
+
+        let common = config.common_mut(id);
+        common.x = fraction(400, 0, 1000, 100);
+        common.y = fraction(300, 0, 1000, 100);
+        assert_eq!(
+            config::layout_message(id, revision, drag.changes(&config)).as_deref(),
+            Some(r#"layout {"layout":{"meter":{"x":0.4}},"revision":2}"#)
+        );
+    }
+
+    #[test]
+    fn scale_and_other_widget_edits_do_not_absorb_an_unsaved_drag() {
+        let id = WidgetId::Meter;
+        let config = Config::parse(r#"{"widgets":{"meter":{"x":0.6,"y":0.5}}}"#).unwrap();
+        let mut drag = Drag {
+            id,
+            offset: (0, 0),
+            baseline: (0.4, 0.3),
+        };
+        let (revision, config) = drag_update(
+            &mut drag,
+            &config,
+            r#"update {"revision":3,"config":{"widgets":{"meter":{"scale":2},"status":{"y":0.2}}}}"#,
+        );
+        assert_eq!(
+            config::layout_message(id, revision, drag.changes(&config)).as_deref(),
+            Some(r#"layout {"layout":{"meter":{"x":0.6,"y":0.5}},"revision":3}"#)
+        );
     }
 }

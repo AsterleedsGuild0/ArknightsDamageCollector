@@ -394,7 +394,13 @@ impl Update {
         })
     }
 
-    pub fn apply(mut self, current: &Config) -> Config {
+    /// A form save already persisted any explicit positions, so update those axes of an active
+    /// drag's release baseline. Omitted axes may still have unreported movement.
+    pub fn apply(
+        mut self,
+        current: &Config,
+        mut drag: Option<(WidgetId, &mut (f32, f32))>,
+    ) -> Config {
         for (id, [x, y, scale]) in WidgetId::PLACED.into_iter().zip(self.coordinates) {
             let previous = current.common(id);
             let next = self.config.common_mut(id);
@@ -406,6 +412,16 @@ impl Update {
             }
             if !scale {
                 next.scale = previous.scale;
+            }
+            if let Some((dragged, baseline)) = &mut drag
+                && *dragged == id
+            {
+                if x {
+                    baseline.0 = next.x;
+                }
+                if y {
+                    baseline.1 = next.y;
+                }
             }
         }
         self.config
@@ -540,7 +556,7 @@ mod tests {
             r#"{"revision":2,"config":{"widgets":{"meter":{"maxRows":5,"scale":2}}}}"#,
         )
         .unwrap()
-        .apply(&current);
+        .apply(&current, None);
         let meter = saved.common(WidgetId::Meter);
         assert_eq!((meter.x, meter.y, meter.scale), (0.7, 0.4, 2.0));
         assert_eq!(saved.widgets.meter.max_rows, 5);
