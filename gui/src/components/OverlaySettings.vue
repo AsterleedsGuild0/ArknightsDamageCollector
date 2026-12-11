@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { mdiRestore } from '@mdi/js';
-import { computed, ref, watch } from 'vue';
+import { computed } from 'vue';
+import { useRetention } from '../liveControls';
 import { useI18n } from 'vue-i18n';
 import {
   curveMetrics,
@@ -23,45 +24,13 @@ const { t } = useI18n();
 const settings = useSettingsStore();
 const live = useLiveStore();
 const config = computed(() => settings.draft?.overlay);
-const lastTimedKeep = ref(30);
+const keepUntilNext = useRetention(config);
 
-watch(
-  () => config.value?.keepSeconds,
-  (seconds) => {
-    if (typeof seconds === 'number' && seconds >= 5) {
-      lastTimedKeep.value = Math.min(600, seconds);
-    }
-  },
-  { immediate: true },
+const keepTicks = computed(() =>
+  Object.fromEntries(
+    [1, 900, 1800, 2700, 3600].map((seconds) => [seconds, t('settings.keepSeconds', { seconds })]),
+  ),
 );
-
-const keepUntilNext = computed({
-  get: () => (config.value?.keepSeconds ?? 0) === 0,
-  set(untilNext: boolean) {
-    if (!config.value) return;
-    if (untilNext) {
-      if (config.value.keepSeconds >= 5) {
-        lastTimedKeep.value = Math.min(600, config.value.keepSeconds);
-      }
-      config.value.keepSeconds = 0;
-    } else {
-      config.value.keepSeconds = Math.max(5, lastTimedKeep.value);
-    }
-  },
-});
-
-const keepSliderMin = computed(() => {
-  const seconds = config.value?.keepSeconds ?? 0;
-  return seconds > 0 && seconds < 5 ? 1 : 5;
-});
-const keepSliderMax = computed(() => Math.max(600, config.value?.keepSeconds ?? 600));
-const keepTicks = computed(() => ({
-  5: t('settings.keepSeconds', { seconds: 5 }),
-  150: t('settings.keepSeconds', { seconds: 150 }),
-  300: t('settings.keepSeconds', { seconds: 300 }),
-  450: t('settings.keepSeconds', { seconds: 450 }),
-  600: t('settings.keepSeconds', { seconds: 600 }),
-}));
 
 const metrics = computed((): { value: CurveMetricChoice; title: string }[] => {
   const base: { value: CurveMetricChoice; title: string }[] = curveMetrics.map((value) => ({
@@ -138,9 +107,9 @@ function resetPosition(id: PositionedId) {
       <v-slider
         v-if="!keepUntilNext"
         v-model="config.keepSeconds"
-        :min="keepSliderMin"
-        :max="keepSliderMax"
-        :step="keepSliderMin === 1 ? 1 : 5"
+        :min="1"
+        :max="3600"
+        :step="1"
         :ticks="keepTicks"
         show-ticks="always"
         :tick-size="3"

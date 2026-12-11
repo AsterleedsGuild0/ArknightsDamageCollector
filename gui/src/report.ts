@@ -18,17 +18,18 @@ function code(text: string) {
  */
 export function reportText(exit: OverlayExit): string {
   const { t } = i18n.global;
+  const mac = exit.os === 'macos';
   return [
     `# ${t('report.title')}`,
     '',
-    t('report.ask'),
+    t(mac ? 'report.askMacos' : 'report.ask'),
     '',
     `## ${t('report.facts')}`,
     '',
     `- ${t('report.version', { version: exit.version })}`,
     `- ${exit.os === 'windows' ? t('report.windows') : exit.os === 'macos' ? t('live.reportMacos') : t('report.linux')}`,
-    `- ${t('report.launch')}`,
-    `- ${t('report.collector', { path: code(exit.collector) })}`,
+    `- ${t(mac ? 'report.launchMacos' : 'report.launch')}`,
+    `- ${t(mac ? 'report.collectorMacos' : 'report.collector', { path: code(exit.collector) })}`,
     `- ${t('report.code', { code: exit.code ?? t('report.unknown') })}`,
     `- ${t('report.message', { message: exit.message ?? t('report.noMessage') })}`,
     `- ${t('report.program', { program: code(exit.program) })}`,
@@ -37,9 +38,9 @@ export function reportText(exit: OverlayExit): string {
     '',
     `## ${t('report.next')}`,
     '',
-    `- ${t('report.check')}`,
+    `- ${t(mac ? 'report.checkMacos' : 'report.check')}`,
     `- ${t('report.found')}`,
-    `- ${t('report.issue', { url: ISSUES })}`,
+    `- ${t(mac ? 'report.issueMacos' : 'report.issue', { url: ISSUES })}`,
     '',
   ].join('\n');
 }

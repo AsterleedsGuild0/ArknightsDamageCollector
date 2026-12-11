@@ -59,7 +59,11 @@ export const useLiveStore = defineStore('live', () => {
   const failure = ref<unknown>(null);
   const busy = ref(false);
   const error = computed(() => (failure.value === null ? null : errorText(failure.value)));
-  const label = computed(() => i18n.global.t(`live.phases.${snapshot.value.phase}`));
+  const label = computed(() =>
+    !isMacos.value && snapshot.value.phase === 'paused'
+      ? i18n.global.t('live.displayPaused')
+      : i18n.global.t(`live.phases.${snapshot.value.phase}`),
+  );
   let channel: Channel<LiveSnapshot> | undefined;
   let archiveSeq = 0;
 
@@ -115,7 +119,7 @@ export const useLiveStore = defineStore('live', () => {
         const entry: LiveRoundRecord = {
           id: ++archiveSeq,
           round: prev.round,
-          snapshot: prev,
+          snapshot: prev.groupState === 'active' ? { ...prev, groupState: 'lastObserved' } : prev,
           trend: trend.value,
           peakDps: peakDps.value,
           peakHps: peakHps.value,

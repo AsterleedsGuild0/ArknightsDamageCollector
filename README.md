@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-The Apple Silicon [macOS real-time DPS/HPS app](macos/README.md) reuses an existing verified client, with the shared Tauri frontend and widget settings, automatic startup, and native damage/status/chart/operator-label windows. It is not a fresh-user installer; final settlement capture and game performance remain limited. The Windows implementation below is unchanged.
+The Apple Silicon [macOS real-time DPS/HPS app](macos/README.md) reuses an existing verified client, with the shared Tauri frontend and widget settings, automatic startup, and native damage/status/chart/operator-label windows. It is not a fresh-user installer; final settlement capture and game performance remain limited.
 
 A standalone Windows x64 Rust console program. It reads only the cumulative damage and healing of each operator in the Garrison Protocol (卫戍协议) mode from the official Arknights PC client, and during battles the tiles your deployed operators stand on. It does not capture network traffic or produce per-hit logs. The first supported target is the battle layout of PC client `2.8.01`. Other game versions, and readings that fail validation, are not supported.
 
@@ -28,6 +28,10 @@ Exiting the main process disconnects the child's data channel.
 Records are saved to `%LOCALAPPDATA%\ArknightsDamageCollector\captures` by default. A file is created only after a valid frame with operator counters is received. Each record is flushed as soon as it is written, so readers can open a file that is still being written. If the last line is incomplete, wait for it or ignore it; never treat it as zero.
 
 ## GUI and overlay (experimental)
+
+On Windows and Linux/Proton the Live page subscribes on launch. Select Start to run the overlay. The GUI passes `--live` to receive damage, healing, DPS/HPS and placement updates. Pause display freezes the view while the collector keeps recording. Resume catches up to the latest observation. Use Stop on the Overlay page to stop recording. On macOS the app connects automatically and Pause collection stops the reader.
+
+A dual-axis chart can show DPS and HPS together. When only one axis has data the title follows its metric. A gap over five game seconds resets the recent-rate baseline. Retain the previous result for 1 to 3600 seconds or set 0 to keep it until the next battle.
 
 When you start the overlay on its own, its collector runs in the background with no terminal input or output, even if you launched the overlay from a terminal. Pass `--allow-uac` to the overlay if you want the collector to be able to ask for consent.
 

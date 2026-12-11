@@ -25,12 +25,9 @@ import { reportText } from '../report';
 import { useLiveStore, type LiveTrendPoint } from '../stores/live';
 import { useOverlayStore } from '../stores/overlay';
 
-type MetricTab = 'damage' | 'healing' | 'all';
+import { useLiveSorting, type DamageTypeKey, type SortKey } from '../liveControls';
+
 type TrendMode = 'team' | 'operators';
-type DamageTypeKey = 'physical' | 'arts' | 'trueDamage' | 'elemental';
-type DamageSortKey = 'total' | 'share' | 'averageDps' | 'recentDps' | DamageTypeKey;
-type HealingSortKey = 'healing' | 'healingShare' | 'averageHps' | 'recentHps' | 'peakHps';
-type SortKey = DamageSortKey | HealingSortKey;
 
 interface SparklineGeometry {
   strokes: string[];
@@ -58,10 +55,8 @@ const isDark = computed(() => theme.global.current.value.dark);
 const live = useLiveStore();
 const overlay = useOverlayStore();
 
-const metric = ref<MetricTab>('damage');
+const { metric, sortKey, sortDesc, toggleSort, focusDamageType } = useLiveSorting();
 const activeOnly = ref(false);
-const sortKey = ref<SortKey>('total');
-const sortDesc = ref(true);
 const expandedId = ref<string | null>(null);
 const showTrend = ref(false);
 const trendMode = ref<TrendMode>('team');
@@ -103,11 +98,6 @@ watch(
   },
 );
 
-watch(metric, (next) => {
-  sortKey.value = next === 'healing' ? 'healing' : 'total';
-  sortDesc.value = true;
-});
-
 watch(
   () => viewSnapshot.value.rows,
   (next) => {
@@ -129,25 +119,6 @@ watch(
   },
 );
 
-function toggleSort(key: SortKey) {
-  if (sortKey.value === key) {
-    sortDesc.value = !sortDesc.value;
-  } else {
-    sortKey.value = key;
-    sortDesc.value = true;
-  }
-}
-
-function focusDamageType(key: DamageTypeKey) {
-  metric.value = 'damage';
-  if (sortKey.value === key && sortDesc.value) {
-    sortKey.value = 'total';
-  } else {
-    sortKey.value = key;
-    sortDesc.value = true;
-  }
-}
-
 function focusHealer(id: string) {
   if (id === '__other__') return;
   metric.value = 'healing';
@@ -158,7 +129,13 @@ function toggleExpand(id: string) {
   expandedId.value = expandedId.value === id ? null : id;
 }
 
-const resume = computed(() => ['paused', 'error'].includes(live.snapshot.phase));
+const resume = computed(
+  () => live.snapshot.phase === 'paused' || (live.isMacos && live.snapshot.phase === 'error'),
+);
+const pauseLabel = computed(() => {
+  if (live.isMacos) return t(resume.value ? 'live.resume' : 'live.pause');
+  return t(resume.value ? 'live.resumeDisplay' : 'live.pauseDisplay');
+});
 
 const phaseDotClass = computed(() => {
   if (viewingHistory.value) return 'phase-dot--history';
@@ -942,7 +919,11 @@ const errorMessages = computed(() => {
     const clean = text?.trim();
     if (clean && !list.includes(clean)) list.push(clean);
   };
-  if (live.snapshot.phase === 'error') push(live.snapshot.detail);
+  if (live.snapshot.phase === 'error') {
+    const { diagnostic, detail } = live.snapshot;
+    const label = diagnostic ? t('live.diagnostics.' + diagnostic) : null;
+    push([label, detail].filter(Boolean).join(' · '));
+  }
   push(live.error);
   push(overlay.error);
   push(overlay.exit?.message);
@@ -1109,7 +1090,7 @@ const errorMessages = computed(() => {
           :loading="live.busy"
           @click="live.action(resume ? 'resume' : 'pause')"
         >
-          {{ t(resume ? 'live.resume' : 'live.pause') }}
+          {{ pauseLabel }}
         </v-btn>
         <v-btn
           size="small"
@@ -1148,6 +1129,9 @@ const errorMessages = computed(() => {
         <div v-for="message in errorMessages" :key="message">{{ message }}</div>
       </template>
       <div v-else>{{ t('control.exitedSilently') }}</div>
+      <p v-if="overlay.failed && overlay.exit" class="text-caption mt-2">
+        {{ t('report.contents') }}
+      </p>
       <div v-if="overlay.failed && overlay.exit" class="d-flex align-center flex-wrap ga-2 mt-1">
         <v-btn :prepend-icon="mdiContentCopy" variant="text" size="small" @click="copyExitReport">
           {{ t('report.copy') }}

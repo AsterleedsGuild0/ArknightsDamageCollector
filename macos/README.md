@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-The shared Vue/Vuetify/Tauri frontend runs on Apple Silicon, aligned with `feat/overlay-widgets` at `065639b`. The same control page, widget settings, defaults and layout events drive native AppKit damage-meter, status, curve and operator-label windows. The additional live table displays cumulative damage/healing and average/recent DPS/HPS. The native bridge reuses the validated local 2.8.01 client copy. Windows keeps its upstream collector, launcher and Win32 overlay.
+The shared Vue/Vuetify/Tauri frontend runs on Apple Silicon. Native AppKit windows provide the damage meter, status, chart and operator labels. The bridge reuses the verified local 2.8.01 game copy. Windows and Linux/Proton use the same Live page with manual startup and data from the Win32 overlay.
 
 ## Use
 
@@ -36,7 +36,7 @@ The local launcher received a separate window-layout correction on 2026-12-11. `
 
 During validation on 2026-12-10/11, the game's official resource updater displayed a 195 MB update. It could not overwrite two shared resource links and stopped with error 302. Replacing only those two private-container links with independent APFS clones (about 14 MB of existing content) allowed the update to finish; both original files retained identical SHA-256 hashes and metadata. Other resources remain shared. This was a targeted local repair, not an automatic solution for future resource updates.
 
-Startup validates fingerprints, identifier, version and signatures, and connects only to the exact expected client path. The build excludes `Preparation.swift`, `GameLauncher.m`, `GameWindowLayout.m` and `ResourceView.c`. It verifies the existing reader, compiles the updated metrics reader and signs it with exactly the same entitlements, then records its new fingerprint in the package manifest. The existing installed reader and client are not changed by the build. Process access, identity validation and memory-read configuration are unchanged.
+Startup validates fingerprints, identifier, version and signatures, and connects only to the exact expected client path. The build excludes `Preparation.swift`, `GameLauncher.m`, `GameWindowLayout.m` and `ResourceView.c`. It verifies the existing reader, compiles the updated metrics reader and signs it with exactly the same entitlements, then records its new fingerprint in the package manifest. The existing installed reader and client are not changed by the build. The collector exits with code 66 when read-only access is unavailable.
 
 ## Statistics
 
@@ -60,13 +60,13 @@ bash macos/overlay-tests/run.sh
 
 Output: `target/release/bundle/macos/Arknights Damage Collector.app`. The build checks dependencies with the existing lockfiles, builds the GUI, bridge and metrics reader, and validates the final package against its runtime manifest. It does not install over any existing app. Runtime resources default to `~/Applications/Arknights Damage Collector.app/Contents/Resources/MacOSRuntime`; set `DPS_EXISTING_RESOURCES` to another verified resources directory containing `existing-runtime.json` and `Payload/DamageCollector` when rebuilding. End users open the built `.app`; developer tools are not required at launch.
 
-`tauri.macos.conf.json` adds the native bridge and metrics reader only to macOS bundles. The existing Windows/Linux launch implementation and packaging configuration are retained. In development, first run `bash macos/prepare-tauri.sh --native-only`, then `cd gui && bun run tauri dev`.
+`tauri.macos.conf.json` adds the native bridge and metrics reader only to macOS bundles. Windows and Linux retain their packaging configuration and the GUI passes `--live` to the overlay. In development, first run `bash macos/prepare-tauri.sh --native-only`, then `cd gui && bun run tauri dev`.
 
 The prior AppKit app remains buildable with `bash macos/build.sh`; its model and UI checks remain available via `ArknightsDPS --self-test` and `bash macos/ui-tests/run.sh`.
 
-The shared frontend previously passed local automatic attachment, pause/resume, language switching, showing the game while paused, and closing only its own bridge/reader while leaving the same game process running. The current source passes 54 portable Rust tests, 31 bridge/model assertions, 38 native-overlay assertions and 25 native-reader assertions, along with frontend typecheck, lint/build and clippy. Regression coverage includes layout revisions, preservation of unedited coordinates, delayed layout events, battle-state changes during optional board reads, JSON boolean serialization for the Swift consumer, post-battle rate retention and the minimum rate-sampling span. These automated checks use synthetic fixtures; live healing was separately verified below. Overhealing semantics remain unverified.
+The commands above check the bridge, corrected settlements, sampling gaps, native widgets and shutdown. Run `cd gui && bun test tests` for startup, history, sorting, retention and diagnostic regressions. Automated checks use synthetic inputs or test-owned processes.
 
-A separate Windows-mode frontend comparison against `feat/overlay-widgets@065639b` passes 50 checks. Fourteen rendered states across English and Simplified Chinese have identical visible text, controls, geometry and PNG output, including control, editing, settings and exit errors. The Windows capability fixture neither shows the macOS live page nor automatically subscribes or starts collection. This runs the real frontend bundles with synthetic IPC in headless Chrome on macOS; it does not replace a Windows/WebView2 runtime test. The separate `feat/troubleshooting-report` and `fix/overlay-panel-unfocused` branches are not included in this UI baseline.
+Windows subscribes at launch and starts the overlay on demand. Pausing the display leaves JSONL recording active. Cross-compilation and simulated IPC tests leave native Windows/WebView2 rendering and process behavior unverified. The live observations below refer to earlier builds.
 
 The previous native widget build was installed and its shared settings, restart persistence, edit preview, drag and wheel scaling exercised. The rebased bundle subsequently ran a real battle on 2026-12-11 and observed 4,190 damage and 1,276 healing at 41.13 game seconds. That run did not capture an ended marker, and its three screenshots were taken after the round; they do not prove continuously changing live figures. The subsequent post-battle rate-retention correction has passed source tests and a bridge build but has not replaced the running bridge. Native curves and head labels still require separate live acceptance after the window-layout correction.
 

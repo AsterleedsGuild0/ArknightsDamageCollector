@@ -23,9 +23,9 @@ export interface OverlayExit {
   message: string | null;
   /** The programs' version. */
   version: string;
-  /** Rust's `std::env::consts::OS`: `windows`, or `linux` with the overlay under Proton. */
+  /** Host OS of the GUI (windows, linux with Proton, or macos). */
   os: string;
-  /** Where the overlay looks for the collector, as a local path: next to itself. */
+  /** Local path to the collector associated with the launched program. */
   collector: string;
   /** The program the overlay was started with; under Proton, the runner's `wine`. */
   program: string;
@@ -88,6 +88,7 @@ export type CommandError =
       kind:
         | 'relativeCaptureDir'
         | 'operatorsUrl'
+        | 'liveStopped'
         | 'alreadyRunning'
         | 'gameNotRunning'
         | 'multipleGames'
@@ -156,6 +157,7 @@ export interface LiveRow {
 export interface LiveSnapshot {
   phase: LivePhase;
   detail: string | null;
+  diagnostic?: string | null;
   revision: number;
   observedAt: number | null;
   gameSeconds: number | null;

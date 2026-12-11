@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-Apple Silicon 使用共用的 Vue/Vuetify/Tauri 前端，已对齐 `feat/overlay-widgets` 的 `065639b`。共用控制页、组件设置、默认值和布局事件驱动原生 AppKit 伤害统计、状态、曲线和干员标签浮窗；额外保留的实时表格展示累计伤害、治疗及平均、近期 DPS/HPS。桥接复用已验证的本机 2.8.01 隔离客户端。Windows 保持上游采集器、启动流程和 Win32 覆盖层。
+Apple Silicon 使用共用的 Vue/Vuetify/Tauri 前端。原生 AppKit 浮窗包括伤害统计、状态、曲线和干员标签。桥接程序复用已验证的本机 2.8.01 隔离客户端。Windows 与 Linux/Proton 也使用实时统计页，由 Win32 覆盖层提供数据，仍需手动启动。
 
 ## 使用
 
@@ -36,7 +36,7 @@ Apple Silicon 使用共用的 Vue/Vuetify/Tauri 前端，已对齐 `feat/overlay
 
 2026-12-10/11 实测时，游戏官方资源更新器提示更新 195 MB，因无法覆盖两个共享资源链接而报错 302。仅将隔离容器中的这两个链接替换为独立的 APFS 克隆文件（原内容约 14 MB）后，更新完成；两个原文件的 SHA-256 和元数据均保持一致。其余资源继续共享。这是本次本地修复，尚未实现对后续资源更新的自动处理。
 
-启动时验证文件哈希、客户端标识、版本及签名，只连接精确路径对应的进程。构建不包含 `Preparation.swift`、`GameLauncher.m`、`GameWindowLayout.m` 或 `ResourceView.c`，先校验既有采集器，再编译新的统计采集器，使用完全相同的权限签名，并在包内清单记录新指纹。构建不会改动已安装的旧采集器或客户端；进程访问、身份校验和内存读取配置均保持原样。
+启动时验证文件哈希、客户端标识、版本及签名，只连接精确路径对应的进程。构建不包含 `Preparation.swift`、`GameLauncher.m`、`GameWindowLayout.m` 或 `ResourceView.c`，先校验既有采集器，再编译新的统计采集器，使用完全相同的权限签名，并在包内清单记录新指纹。构建不会改动已安装的旧采集器或客户端。只读访问不可用时，采集器以代码 66 退出。
 
 ## 统计口径
 
@@ -60,13 +60,13 @@ bash macos/overlay-tests/run.sh
 
 输出为 `target/release/bundle/macos/Arknights Damage Collector.app`。脚本使用原锁文件校验依赖，构建 GUI、桥接程序和统计采集器，再依据运行清单验证最终应用包；不会覆盖安装已有应用。运行资源默认取自 `~/Applications/Arknights Damage Collector.app/Contents/Resources/MacOSRuntime`。重新编译时可用 `DPS_EXISTING_RESOURCES` 指定其他已验证资源目录，其中应包含 `existing-runtime.json` 和 `Payload/DamageCollector`。普通用户打开构建好的 `.app` 即可，启动时不需要开发工具。
 
-`tauri.macos.conf.json` 只为 macOS 包加入原生桥接和统计采集器；Windows/Linux 的启动实现与打包配置沿用原版。开发调试时先运行 `bash macos/prepare-tauri.sh --native-only`，再执行 `cd gui && bun run tauri dev`。
+`tauri.macos.conf.json` 只为 macOS 包加入原生桥接和统计采集器。Windows/Linux 使用现有打包方式，启动时由 GUI 传入 `--live`。开发调试时先运行 `bash macos/prepare-tauri.sh --native-only`，再执行 `cd gui && bun run tauri dev`。
 
 旧 AppKit 应用仍可通过 `bash macos/build.sh` 编译，原模型和界面检查仍可使用 `ArknightsDPS --self-test` 与 `bash macos/ui-tests/run.sh`。
 
-共用前端此前已验证自动连接、暂停/恢复、中英文切换、暂停时显示游戏，以及关闭窗口仅结束自身桥接和采集器、保留同一游戏进程。当前源码通过 54 项 Rust 可移植测试、31 项桥接和模型断言、38 项原生浮窗断言及 25 项原生采集器断言，前端类型检查、Lint、构建及 Clippy 均通过。回归覆盖布局修订号、未编辑坐标保留、延迟布局事件、可选棋盘读取期间的状态变化、传给 Swift 的 JSON 布尔值序列化、战后速率保留与最小采样时长。这些自动化检查使用合成样本；真实治疗已另行完成下述实战验证，过量治疗口径仍未验证。
+使用上述命令验证桥接、结算修正、采样间隔、原生浮窗和退出流程。运行 `cd gui && bun test tests` 可检查平台启动策略、历史状态、排序、保留设置和诊断文案。所有自动化测试使用模拟数据或测试进程。
 
-针对 `feat/overlay-widgets@065639b` 的 Windows 模式前端对比另通过 50 项检查：中英文共 14 个页面状态的可见文字、控件、几何布局和 PNG 截图完全一致，涵盖控制、编辑、设置及退出错误。Windows 能力配置下不显示 macOS 实时页，也不自动订阅或启动采集。此检查在 macOS 的无头 Chrome 中运行真实前端构建，通过合成 IPC 提供状态，不能代替 Windows/WebView2 实机测试。独立的 `feat/troubleshooting-report` 和 `fix/overlay-panel-unfocused` 分支未包含在当前 UI 基线中。
+Windows 的实时页会在启动后自动订阅数据，点击启动才运行覆盖层。暂停显示期间仍会记录 JSONL。跨平台编译和模拟 IPC 测试无法验证 Windows/WebView2 的实际渲染与进程行为。下文实战记录对应当时的构建。
 
 此前的原生组件版本已安装，共用设置、重启保留、编辑预览、拖动和滚轮缩放已经实测。随后于 2026-12-11 使用 rebase 后的构建进行真实战斗，在 41.13 个游戏秒观测到 4,190 伤害和 1,276 治疗；未抓到结束标记，且该轮三张截图均在战后拍摄，不能证明数值持续变化。之后修正的战后速率保留逻辑已通过源码测试及桥接构建，尚未替换正在运行的桥接程序。窗口布局修正后的原生曲线和头顶标签，仍需单独完成实战验收。
 
