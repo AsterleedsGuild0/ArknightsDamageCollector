@@ -22,7 +22,9 @@ use windows_sys::{
                 ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
             },
             Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom},
-            GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+            GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, SECURITY_ATTRIBUTES,
+            TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevation,
+            TokenIntegrityLevel,
         },
         Storage::FileSystem::{
             CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_READ_ATTRIBUTES, FILE_WRITE_DATA,
@@ -65,6 +67,8 @@ const HEADER_SIZE: usize = size_of::<u32>();
 const MAX_PACKET: usize = HEADER_SIZE + MAX_PAYLOAD;
 const READ_CHUNK: usize = 8 * 1024;
 const CLIENT_ACCESS: u32 = FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+/// `SECURITY_MANDATORY_MEDIUM_RID`, the integrity level of a normal user process.
+const MEDIUM_INTEGRITY: u32 = 0x2000;
 
 pub(crate) fn is_elevated() -> io::Result<bool> {
     let mut token = null_mut();
@@ -87,6 +91,45 @@ pub(crate) fn is_elevated() -> io::Result<bool> {
         return Err(io::Error::last_os_error());
     }
     Ok(elevation.TokenIsElevated != 0)
+}
+
+/// Whether this process runs below medium integrity: its program file carries a Low integrity
+/// label, usually inherited from its folder, or whatever started it runs at low integrity. Such a
+/// process cannot list processes of higher integrity, so it would never find a game started as
+/// administrator.
+pub(crate) fn below_medium_integrity() -> io::Result<bool> {
+    let mut token = null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let token = owned(token)?;
+    // A TOKEN_MANDATORY_LABEL and the label SID it points to, S-1-16-<level>: 28 bytes.
+    let mut label = [0u64; 8];
+    let mut returned = 0;
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenIntegrityLevel,
+            label.as_mut_ptr().cast(),
+            size_of_val(&label) as u32,
+            &mut returned,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: GetTokenInformation filled `label`, which is aligned for TOKEN_MANDATORY_LABEL, and
+    // its SID pointer refers into the same buffer.
+    let sid = unsafe { (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid };
+    let count = unsafe { *GetSidSubAuthorityCount(sid) };
+    if count == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "integrity label without a level",
+        ));
+    }
+    let level = unsafe { *GetSidSubAuthority(sid, u32::from(count) - 1) };
+    Ok(level < MEDIUM_INTEGRITY)
 }
 
 pub(crate) struct Session {

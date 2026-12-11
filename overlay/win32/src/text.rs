@@ -136,9 +136,10 @@ pub fn starting_collector() -> &'static str {
 }
 
 /// A line the collector printed, in the current language. Its fixed messages (`Status::message`,
-/// and the single-instance and UAC-cancel errors in `src/main.rs`) are matched by their text, so
-/// change both together; anything else, such as an error with the system's description, is shown
-/// as is. The UAC-cancel error reaches users of the GUI, so it is reworded in English too.
+/// and the low-integrity, single-instance and UAC-cancel errors in `src/main.rs`) are matched by
+/// their text, so change both together; anything else, such as an error with the system's
+/// description, is shown as is. The UAC-cancel error reaches users of the GUI, so it is reworded
+/// in English too.
 pub fn collector_line(line: &str) -> &str {
     if line == "uac_launch: consent cancelled (os error 1223)" {
         return text!(
@@ -166,6 +167,9 @@ pub fn collector_line(line: &str) -> &str {
         }
         "Capturing validated damage frames." => "正在记录已校验的伤害数据。",
         "single_instance: another collector is already running" => "已有另一个采集器在运行。",
+        "check_integrity: this process runs below medium integrity, so capture did not start; its program file may carry a Low integrity label inherited from its folder, or whatever started it may run restricted" => {
+            "采集器进程的完整性级别低于 Medium，采集未启动。程序文件可能继承了所在目录的 Low 完整性标签，也可能是启动环境限制了进程。"
+        }
         _ => line,
     }
 }
