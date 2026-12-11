@@ -2,8 +2,11 @@
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use windows_sys::{
     Win32::{
-        Foundation::{HWND, LPARAM, POINT, RECT},
-        Graphics::Gdi::ClientToScreen,
+        Foundation::{HWND, LPARAM, POINT, RECT, S_OK},
+        Graphics::{
+            Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+            Gdi::{ClientToScreen, IntersectRect},
+        },
         System::{
             LibraryLoader::{GetModuleHandleW, GetProcAddress},
             Threading::{
@@ -12,8 +15,9 @@ use windows_sys::{
             },
         },
         UI::WindowsAndMessaging::{
-            EnumWindows, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow,
-            GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+            EnumWindows, GWL_EXSTYLE, GetClassNameW, GetClientRect, GetCursorPos,
+            GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+            IsIconic, IsWindow, IsWindowVisible, WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
         },
     },
     core::BOOL,
@@ -95,6 +99,93 @@ pub fn is_alive(hwnd: HWND) -> bool {
 pub fn is_foreground(hwnd: HWND) -> bool {
     // SAFETY: No arguments.
     unsafe { GetForegroundWindow() == hwnd }
+}
+
+/// Whether the window shows on the current desktop: visible and not cloaked, as a window on
+/// another virtual desktop is. Windows in front of it do not count.
+pub fn is_on_screen(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: Both calls accept any handle; `cloaked` is a valid out buffer of the size passed.
+    unsafe {
+        IsWindowVisible(hwnd) != 0
+            && (DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED as u32,
+                (&raw mut cloaked).cast(),
+                size_of::<u32>() as u32,
+            ) != S_OK
+                || cloaked == 0)
+    }
+}
+
+/// The parts of `area`, in screen pixels, that windows in front of the game cover: normal
+/// windows above it in the Z order that are on screen and not minimized. Click-through windows,
+/// layered and transparent to the mouse like overlay panels, are passed over; `WS_EX_TRANSPARENT`
+/// alone does not make a window see-through. `None` when the game is not among the top-level
+/// windows, as while it closes, so the cover cannot be known. Other windows are only read: an
+/// overlay at normal integrity cannot stack its panel against the windows of an elevated game,
+/// which Windows refuses with error 5.
+pub fn covering(game: HWND, area: &RECT) -> Option<Vec<RECT>> {
+    let mut front = Front {
+        game,
+        found: false,
+        windows: Vec::new(),
+    };
+    // SAFETY: The callback only runs during this call, while `front` is alive.
+    unsafe { EnumWindows(Some(in_front), (&raw mut front) as LPARAM) };
+    if !front.found {
+        return None;
+    }
+    let click_through = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+    let covered = front
+        .windows
+        .into_iter()
+        .filter_map(|hwnd| {
+            // SAFETY: These calls accept any handle and only read; out pointers are valid.
+            unsafe {
+                let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                if style & WS_EX_TOPMOST != 0
+                    || style & click_through == click_through
+                    || !is_on_screen(hwnd)
+                    || IsIconic(hwnd) != 0
+                {
+                    return None;
+                }
+                // The visible frame, without the invisible resize borders of GetWindowRect.
+                let mut bounds = RECT::default();
+                let framed = DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+                    (&raw mut bounds).cast(),
+                    size_of::<RECT>() as u32,
+                ) == S_OK;
+                if !framed && GetWindowRect(hwnd, &mut bounds) == 0 {
+                    return None;
+                }
+                let mut part = RECT::default();
+                (IntersectRect(&mut part, &bounds, area) != 0).then_some(part)
+            }
+        })
+        .collect();
+    Some(covered)
+}
+
+/// Top-level windows above `game`, topmost first, as EnumWindows lists them.
+struct Front {
+    game: HWND,
+    found: bool,
+    windows: Vec<HWND>,
+}
+
+unsafe extern "system" fn in_front(hwnd: HWND, front: LPARAM) -> BOOL {
+    // SAFETY: `covering` passes a pointer to its live `Front`.
+    let front = unsafe { &mut *(front as *mut Front) };
+    if hwnd == front.game {
+        front.found = true;
+        return 0;
+    }
+    front.windows.push(hwnd);
+    1
 }
 
 pub fn cursor_in(rect: &RECT) -> bool {

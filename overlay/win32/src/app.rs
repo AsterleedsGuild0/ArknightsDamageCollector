@@ -23,7 +23,8 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, SetLastError, WPARAM,
+        ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SetLastError,
+        WPARAM,
     },
     Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType},
     System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
@@ -295,11 +296,18 @@ impl App {
         else {
             return;
         };
-        // The panel is topmost, so it only shows while the game is the active window. Under Wine,
-        // xwayland-satellite attaches a newly mapped popup to the X11 window the pointer last
-        // entered (else the last focused one), so the panel is mapped only with the pointer on
-        // the game; once mapped it stays attached until it is hidden again.
-        let client = (!self.hidden && game::is_foreground(hwnd))
+        // The panel is topmost. On Windows it shows while the game is on screen, active or not,
+        // and leaves transparent the parts that windows in front of the game cover. Under Wine
+        // it shows only while the game is active: xwayland-satellite attaches a newly mapped
+        // popup to the X11 window the pointer last entered (else the last focused one), so the
+        // panel is mapped only with the pointer on the game; once mapped it stays attached until
+        // it is hidden again.
+        let visible = if self.wine {
+            game::is_foreground(hwnd)
+        } else {
+            game::is_on_screen(hwnd)
+        };
+        let client = (!self.hidden && visible)
             .then(|| game::client_rect(hwnd))
             .flatten()
             .filter(|client| shown || !self.wine || game::cursor_in(client));
@@ -327,7 +335,27 @@ impl App {
         };
         let x = span(client.left, client.right, self.options.anchor.0, width);
         let y = span(client.top, client.bottom, self.options.anchor.1, height);
-        if let Err(error) = panel.show(view, x, y) {
+        let covered = if self.wine {
+            Some(Vec::new())
+        } else {
+            game::covering(
+                hwnd,
+                &RECT {
+                    left: x,
+                    top: y,
+                    right: x + width,
+                    bottom: y + height,
+                },
+            )
+        };
+        let Some(covered) = covered else {
+            // The game window is going away: hide rather than show the panel uncovered, and
+            // build the view again on the next frame.
+            panel.hide();
+            self.rebuild = true;
+            return;
+        };
+        if let Err(error) = panel.show(view, x, y, &covered) {
             fail(&text::cannot_draw_panel(error));
         }
     }

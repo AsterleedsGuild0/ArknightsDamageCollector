@@ -1,5 +1,6 @@
-//! The click-through layered panel. No pixel is ever fully transparent, because Wine with
-//! xwayland-satellite draws alpha 0 as black: the window is sized to the panel instead.
+//! The click-through layered panel. Under Wine no pixel is ever fully transparent, because Wine
+//! with xwayland-satellite draws alpha 0 as black: the window is sized to the panel instead. On
+//! Windows the parts that windows in front of the game cover are fully transparent.
 use crate::{text, wide};
 use std::{
     ffi::c_void,
@@ -96,12 +97,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     unsafe { DefWindowProcW(hwnd, msg, w, l) }
 }
 
+/// Left, top, right and bottom of a part of the panel, in panel pixels.
+type Hole = [i32; 4];
+
 pub struct Panel {
     hwnd: HWND,
     view: Option<View>,
     size: (i32, i32),
     at: (i32, i32),
     shown: bool,
+    /// The parts left transparent, because windows in front of the game cover them.
+    holes: Vec<Hole>,
 }
 
 impl Panel {
@@ -135,6 +141,7 @@ impl Panel {
             size: (0, 0),
             at: (0, 0),
             shown: false,
+            holes: Vec::new(),
         })
     }
 
@@ -147,32 +154,46 @@ impl Panel {
         self.shown
     }
 
-    /// Repaints when `view` differs from the painted one, moves the panel to `(x, y)` and shows it.
-    pub fn show(&mut self, view: Option<View>, x: i32, y: i32) -> io::Result<()> {
+    /// Repaints when `view` differs from the painted one or other parts are covered, moves the
+    /// panel to `(x, y)` and shows it. `covered` holds the parts of the panel, in screen pixels,
+    /// that windows in front of the game cover; they are left transparent.
+    pub fn show(&mut self, view: Option<View>, x: i32, y: i32, covered: &[RECT]) -> io::Result<()> {
+        let holes: Vec<Hole> = covered
+            .iter()
+            .map(|part| [part.left - x, part.top - y, part.right - x, part.bottom - y])
+            .collect();
         match view {
             Some(view) if self.view.as_ref() != Some(&view) => {
-                self.paint(&view, x, y)?;
+                self.paint(&view, x, y, &holes)?;
                 self.size = size(&view);
                 self.view = Some(view);
                 self.at = (x, y);
+                self.holes = holes;
             }
-            _ if self.view.is_none() => return Ok(()),
-            _ if self.at != (x, y) => {
-                // SAFETY: `hwnd` is owned by this panel.
-                unsafe {
-                    SetWindowPos(
-                        self.hwnd,
-                        null_mut(),
-                        x,
-                        y,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                    )
-                };
-                self.at = (x, y);
-            }
-            _ => {}
+            _ => match &self.view {
+                None => return Ok(()),
+                Some(view) if self.holes != holes => {
+                    self.paint(view, x, y, &holes)?;
+                    self.at = (x, y);
+                    self.holes = holes;
+                }
+                Some(_) if self.at != (x, y) => {
+                    // SAFETY: `hwnd` is owned by this panel.
+                    unsafe {
+                        SetWindowPos(
+                            self.hwnd,
+                            null_mut(),
+                            x,
+                            y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        )
+                    };
+                    self.at = (x, y);
+                }
+                Some(_) => {}
+            },
         }
         if !self.shown {
             // SAFETY: `hwnd` is owned by this panel.
@@ -201,7 +222,7 @@ impl Panel {
         }
     }
 
-    fn paint(&self, view: &View, x: i32, y: i32) -> io::Result<()> {
+    fn paint(&self, view: &View, x: i32, y: i32, holes: &[Hole]) -> io::Result<()> {
         let (width, height) = size(view);
         let s = view.scale;
         // SAFETY: Every GDI object created here is selected out and deleted before returning;
@@ -327,12 +348,21 @@ impl Panel {
                 std::slice::from_raw_parts_mut(bits.cast::<u32>(), (width * height) as usize);
             let background = pixel(BACKGROUND);
             let translucent = premultiplied(BACKGROUND, BACKGROUND_ALPHA);
-            for value in pixels {
+            for value in pixels.iter_mut() {
                 *value = if *value & 0x00FF_FFFF == background {
                     translucent
                 } else {
                     *value | 0xFF00_0000
                 };
+            }
+            for &[left, top, right, bottom] in holes {
+                let (left, right) = (left.clamp(0, width), right.clamp(0, width));
+                for row in top.clamp(0, height)..bottom.clamp(0, height) {
+                    if left < right {
+                        pixels[(row * width + left) as usize..(row * width + right) as usize]
+                            .fill(0);
+                    }
+                }
             }
 
             let blend = BLENDFUNCTION {
