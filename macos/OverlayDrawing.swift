@@ -157,7 +157,8 @@ func overlayMeter(_ snapshot: LivePresentation, widget: OverlayWidget, chinese: 
         if barWidth > 0 {
             picture.operations.append(.fill(NSRect(x: pad, y: top + barInset, width: barWidth, height: barHeight), bar, barRadius))
         }
-        picture.text(row.name, NSRect(x: pad + inset, y: top, width: nameWidth, height: rowHeight), row.total > 0 ? name : mutedName)
+        let rowActive = row.total > 0 || (row.healing ?? 0) > 0
+        picture.text(row.name, NSRect(x: pad + inset, y: top, width: nameWidth, height: rowHeight), rowActive ? name : mutedName)
     }
     picture.text(heading, NSRect(x: pad, y: pad, width: max(0, width - 2 * pad - summaryWidth), height: title.line), title)
     if let teamSummary = teamSummary {
@@ -171,7 +172,7 @@ func overlayMeter(_ snapshot: LivePresentation, widget: OverlayWidget, chinese: 
                              width: widths[index], height: headerHeight), header, .right)
             for (rowIndex, row) in rows.enumerated() {
                 let cellText = overlayCell(row, field)
-                let muted = row.total <= 0 || cellText == "—" || cellText == "0" || cellText == "0/s" || cellText == "0.0%"
+                let muted = cellText == "—" || cellText == "0" || cellText == "0/s" || cellText == "0.0%"
                 picture.text(cellText, NSRect(x: x, y: body + Double(rowIndex) * rowHeight,
                                  width: widths[index], height: rowHeight), muted ? mutedValue : value, .right)
             }
@@ -292,7 +293,7 @@ func overlayHead(_ row: LiveRow, widget: OverlayWidget, scale: Double, chinese: 
     let labelStyle = OverlayTextStyle(font: baseStyle.font, color: baseStyle.color.withAlphaComponent(baseStyle.color.alphaComponent * 0.78))
     let valueStyle = OverlayTextStyle(widget.object("text"), scale: scale, monospacedDigits: true)
     let mutedStyle = OverlayTextStyle(font: valueStyle.font, color: valueStyle.color.withAlphaComponent(valueStyle.color.alphaComponent * 0.5))
-    let pad = 6 * scale, vertical = 3 * scale, gap = 8 * scale
+    let pad = 7 * scale, vertical = 4 * scale, gap = 8 * scale
     let names = fields.map { overlayLabel($0, chinese: chinese) }
     let values = fields.map { overlayCell(row, $0, suffix: false) }
     let nameWidth = names.map { labelStyle.width($0) }.max() ?? 0
@@ -301,9 +302,11 @@ func overlayHead(_ row: LiveRow, widget: OverlayWidget, scale: Double, chinese: 
                                               height: vertical * 2 + valueStyle.line * Double(fields.count)))
     for index in fields.indices {
         let top = vertical + Double(index) * valueStyle.line
+        let cellText = values[index]
+        let muted = cellText == "—" || cellText == "0" || cellText == "0.0%"
         picture.text(names[index], NSRect(x: pad, y: top, width: nameWidth, height: valueStyle.line), labelStyle)
-        picture.text(values[index], NSRect(x: pad + nameWidth + gap, y: top, width: valueWidth, height: valueStyle.line),
-                     values[index] == "—" ? mutedStyle : valueStyle, .right)
+        picture.text(cellText, NSRect(x: pad + nameWidth + gap, y: top, width: valueWidth, height: valueStyle.line),
+                     muted ? mutedStyle : valueStyle, .right)
     }
     return picture
 }

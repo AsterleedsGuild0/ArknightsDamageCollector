@@ -188,6 +188,17 @@ do {
     let headPic = overlayHead(lowSnap.rows[0], widget: config.widget("heads"), scale: 1.0, chinese: false)!
     let headRightAligned = headPic.operations.contains { if case let .text(_, _, _, align) = $0 { return align == .right }; return false }
     try expect(headRightAligned, "Operator head labels right-align numeric values")
+    var medicOnlySnap = LivePresentation(phase: "live", gameSeconds: 5, round: 1)
+    medicOnlySnap.rows = [row("char_medic", damage: 0, healing: 500, rate: 80)]
+    var hpsMeterValues = config.widget("meter").values
+    hpsMeterValues["columns"] = ["damage": true, "hps": true]
+    let hpsMeterPic = overlayMeter(medicOnlySnap, widget: OverlayWidget(id: "meter", values: hpsMeterValues), chinese: false)
+    let medicHpsAlpha = hpsMeterPic.operations.compactMap { op -> CGFloat? in
+        if case let .text(val, _, style, _) = op, val == "40/s" { return style.color.alphaComponent }
+        return nil
+    }.first
+    try expect(medicHpsAlpha != nil && medicHpsAlpha! > 0.8,
+               "Zero-damage healing operators keep non-zero HPS cells at full brightness")
     var nonFiniteSnap = LivePresentation(phase: "live", gameSeconds: 1, round: 1)
     nonFiniteSnap.rows = [row("char_guard", damage: 100, healing: 0, rate: .nan)]
     let nonFiniteMeterText = overlayMeter(nonFiniteSnap, widget: config.widget("meter"), chinese: false).operations.compactMap { op -> String? in
