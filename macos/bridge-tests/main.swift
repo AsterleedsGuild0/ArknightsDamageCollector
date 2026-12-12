@@ -27,6 +27,30 @@ do {
     let json = try JSONEncoder().encode(states.last!)
     let decoded = try JSONDecoder().decode(LivePresentation.self, from: json)
     try expect(decoded.total == 250 && decoded.recentDps == 150 && decoded.observedAt == 1002000, "The presentation survives the wire format")
+    let beforeDuplicate = states.count
+    try session.accept(sample(60, 2, 250))
+    try expect(states.count == beforeDuplicate, "Identical ticks do not trigger duplicate dashboard and overlay rendering")
+    var placementOnly = sample(60, 2, 250)
+    placementOnly.board = OverlayPlacement(level: "test", width: 2, height: 2,
+        units: [OverlayUnit(key: "char_4166_varkis", col: 0, row: 1, height: 0)])
+    try session.accept(placementOnly)
+    try expect(states.count == beforeDuplicate + 1 && states.last?.board == placementOnly.board,
+               "A placement-only change still refreshes the overlay")
+    var oversizedBoard = placementOnly
+    oversizedBoard.board = OverlayPlacement(level: String(repeating: "中", count: 86), width: 2, height: 2, units: [])
+    try session.accept(oversizedBoard)
+    try expect(states.last?.board == nil && states.last?.total == 250,
+               "An oversized UTF-8 level is omitted without dropping damage totals")
+    let oversizedKey = OverlayPlacement(level: "test", width: 2, height: 2,
+        units: [OverlayUnit(key: "char_" + String(repeating: "中", count: 36), col: 0, row: 1, height: 0)])
+    try expect(!oversizedKey.valid, "Placement keys use the dashboard's byte limit")
+    var rowLimit = placementOnly
+    let id = "char_" + String(repeating: "中", count: 83) + "ab"
+    let damage = Damage(physical: 1, arts: 0, true_damage: 0, elemental: 0)
+    rowLimit.operators = [id: damage]
+    try expect(rowLimit.isValid, "A 256-byte operator ID is valid")
+    rowLimit.operators = [id + "c": damage]
+    try expect(!rowLimit.isValid, "An overlong operator ID cannot replace the last valid dashboard sample")
     session.pause()
     try expect(states.last?.phase == "paused" && states.last?.total == 250 && states.last?.recentDps == nil && states.last?.rows.first?.recentDps == nil, "Pause preserves totals without a stale recent DPS")
     session.monitoring = true; session.connected = true; now = 10

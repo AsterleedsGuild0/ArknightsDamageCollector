@@ -37,7 +37,7 @@ struct Sample: Codable {
               let operators = operators, operators.count <= 128,
               observed_epoch.isFinite, observed_epoch >= 0,
               ended == 0 || ended == 1 else { return false }
-        return operators.allSatisfy { $0.key.hasPrefix("char_") && $0.value.valid }
+        return operators.allSatisfy { $0.key.hasPrefix("char_") && $0.key.utf8.count <= 256 && $0.value.valid }
     }
 }
 
@@ -54,9 +54,9 @@ struct OverlayPlacement: Codable, Equatable {
     let height: Int
     let units: [OverlayUnit]
     var valid: Bool {
-        !level.isEmpty && level.count <= 256 && (1...256).contains(width) && (1...256).contains(height)
+        !level.isEmpty && level.utf8.count <= 256 && (1...256).contains(width) && (1...256).contains(height)
             && units.count <= 128 && units.allSatisfy {
-                $0.key.hasPrefix("char_") && $0.key.count <= 110 && (0..<width).contains($0.col)
+                $0.key.hasPrefix("char_") && $0.key.utf8.count <= 110 && (0..<width).contains($0.col)
                     && (0..<height).contains($0.row) && (0...1).contains($0.height)
             }
     }

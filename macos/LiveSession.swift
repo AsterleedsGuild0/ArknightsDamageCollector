@@ -31,7 +31,7 @@ final class LiveSession {
     var lastReceived: Double?
     var lastAdvance: Double?
     var lastSample: Sample?
-    var revision = 0
+    private var lastPublished: LivePresentation?
     var onClosed: (() -> Void)?
 
     init(resources: URL, captureDirectory: URL, names: LiveNames,
@@ -42,9 +42,15 @@ final class LiveSession {
     }
 
     func emit() {
-        revision += 1
-        publish(livePresentation(history: history, phase: phase, detail: detail, diagnostic: diagnostic,
-                                 revision: revision, observedAt: history.display.map { $0.last.observed_epoch * 1000 }, names: names))
+        // Compare before advancing the wire revision. A repeated sample still
+        // updates health checks, but only a changed presentation needs drawing.
+        var next = livePresentation(history: history, phase: phase, detail: detail, diagnostic: diagnostic,
+                                    revision: lastPublished?.revision ?? 0,
+                                    observedAt: history.display.map { $0.last.observed_epoch * 1000 }, names: names)
+        guard next != lastPublished else { return }
+        next.revision += 1
+        lastPublished = next
+        publish(next)
     }
 
     @discardableResult func fail(_ error: Error) -> Bool {

@@ -136,8 +136,7 @@ pub fn main() {
         wine,
         live: options.live,
         paused: false,
-        live_revision: 0,
-        last_live_key: String::new(),
+        live_output: capture::LiveOutput::default(),
         output,
         not_before,
         collector,
@@ -228,8 +227,7 @@ struct App {
     wine: bool,
     live: bool,
     paused: bool,
-    live_revision: u64,
-    last_live_key: String,
+    live_output: capture::LiveOutput,
     output: PathBuf,
     not_before: u128,
     collector: Collector,
@@ -435,28 +433,11 @@ impl App {
             return;
         }
         let (phase, detail) = self.live_phase();
-        // Compare with revision 0 so identical snapshots do not flood stdout.
-        let key = capture::live_snapshot_json(
-            &self.board,
-            phase,
-            detail.as_deref(),
-            self.paused,
-            0,
-            |id| text::operator(id).to_owned(),
-        );
-        if key == self.last_live_key {
+        let Some(line) = self.live_output.next(&self.board, phase, detail, |id| {
+            text::operator(id).to_owned()
+        }) else {
             return;
-        }
-        self.last_live_key = key;
-        self.live_revision += 1;
-        let line = capture::live_snapshot_json(
-            &self.board,
-            phase,
-            detail.as_deref(),
-            self.paused,
-            self.live_revision,
-            |id| text::operator(id).to_owned(),
-        );
+        };
         let mut out = io::stdout().lock();
         let _ = writeln!(out, "{line}").and_then(|()| out.flush());
     }

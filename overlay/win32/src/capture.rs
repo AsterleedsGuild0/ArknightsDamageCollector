@@ -436,57 +436,95 @@ impl Board {
     }
 }
 
-/// Builds a `live <json>` line matching the GUI's `live::Snapshot` schema.
-pub fn live_snapshot_json(
+#[derive(Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WireSnapshot {
+    phase: &'static str,
+    detail: Option<String>,
+    revision: u64,
+    observed_at: Option<f64>,
+    game_seconds: Option<f64>,
+    round: Option<u64>,
+    group_state: Option<&'static str>,
+    total: Option<f64>,
+    average_dps: Option<f64>,
+    recent_dps: Option<f64>,
+    total_healing: Option<f64>,
+    average_hps: Option<f64>,
+    recent_hps: Option<f64>,
+    rows: Vec<WireRow>,
+    board: Option<Placement>,
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WireRow {
+    id: String,
+    name: String,
+    total: f64,
+    average_dps: Option<f64>,
+    recent_dps: Option<f64>,
+    healing: Option<f64>,
+    average_hps: Option<f64>,
+    recent_hps: Option<f64>,
+    physical: f64,
+    arts: f64,
+    true_damage: f64,
+    elemental: f64,
+    share: f64,
+}
+
+/// Builds a `live <json>` line only when the displayed snapshot changes.
+#[derive(Default)]
+pub struct LiveOutput {
+    last: Option<WireSnapshot>,
+}
+
+impl LiveOutput {
+    pub fn next(
+        &mut self,
+        board: &Board,
+        phase: &'static str,
+        detail: Option<String>,
+        operator_name: impl Fn(&str) -> String,
+    ) -> Option<String> {
+        let revision = self.last.as_ref().map_or(0, |last| last.revision);
+        let mut payload = live_snapshot(board, phase, detail, revision, operator_name);
+        if self.last.as_ref() == Some(&payload) {
+            return None;
+        }
+        payload.revision += 1;
+        let mut json = serde_json::to_string(&payload).expect("live snapshot serializes");
+        // Compare with the original labels on later ticks, even when escaping
+        // forces the wire representation to fall back to operator IDs.
+        const MAX_JSON: usize = 256 * 1024 - b"live \n".len();
+        if json.len() > MAX_JSON {
+            let mut compact = payload.clone();
+            for row in &mut compact.rows {
+                row.name.clone_from(&row.id);
+            }
+            json = serde_json::to_string(&compact).expect("compact live snapshot serializes");
+            // A large diagnostic or escaped ID can still exceed the GUI reader's limit.
+            if json.len() > MAX_JSON {
+                return None;
+            }
+        }
+        self.last = Some(payload);
+        Some(format!("live {json}"))
+    }
+}
+
+fn live_snapshot(
     board: &Board,
-    phase: &str,
-    detail: Option<&str>,
-    paused: bool,
+    phase: &'static str,
+    detail: Option<String>,
     revision: u64,
     operator_name: impl Fn(&str) -> String,
-) -> String {
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct WireSnapshot<'a> {
-        phase: &'a str,
-        detail: Option<&'a str>,
-        revision: u64,
-        observed_at: Option<f64>,
-        game_seconds: Option<f64>,
-        round: Option<u64>,
-        group_state: Option<&'static str>,
-        total: Option<f64>,
-        average_dps: Option<f64>,
-        recent_dps: Option<f64>,
-        total_healing: Option<f64>,
-        average_hps: Option<f64>,
-        recent_hps: Option<f64>,
-        rows: Vec<WireRow>,
-        board: Option<Placement>,
-    }
-
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct WireRow {
-        id: String,
-        name: String,
-        total: f64,
-        average_dps: Option<f64>,
-        recent_dps: Option<f64>,
-        healing: Option<f64>,
-        average_hps: Option<f64>,
-        recent_hps: Option<f64>,
-        physical: f64,
-        arts: f64,
-        true_damage: f64,
-        elemental: f64,
-        share: f64,
-    }
-
+) -> WireSnapshot {
     let clean = |v: f64| if v.is_finite() { v.max(0.0) } else { 0.0 };
     let clean_opt = |v: Option<f64>| v.filter(|x| x.is_finite()).map(|x| x.max(0.0));
     let has_rows = !board.is_empty();
-    let show_rates = phase == "live" && !paused && !board.is_round_ended();
+    let show_rates = phase == "live" && !board.is_round_ended();
     let group_state = if !has_rows {
         None
     } else if board.is_round_ended() {
@@ -565,7 +603,7 @@ pub fn live_snapshot_json(
             units,
         })
     });
-    let mut payload = WireSnapshot {
+    WireSnapshot {
         phase,
         detail,
         revision,
@@ -589,16 +627,7 @@ pub fn live_snapshot_json(
         },
         rows,
         board: if show_rates { valid_board } else { None },
-    };
-    let mut json = serde_json::to_string(&payload).expect("live snapshot serializes");
-    // Escaped names can exceed the reader limit even when individual labels fit.
-    if json.len() + 6 > 256 * 1024 {
-        for row in &mut payload.rows {
-            row.name.clone_from(&row.id);
-        }
-        json = serde_json::to_string(&payload).expect("compact live snapshot serializes");
     }
-    format!("live {json}")
 }
 
 /// Follows a capture file that the collector appends to and flushes line by line.
@@ -773,13 +802,47 @@ mod tests {
         }
         board.observe(entry);
         for name in ["中".repeat(342), "\\".repeat(1024)] {
-            let wire = live_snapshot_json(&board, "live", None, false, 1, |_| name.clone());
+            let mut output = LiveOutput::default();
+            let wire = output.next(&board, "live", None, |_| name.clone()).unwrap();
+            assert!(
+                output
+                    .next(&board, "live", None, |_| name.clone())
+                    .is_none()
+            );
             assert!(wire.len() < 256 * 1024);
             let json: serde_json::Value =
                 serde_json::from_str(wire.strip_prefix("live ").unwrap()).unwrap();
             assert_eq!(json["rows"][0]["name"], "char_4169_caledo");
             assert_eq!(json["total"], 100.0);
         }
+    }
+
+    #[test]
+    fn an_oversized_fallback_does_not_break_the_next_live_message() {
+        let board = Board::new(None);
+        let mut output = LiveOutput::default();
+        assert!(
+            output
+                .next(&board, "error", Some("!".repeat(256 * 1024)), str::to_owned)
+                .is_none()
+        );
+        let line = output
+            .next(&board, "error", Some("retry".into()), str::to_owned)
+            .unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(line.strip_prefix("live ").unwrap()).unwrap();
+        assert_eq!(json["revision"], 1);
+        assert_eq!(json["detail"], "retry");
+        assert!(
+            output
+                .next(&board, "error", Some("retry".into()), str::to_owned)
+                .is_none()
+        );
+        assert!(
+            output
+                .next(&board, "error", Some("changed".into()), str::to_owned)
+                .is_some()
+        );
     }
 
     #[test]
@@ -911,10 +974,13 @@ mod tests {
         board.follow(Phase::Battle, Instant::now());
         observe(&mut board, &line(2, 1.0, 100.0));
         observe(&mut board, &line(2, 6.0, 600.0));
-        let active = live_snapshot_json(&board, "live", None, false, 7, |key| key.to_owned());
+        let mut output = LiveOutput::default();
+        let active = output.next(&board, "live", None, str::to_owned).unwrap();
+        assert!(output.next(&board, "live", None, str::to_owned).is_none());
         let json: serde_json::Value =
             serde_json::from_str(active.strip_prefix("live ").unwrap()).unwrap();
         assert_eq!(json["phase"], "live");
+        assert_eq!(json["revision"], 1);
         assert_eq!(json["round"], 2);
         assert_eq!(json["groupState"], "active");
         assert_eq!(json["total"], 600.0);
@@ -924,20 +990,22 @@ mod tests {
         assert_eq!(json["rows"][0]["physical"], 600.0);
         assert_eq!(json["rows"][0]["healing"], 150.0);
 
-        let waiting = live_snapshot_json(&board, "waitingBattle", None, false, 8, |key| {
-            key.to_owned()
-        });
+        let waiting = output
+            .next(&board, "waitingBattle", None, str::to_owned)
+            .unwrap();
         let retained: serde_json::Value =
             serde_json::from_str(waiting.strip_prefix("live ").unwrap()).unwrap();
+        assert_eq!(retained["revision"], 2);
         assert_eq!(retained["groupState"], "lastObserved");
         assert_eq!(retained["total"], 600.0);
         assert!(retained["recentDps"].is_null());
         assert!(retained["rows"][0]["recentHps"].is_null());
 
-        let paused = live_snapshot_json(&board, "paused", None, true, 8, |key| key.to_owned());
+        let paused = output.next(&board, "paused", None, str::to_owned).unwrap();
         let paused_json: serde_json::Value =
             serde_json::from_str(paused.strip_prefix("live ").unwrap()).unwrap();
         assert_eq!(paused_json["phase"], "paused");
+        assert_eq!(paused_json["revision"], 3);
         assert_eq!(paused_json["total"], 600.0);
         assert!(paused_json["recentDps"].is_null());
         assert!(paused_json["recentHps"].is_null());

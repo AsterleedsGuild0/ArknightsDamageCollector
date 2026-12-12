@@ -1,13 +1,13 @@
 //! macOS UI bridge lifecycle. Does not prepare, sign, patch, or read the game client.
 use crate::{
     error::Error,
-    live::{self, Feed},
-    settings::{LayoutReport, OverlayConfig, Settings},
+    live::{self, Feed, Input},
+    settings::{LayoutReport, Settings},
 };
 use std::{
-    io::{self, BufWriter, Write},
+    io,
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, ExitStatus, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -45,36 +45,6 @@ pub struct Overlay {
     feed: Feed,
     generation: u64,
     ended: bool,
-}
-
-/// Kept under the lifecycle lock; status polling never holds a potentially blocked pipe.
-pub struct Input(BufWriter<ChildStdin>);
-
-impl Input {
-    pub fn send(&mut self, command: &str) -> io::Result<()> {
-        writeln!(self.0, "{command}")?;
-        self.0.flush()
-    }
-
-    pub fn language(&mut self, code: &str) -> io::Result<()> {
-        self.send(&format!("lang {code}"))
-    }
-
-    pub fn update(&mut self, revision: u64, config: &OverlayConfig) -> io::Result<()> {
-        #[derive(serde::Serialize)]
-        struct Update<'a> {
-            revision: u64,
-            config: &'a OverlayConfig,
-        }
-        self.0.write_all(b"update ")?;
-        serde_json::to_writer(&mut self.0, &Update { revision, config })?;
-        self.0.write_all(b"\n")?;
-        self.0.flush()
-    }
-
-    pub fn edit(&mut self, on: bool) -> io::Result<()> {
-        self.send(if on { "edit on" } else { "edit off" })
-    }
 }
 
 impl Overlay {
@@ -117,7 +87,7 @@ impl Overlay {
             .map_err(Error::start)?;
         let generation = feed.begin();
         let readers = live::Readers::start(&mut child, feed.clone(), generation, on_layout);
-        let input = Input(BufWriter::new(child.stdin.take().expect("stdin is piped")));
+        let input = Input::take(&mut child);
         Ok((
             Self {
                 child,

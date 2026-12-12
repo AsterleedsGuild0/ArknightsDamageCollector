@@ -1,8 +1,9 @@
 //! Typed presentation stream. Native reads stay in the platform collector; this module only
 //! validates and forwards presentation messages from the overlay or macOS UI bridge.
+use crate::settings::OverlayConfig;
 use serde::{Deserialize, Serialize};
-use std::io::{self, BufRead, BufReader, Read};
-use std::process::Child;
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::process::{Child, ChildStdin};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -13,6 +14,9 @@ const MAX_MESSAGE: usize = 256 * 1024;
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
+    // Assigned by the GUI. A producer's first round may repeat a prior round ID.
+    #[serde(skip_deserializing)]
+    session_id: u64,
     pub phase: String,
     pub detail: Option<String>,
     pub diagnostic: Option<String>,
@@ -196,6 +200,41 @@ pub fn read<R: BufRead>(reader: &mut R) -> io::Result<Option<Message>> {
     Ok(Some(Message::Snapshot(Box::new(value))))
 }
 
+/// Shared by the native overlay and the macOS bridge. The lifecycle lock
+/// owns the command pipe separately so a blocked write never holds the status lock.
+pub struct Input(BufWriter<ChildStdin>);
+
+impl Input {
+    pub fn take(child: &mut Child) -> Self {
+        Self(BufWriter::new(child.stdin.take().expect("stdin is piped")))
+    }
+
+    pub fn send(&mut self, command: &str) -> io::Result<()> {
+        writeln!(self.0, "{command}")?;
+        self.0.flush()
+    }
+
+    pub fn language(&mut self, code: &str) -> io::Result<()> {
+        self.send(&format!("lang {code}"))
+    }
+
+    pub fn update(&mut self, revision: u64, config: &OverlayConfig) -> io::Result<()> {
+        #[derive(serde::Serialize)]
+        struct Update<'a> {
+            revision: u64,
+            config: &'a OverlayConfig,
+        }
+        self.0.write_all(b"update ")?;
+        serde_json::to_writer(&mut self.0, &Update { revision, config })?;
+        self.0.write_all(b"\n")?;
+        self.0.flush()
+    }
+
+    pub fn edit(&mut self, on: bool) -> io::Result<()> {
+        self.send(if on { "edit on" } else { "edit off" })
+    }
+}
+
 /// One pair of pipe readers per child. Status polling never waits for pipe I/O or a
 /// worker thread, including when a descendant keeps a descriptor open.
 pub struct Readers {
@@ -294,6 +333,32 @@ struct State {
     channel: Option<Channel<Snapshot>>,
 }
 
+impl State {
+    fn notify(&mut self) {
+        self.snapshot.revision += 1;
+        if let Some(channel) = &self.channel
+            && channel.send(self.snapshot.clone()).is_err()
+        {
+            self.channel = None;
+        }
+    }
+
+    /// Keep the last measured totals (and their session ID) until a new frame arrives.
+    fn transition(&mut self, phase: &str, detail: Option<String>) {
+        self.snapshot.phase = phase.into();
+        self.snapshot.diagnostic = None;
+        self.snapshot.detail = detail;
+        self.snapshot.recent_dps = None;
+        self.snapshot.recent_hps = None;
+        self.snapshot.board = None;
+        for row in &mut self.snapshot.rows {
+            row.recent_dps = None;
+            row.recent_hps = None;
+        }
+        self.notify();
+    }
+}
+
 #[derive(Clone)]
 pub struct Feed(Arc<Mutex<State>>);
 
@@ -320,22 +385,7 @@ impl Feed {
     pub fn begin(&self) -> u64 {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         state.generation += 1;
-        state.snapshot.phase = "starting".into();
-        state.snapshot.diagnostic = None;
-        state.snapshot.detail = None;
-        state.snapshot.revision += 1;
-        state.snapshot.recent_dps = None;
-        state.snapshot.recent_hps = None;
-        state.snapshot.board = None;
-        for row in &mut state.snapshot.rows {
-            row.recent_dps = None;
-            row.recent_hps = None;
-        }
-        if let Some(channel) = &state.channel
-            && channel.send(state.snapshot.clone()).is_err()
-        {
-            state.channel = None;
-        }
+        state.transition("starting", None);
         state.generation
     }
 
@@ -345,13 +395,10 @@ impl Feed {
             return;
         }
         // Revisions belong to the GUI session, so restarting the bridge cannot move them back.
-        snapshot.revision = state.snapshot.revision + 1;
+        snapshot.revision = state.snapshot.revision;
+        snapshot.session_id = generation;
         state.snapshot = snapshot;
-        if let Some(channel) = &state.channel
-            && channel.send(state.snapshot.clone()).is_err()
-        {
-            state.channel = None;
-        }
+        state.notify();
     }
 
     pub fn stop(&self, generation: u64, failure: Option<String>) {
@@ -360,27 +407,12 @@ impl Feed {
             return;
         }
         state.generation += 1;
-        state.snapshot.phase = if failure.is_some() {
+        let phase = if failure.is_some() {
             "error"
         } else {
             "stopped"
-        }
-        .into();
-        state.snapshot.diagnostic = None;
-        state.snapshot.detail = failure;
-        state.snapshot.revision += 1;
-        state.snapshot.recent_dps = None;
-        state.snapshot.recent_hps = None;
-        state.snapshot.board = None;
-        for row in &mut state.snapshot.rows {
-            row.recent_dps = None;
-            row.recent_hps = None;
-        }
-        if let Some(channel) = &state.channel
-            && channel.send(state.snapshot.clone()).is_err()
-        {
-            state.channel = None;
-        }
+        };
+        state.transition(phase, failure);
     }
 }
 
@@ -434,6 +466,48 @@ mod tests {
         ));
         assert!(read(&mut BufReader::new(&b"layout []\n"[..])).is_err());
         assert!(read(&mut BufReader::new(&b"layout {}"[..])).is_err());
+    }
+
+    #[test]
+    fn restart_separates_producers_even_when_the_new_round_number_matches() {
+        let feed = Feed::default();
+        let first = feed.begin();
+        feed.publish(
+            first,
+            Snapshot {
+                phase: "live".into(),
+                round: Some(1),
+                game_seconds: Some(2.0),
+                total: Some(500.0),
+                ..Snapshot::default()
+            },
+        );
+        feed.stop(first, None);
+        let stopped = feed.0.lock().unwrap().snapshot.clone();
+        assert_eq!(stopped.total, Some(500.0));
+        let second = feed.begin();
+        let starting = feed.0.lock().unwrap().snapshot.clone();
+        assert_eq!(starting.phase, "starting");
+        assert_eq!(starting.revision, stopped.revision + 1);
+        assert_eq!(starting.session_id, first);
+        assert_eq!(starting.total, stopped.total);
+        feed.publish(
+            second,
+            Snapshot {
+                phase: "live".into(),
+                round: Some(1),
+                game_seconds: Some(4.0),
+                total: Some(100.0),
+                ..Snapshot::default()
+            },
+        );
+        let state = feed.0.lock().unwrap();
+        assert_eq!(state.snapshot.total, Some(100.0));
+        assert_eq!(state.snapshot.session_id, second);
+        assert_eq!(
+            serde_json::to_value(&state.snapshot).unwrap()["sessionId"],
+            second
+        );
     }
 
     #[test]

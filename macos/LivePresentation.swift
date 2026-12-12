@@ -1,6 +1,6 @@
 import Foundation
 
-struct LiveRow: Codable {
+struct LiveRow: Codable, Equatable {
     let id: String
     var name: String
     let total: Double
@@ -16,7 +16,7 @@ struct LiveRow: Codable {
     let share: Double
 }
 
-struct LivePresentation: Codable {
+struct LivePresentation: Codable, Equatable {
     var phase = "starting"
     var detail: String?
     var diagnostic: LiveDiagnostic?

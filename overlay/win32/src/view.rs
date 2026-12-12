@@ -727,11 +727,14 @@ pub fn status(
     picture
 }
 
+// Missing rates mark a break. Removing them would draw a line across an unobserved interval.
+type CurvePoints = Vec<(f64, Option<f64>)>;
+
 struct CurveEntry {
     label: String,
     color: Rgba,
     right_axis: bool,
-    points: Vec<(f64, f64)>,
+    points: CurvePoints,
 }
 
 /// A line over time per series, edge-to-edge on observed time, with single or dual DPS/HPS Y-axes.
@@ -781,8 +784,12 @@ pub fn curve(board: &Board, cfg: &Curve, scale: f32, measure: &mut impl Measure)
         } else {
             dps_start.min(hps_start)
         };
-        let has_right = hps_lines.iter().any(|(_, pts)| !pts.is_empty());
-        let has_left = dps_lines.iter().any(|(_, pts)| !pts.is_empty());
+        let has_right = hps_lines
+            .iter()
+            .any(|(_, pts)| pts.iter().any(|(_, value)| value.is_some()));
+        let has_left = dps_lines
+            .iter()
+            .any(|(_, pts)| pts.iter().any(|(_, value)| value.is_some()));
         let dual_active = has_left && has_right;
         let metric = if has_right && !has_left {
             Metric::Hps
@@ -862,7 +869,7 @@ pub fn curve(board: &Board, cfg: &Curve, scale: f32, measure: &mut impl Measure)
         entries
             .iter()
             .filter(|entry| !entry.right_axis)
-            .flat_map(|entry| entry.points.iter().map(|&(_, value)| value))
+            .flat_map(|entry| entry.points.iter().filter_map(|&(_, value)| value))
             .fold(0.0, f64::max),
     );
     let right_ceiling = if dual_active {
@@ -870,7 +877,7 @@ pub fn curve(board: &Board, cfg: &Curve, scale: f32, measure: &mut impl Measure)
             entries
                 .iter()
                 .filter(|entry| entry.right_axis)
-                .flat_map(|entry| entry.points.iter().map(|&(_, value)| value))
+                .flat_map(|entry| entry.points.iter().filter_map(|&(_, value)| value))
                 .fold(0.0, f64::max),
         )
     } else {
@@ -1015,19 +1022,22 @@ pub fn curve(board: &Board, cfg: &Curve, scale: f32, measure: &mut impl Measure)
         } else {
             left_ceiling
         };
-        let points: Vec<(i32, i32)> = entry
+        for segment in entry
             .points
-            .iter()
-            .map(|&(seconds, value)| {
-                let x = ((seconds - start) / span * f64::from(plot_width - 1))
-                    .round()
-                    .clamp(0.0, f64::from(plot_width - 1)) as i32;
-                let y =
-                    ((value / ceiling).clamp(0.0, 1.0) * f64::from(plot_height - 1)).round() as i32;
-                (plot.left + x, plot.bottom - 1 - y)
-            })
-            .collect();
-        if points.len() > 1 {
+            .split(|(_, value)| value.is_none())
+            .filter(|part| part.len() >= 2)
+        {
+            let points = segment
+                .iter()
+                .filter_map(|&(seconds, value)| {
+                    let x = ((seconds - start) / span * f64::from(plot_width - 1))
+                        .round()
+                        .clamp(0.0, f64::from(plot_width - 1)) as i32;
+                    let y = ((value? / ceiling).clamp(0.0, 1.0) * f64::from(plot_height - 1))
+                        .round() as i32;
+                    Some((plot.left + x, plot.bottom - 1 - y))
+                })
+                .collect();
             picture.ops.push(Op::Line {
                 points,
                 color: entry.color,
@@ -1187,7 +1197,7 @@ fn counters(sample: &Sample, metric: Metric) -> &Totals {
 }
 
 /// Each series' label and `(seconds, value)` points.
-type Lines = Vec<(String, Vec<(f64, f64)>)>;
+type Lines = Vec<(String, CurvePoints)>;
 
 /// The game time the plot starts at, and its series.
 fn series_for(
@@ -1223,7 +1233,7 @@ fn series_for(
                 .iter()
                 .enumerate()
                 .filter(|(_, sample)| sample.seconds >= start)
-                .filter_map(|(index, sample)| {
+                .map(|(index, sample)| {
                     let value = match metric {
                         Metric::Damage => match key {
                             Some(key) => sample.damage.get(key).copied(),
@@ -1236,7 +1246,7 @@ fn series_for(
                             metric == Metric::Hps,
                         ),
                     };
-                    value.map(|value| (sample.seconds, value.max(0.0)))
+                    (sample.seconds, value.map(|v| v.max(0.0)))
                 })
                 .collect();
             let label = key.map_or(text::total(), |key| text::operator(key));
@@ -1447,6 +1457,31 @@ mod tests {
         let rows = board.rows();
         assert!(labels.contains(&text::operator(&rows[0].key)));
         assert!(!labels.contains(&text::operator(&rows[3].key)));
+    }
+
+    #[test]
+    fn rate_charts_do_not_connect_across_a_gap_in_observations() {
+        let mut board = Board::new(None);
+        for seconds in [1.0, 2.0, 3.0, 12.0, 13.0, 14.0] {
+            board.push(Sample {
+                seconds,
+                damage: [("char_test".into(), 100.0 * seconds)].into(),
+                healing: [("char_test".into(), 50.0 * seconds)].into(),
+            });
+        }
+        for series in [Series::Total, Series::Operators] {
+            let mut cfg = Config::default().widgets.curve;
+            cfg.series = series;
+            cfg.dual_axis = true;
+            let picture = super::curve(&board, &cfg, 1.0, &mut Fixed);
+            let drawn = lines(&picture);
+            assert_eq!(drawn.len(), 4);
+            assert!(
+                drawn
+                    .iter()
+                    .all(|points| points.len() == 2 && points[1].0 - points[0].0 < 40)
+            );
+        }
     }
 
     #[test]

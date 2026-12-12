@@ -14,7 +14,8 @@ mod operators;
 mod settings;
 
 use error::Error;
-use launcher::{Input, Overlay};
+use launcher::Overlay;
+use live::Input;
 use serde::{Deserialize, Serialize};
 use settings::{Language, LayoutOrder, LayoutReport, OverlayConfig, Settings};
 use std::{

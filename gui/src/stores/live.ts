@@ -35,6 +35,7 @@ export const useLiveStore = defineStore('live', () => {
   const platform = ref('windows');
   const isMacos = computed(() => platform.value === 'macos');
   const snapshot = shallowRef<LiveSnapshot>({
+    sessionId: 0,
     phase: 'stopped',
     detail: null,
     revision: 0,
@@ -66,6 +67,13 @@ export const useLiveStore = defineStore('live', () => {
   );
   let channel: Channel<LiveSnapshot> | undefined;
   let archiveSeq = 0;
+  // A correction may lower the most recent peak. Keep only the peak state
+  // before that tick, including peaks older than the visible chart window.
+  let beforeTick: {
+    dps: number | null;
+    hps: number | null;
+    operators: Record<string, OperatorPeak>;
+  } | null = null;
 
   async function load() {
     try {
@@ -80,7 +88,6 @@ export const useLiveStore = defineStore('live', () => {
   }
 
   function updatePeaks(next: LiveSnapshot) {
-    if (next.phase !== 'live') return;
     if (next.recentDps !== null && Number.isFinite(next.recentDps)) {
       peakDps.value =
         peakDps.value === null ? next.recentDps : Math.max(peakDps.value, next.recentDps);
@@ -111,47 +118,61 @@ export const useLiveStore = defineStore('live', () => {
   }
 
   function recordTrend(prev: LiveSnapshot, next: LiveSnapshot) {
-    const changedRound = next.round !== prev.round;
+    const changedRound = next.sessionId !== prev.sessionId || next.round !== prev.round;
     const clockReset =
       prev.gameSeconds !== null && next.gameSeconds !== null && next.gameSeconds < prev.gameSeconds;
-    if (changedRound || clockReset) {
-      if (prev.round !== null && prev.rows.length > 0) {
-        const entry: LiveRoundRecord = {
-          id: ++archiveSeq,
-          round: prev.round,
-          snapshot: prev.groupState === 'active' ? { ...prev, groupState: 'lastObserved' } : prev,
-          trend: trend.value,
-          peakDps: peakDps.value,
-          peakHps: peakHps.value,
-          operatorPeaks: operatorPeaks.value,
-        };
-        const nextHistory = [entry, ...history.value];
-        history.value =
-          nextHistory.length > MAX_HISTORY_ROUNDS
-            ? nextHistory.slice(0, MAX_HISTORY_ROUNDS)
-            : nextHistory;
-      }
-      trend.value = [];
-      peakDps.value = null;
-      peakHps.value = null;
-      operatorPeaks.value = {};
-    } else if (next.rows.length === 0) {
-      trend.value = [];
-      peakDps.value = null;
-      peakHps.value = null;
-      operatorPeaks.value = {};
+    const boundary = changedRound || clockReset;
+    if (boundary && prev.round !== null && prev.rows.length > 0) {
+      const entry: LiveRoundRecord = {
+        id: ++archiveSeq,
+        round: prev.round,
+        snapshot: prev.groupState === 'active' ? { ...prev, groupState: 'lastObserved' } : prev,
+        trend: trend.value,
+        peakDps: peakDps.value,
+        peakHps: peakHps.value,
+        operatorPeaks: operatorPeaks.value,
+      };
+      history.value = [entry, ...history.value].slice(0, MAX_HISTORY_ROUNDS);
     }
-    updatePeaks(next);
-    if (next.phase !== 'live' || next.gameSeconds === null) return;
+    if (boundary || next.rows.length === 0) {
+      trend.value = [];
+      peakDps.value = null;
+      peakHps.value = null;
+      operatorPeaks.value = {};
+      beforeTick = null;
+    }
+    if (next.phase !== 'live' || next.rows.length === 0) return;
+    if (next.gameSeconds === null) {
+      updatePeaks(next);
+      return;
+    }
     const seconds = next.gameSeconds;
     const current = trend.value;
-    if (current.length > 0 && current[current.length - 1].seconds === seconds) return;
+    const last = current.at(-1);
+    if (last?.seconds === seconds && beforeTick) {
+      if (
+        last.recentDps === next.recentDps &&
+        last.recentHps === next.recentHps &&
+        Object.keys(last.operators).length === next.rows.length &&
+        next.rows.every((row) => {
+          const old = last.operators[row.id];
+          return old && old.dps === row.recentDps && old.hps === row.recentHps;
+        })
+      )
+        return;
+      peakDps.value = beforeTick.dps;
+      peakHps.value = beforeTick.hps;
+      operatorPeaks.value = beforeTick.operators;
+    } else {
+      beforeTick = { dps: peakDps.value, hps: peakHps.value, operators: operatorPeaks.value };
+    }
+    updatePeaks(next);
     const operators: Record<string, { dps: number | null; hps: number | null }> = {};
     for (const row of next.rows) {
       operators[row.id] = { dps: row.recentDps, hps: row.recentHps };
     }
     const updated = [
-      ...current.filter((point) => point.seconds >= seconds - 60),
+      ...current.filter((point) => point.seconds >= seconds - 60 && point.seconds < seconds),
       { seconds, recentDps: next.recentDps, recentHps: next.recentHps, operators },
     ];
     trend.value = updated.length > 130 ? updated.slice(updated.length - 130) : updated;

@@ -155,6 +155,7 @@ export interface LiveRow {
 }
 
 export interface LiveSnapshot {
+  sessionId: number;
   phase: LivePhase;
   detail: string | null;
   diagnostic?: string | null;

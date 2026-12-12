@@ -49,6 +49,84 @@ test('composition selection wins over the new tab default after the Vue update',
   }
 });
 
+test('a corrected live tick replaces the same chart point and its peaks without changing history', async () => {
+  platform = 'windows';
+  setActivePinia(createPinia());
+  const live = useLiveStore();
+  await live.load();
+  await live.connect();
+  const tick = (revision, gameSeconds, dps, hps, round = 1) =>
+    deliver({
+      ...live.snapshot,
+      revision,
+      phase: 'live',
+      round,
+      groupState: 'active',
+      gameSeconds,
+      recentDps: dps,
+      recentHps: hps,
+      rows: [{ id: 'char_test', recentDps: dps, recentHps: hps }],
+    });
+  tick(1, 1, 30, 5);
+  tick(2, 2, 90, 10);
+  tick(3, 2, 20, 15);
+  expect(live.trend.map((p) => [p.seconds, p.recentDps, p.recentHps])).toEqual([
+    [1, 30, 5],
+    [2, 20, 15],
+  ]);
+  expect(live.trend[1].operators.char_test).toEqual({ dps: 20, hps: 15 });
+  expect([live.peakDps, live.peakHps]).toEqual([30, 15]);
+  expect(live.operatorPeaks.char_test).toEqual({ dps: 30, hps: 15 });
+  tick(4, 2, 20, 15);
+  tick(5, 3, 8, 2);
+  tick(6, 3, 1, 1, 2);
+  expect(live.history[0].trend).toHaveLength(3);
+  expect(live.history[0].operatorPeaks.char_test).toEqual({ dps: 30, hps: 15 });
+  expect(live.operatorPeaks.char_test).toEqual({ dps: 1, hps: 1 });
+  tick(7, 4, 45, 25, 2);
+  tick(8, 65, 85, 35, 2);
+  tick(9, 65, 10, 2, 2);
+  tick(8, 65, 85, 35, 2);
+  expect(live.trend).toHaveLength(1);
+  expect(live.trend[0].recentDps).toBe(10);
+  expect([live.peakDps, live.peakHps]).toEqual([45, 25]);
+  expect(live.operatorPeaks.char_test).toEqual({ dps: 45, hps: 25 });
+});
+
+test('a restarted producer can reuse round 1 without inheriting the old trend or peaks', async () => {
+  platform = 'macos';
+  setActivePinia(createPinia());
+  const live = useLiveStore();
+  await live.load();
+  await live.connect();
+  const previous = {
+    ...live.snapshot,
+    phase: 'live',
+    sessionId: 1,
+    round: 1,
+    revision: 1,
+    gameSeconds: 2,
+    recentDps: 500,
+    rows: [{ id: 'char_test', recentDps: 500, recentHps: 20 }],
+  };
+  deliver(previous);
+  deliver({ ...previous, phase: 'starting', revision: 2, recentDps: null });
+  expect(live.history).toHaveLength(0);
+  deliver({
+    ...previous,
+    sessionId: 3,
+    revision: 3,
+    gameSeconds: 4,
+    recentDps: 10,
+    rows: [{ id: 'char_test', recentDps: 10, recentHps: null }],
+  });
+  expect(live.history).toHaveLength(1);
+  expect(live.history[0].peakDps).toBe(500);
+  expect(live.peakDps).toBe(10);
+  expect(live.trend).toHaveLength(1);
+  expect(live.operatorPeaks.char_test).toEqual({ dps: 10, hps: null });
+});
+
 for (const os of ['windows', 'linux', 'macos']) {
   test(
     os +
