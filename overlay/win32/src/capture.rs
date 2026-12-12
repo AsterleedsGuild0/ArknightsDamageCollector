@@ -169,8 +169,8 @@ pub struct Board {
     suspended: bool,
     /// After Loading, these totals stay historical until a fresh reading.
     retained: bool,
-    /// When the last battle ended, while its damage is still shown.
-    ended: Option<Instant>,
+    /// Preparation only closes or expires the group that was on screen when it began.
+    preparation_started: Option<Instant>,
     /// Where the operators stood in the round's newest line.
     placement: Option<Placement>,
 }
@@ -190,7 +190,7 @@ impl Board {
             phase: None,
             suspended: false,
             retained: false,
-            ended: None,
+            preparation_started: None,
             placement: None,
         }
     }
@@ -235,15 +235,23 @@ impl Board {
             return;
         }
         let round = (entry.capture_id, entry.stream_id, entry.round_marker);
-        if self.round.as_ref() != Some(&round) {
+        let new_group = self.round.as_ref() != Some(&round);
+        if new_group {
             // Markers can repeat across separate streams. Keep the dashboard
             // identity distinct without changing the JSONL marker.
             self.display_round = entry.round_marker.max(self.display_round.saturating_add(1));
             self.round = Some(round);
             self.samples.clear();
+            // A new group's first row can precede its Capturing status.
+            // Keep live figures suspended until that status arrives, but
+            // never carry the previous group's retention or deadline over.
             self.closed = false;
+            self.preparation_started = None;
         } else if self.closed {
             return;
+        }
+        if new_group || !self.suspended {
+            self.retained = false;
         }
         let (mut damage, mut healing) = (Totals::new(), Totals::new());
         let mut breakdown = BTreeMap::new();
@@ -254,9 +262,6 @@ impl Board {
             );
             healing.insert(key.clone(), c.healing);
             breakdown.insert(key, c);
-        }
-        if !self.suspended {
-            self.retained = false;
         }
         self.latest_breakdown = breakdown;
         self.round_ended = entry.ended;
@@ -322,19 +327,22 @@ impl Board {
             && self.phase != Some(Phase::Preparation)
     }
 
-    /// Follows the collector's phase: a battle starting clears the last battle's damage, and a
-    /// battle ending starts the time its damage stays.
+    /// Only the group present at the transition into preparation should
+    /// disappear when the next battle starts. Repeated statuses do not reset its timer.
     fn follow(&mut self, phase: Phase, now: Instant) {
-        match (self.phase.replace(phase), phase) {
-            (Some(Phase::Preparation), Phase::Battle) => self.close(),
-            (Some(Phase::Battle), Phase::Preparation) => self.ended = Some(now),
+        if self.phase.replace(phase) == Some(phase) {
+            return;
+        }
+        match phase {
+            Phase::Preparation if !self.is_empty() => self.preparation_started = Some(now),
+            Phase::Battle if self.preparation_started.is_some() => self.close(),
             _ => {}
         }
     }
 
     /// Clears the last battle's damage once its time is up; returns whether it did.
     pub fn expire(&mut self, now: Instant) -> bool {
-        match (self.ended, self.keep) {
+        match (self.preparation_started, self.keep) {
             (Some(ended), Some(keep)) if now >= ended + keep => {
                 self.close();
                 true
@@ -350,7 +358,7 @@ impl Board {
         self.carried_forward = false;
         self.observed_at_ms = None;
         self.closed = true;
-        self.ended = None;
+        self.preparation_started = None;
         self.placement = None;
     }
 
@@ -1113,6 +1121,102 @@ mod tests {
         );
         assert_eq!(next.group_state, Some("active"));
         assert_eq!((next.round, next.total), (Some(2), Some(9.0)));
+    }
+
+    // The collector flushes the row before reporting Capturing. A poll can
+    // therefore see that row just after checking stderr and before the status.
+    fn check_first_row(statuses: &[&str], row_first: bool) {
+        let now = Instant::now();
+        let mut board = Board::new(None);
+        let mut output = LiveOutput::default();
+        board.follow_status(CAPTURING, now);
+        observe(&mut board, &line(1, 6.0, 600.0));
+        for status in statuses {
+            board.follow_status(status, now);
+        }
+        let last_status = statuses.last().unwrap();
+        let waiting = board.live_phase(last_status, true);
+        let before = live_snapshot(&board, waiting, None, 1, str::to_owned);
+        assert_eq!(
+            (before.group_state, before.total),
+            (Some("lastObserved"), Some(600.0))
+        );
+
+        let mut first: serde_json::Value = serde_json::from_str(&line(2, 1.0, 9.0)).unwrap();
+        first["board"] = serde_json::json!({
+            "level": "stage", "width": 1, "height": 1,
+            "units": [{"key": "char_4169_caledo", "col": 0, "row": 0, "height": 0}]
+        });
+        if row_first {
+            observe(&mut board, &first.to_string());
+            output.next(&board, waiting, None, str::to_owned).unwrap();
+            assert!(board.placement().is_none());
+            board.follow_status(CAPTURING, now);
+        } else {
+            board.follow_status(CAPTURING, now);
+            observe(&mut board, &first.to_string());
+        }
+        let phase = board.live_phase(CAPTURING, true);
+        output.next(&board, phase, None, str::to_owned).unwrap();
+        let state = output.last.as_ref().unwrap();
+        assert_eq!(
+            (state.phase, state.group_state, state.round, state.total),
+            ("live", Some("active"), Some(2), Some(9.0))
+        );
+        assert_eq!(state.board.as_ref().unwrap().units.len(), 1);
+
+        observe(&mut board, &line(2, 2.0, 11.0));
+        assert_eq!(
+            (board.round_marker(), board.total_damage()),
+            (Some(2), 11.0)
+        );
+    }
+
+    #[test]
+    fn first_row_after_loading_survives_either_status_order() {
+        let loading = "Waiting for a battle with operator counters.";
+        for row_first in [false, true] {
+            check_first_row(&[loading, WAITING_COUNTERS], row_first);
+        }
+    }
+
+    #[test]
+    fn first_row_after_preparation_survives_either_status_order() {
+        for row_first in [false, true] {
+            check_first_row(&[PREPARING], row_first);
+        }
+    }
+
+    #[test]
+    fn preparation_closes_same_group_corrections_even_if_the_first_status_was_late() {
+        let now = Instant::now();
+        let mut board = Board::new(None);
+        observe(&mut board, &line(1, 6.0, 600.0));
+        board.follow_status(PREPARING, now);
+        observe(&mut board, &line(1, 6.0, 601.0));
+        assert_eq!(board.total_damage(), 601.0);
+        board.follow_status(CAPTURING, now);
+        assert!(board.is_empty());
+        observe(&mut board, &line(1, 6.0, 602.0));
+        assert!(board.is_empty());
+    }
+
+    #[test]
+    fn previous_deadline_cannot_expire_an_early_first_row_from_another_stream() {
+        let now = Instant::now();
+        let keep = Duration::from_secs(1);
+        let mut board = Board::new(Some(keep));
+        board.follow_status(CAPTURING, now);
+        observe(&mut board, &line(1, 6.0, 600.0));
+        board.follow_status(PREPARING, now);
+        // A new stream can reuse the old marker.
+        observe(
+            &mut board,
+            &line(1, 1.0, 9.0).replace(r#""stream_id":1"#, r#""stream_id":2"#),
+        );
+        assert!(!board.expire(now + keep));
+        board.follow_status(CAPTURING, now + keep);
+        assert_eq!((board.round_marker(), board.total_damage()), (Some(2), 9.0));
     }
 
     #[test]
