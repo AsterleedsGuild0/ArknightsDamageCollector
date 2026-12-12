@@ -173,7 +173,12 @@ export const useLiveStore = defineStore('live', () => {
     // A poll can deliver several new samples at once. Even when the last one has
     // rates again, never draw a line across the missing interval or a display pause.
     const lastPoint = trend.value.at(-1);
-    if (lastPoint && (next.rateSegment !== plottedSegment || seconds - lastPoint.seconds > 3)) {
+    if (
+      lastPoint &&
+      (prev.phase !== 'live' ||
+        next.rateSegment !== plottedSegment ||
+        seconds - lastPoint.seconds > 3)
+    ) {
       trend.value = [];
       beforeTick = null;
     }

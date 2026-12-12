@@ -128,6 +128,8 @@ final class NativeOverlay {
             }.reversed()
             var value = LivePresentation(phase: "live", gameSeconds: Double(step), round: 1)
             value.rows = Array(rows)
+            value.recentDps = rows.compactMap(\.recentDps).reduce(0, +)
+            value.recentHps = rows.compactMap(\.recentHps).reduce(0, +)
             preview.observe(value, now: 0)
         }
     }

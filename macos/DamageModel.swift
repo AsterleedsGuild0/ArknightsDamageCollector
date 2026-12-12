@@ -67,6 +67,13 @@ struct DamageRound {
     var last: Sample
     var completed: Bool
     var countersCarriedForward = false
+
+    // A carried settlement has no measurement at the reported endpoint.
+    func average(_ total: Double?) -> Double? {
+        guard !countersCarriedForward, let seconds = last.game_seconds, seconds > 0,
+              let total = total else { return nil }
+        return total / seconds
+    }
 }
 
 // Game-time DPS: cumulative damage / seconds since the battle clock began.
@@ -160,7 +167,10 @@ final class DamageHistory {
             value.operators = last.last.operators
         }
         if let pending = pending, sample.ended == 1 {
-            // Settlement is authoritative, including corrections to a lower value.
+            // The game clock may continue while other players finish. Keep the
+            // local endpoint unless the counters change or replace a carried value.
+            if pending.last.ended == 1 && !pending.countersCarriedForward &&
+                pending.last.operators == value.operators { return false }
             completed[completed.count - 1] = DamageRound(number: pending.number, last: value,
                 completed: true, countersCarriedForward: carried)
             return true
@@ -215,9 +225,9 @@ final class DamageHistory {
         rateSegment += 1
         recent.removeAll()
     }
-    func averageDPS(for id: String) -> Double {
-        guard let s = display?.last, let damage = s.operators?[id], let seconds = s.game_seconds, seconds > 0 else { return 0 }
-        return damage.total / seconds
+    func averageDPS(for id: String) -> Double? {
+        guard let round = display else { return nil }
+        return round.average(round.last.operators?[id]?.total)
     }
     func recentDPS(for id: String? = nil) -> Double? {
         guard current != nil, let first = recent.first, let last = recent.last,
@@ -235,16 +245,19 @@ final class DamageHistory {
         return (end - start) / (t1 - t0)
     }
 
-    func averageHPS(for id: String) -> Double? {
-        guard let sample = display?.last, let healing = sample.operators?[id]?.healing,
-              let seconds = sample.game_seconds, seconds > 0 else { return nil }
-        return healing / seconds
-    }
-
     func recentHPS(for id: String? = nil) -> Double? {
-        guard current != nil, let first = recent.first, let last = recent.last,
-              let t0 = first.game_seconds, let t1 = last.game_seconds, t1 - t0 >= 1,
-              let startRows = first.operators, let endRows = last.operators else { return nil }
+        guard current != nil, let last = recent.last, let endRows = last.operators,
+              let t1 = last.game_seconds else { return nil }
+        // Legacy samples can lose healing alone. Use only the continuous suffix
+        // for this metric, keeping damage and other operators' histories intact.
+        let missing = recent.lastIndex { sample in
+            guard let rows = sample.operators else { return true }
+            if let id = id { return rows[id].map { $0.healing == nil } ?? false }
+            return rows.values.contains { $0.healing == nil }
+        }
+        let startIndex = missing.map { $0 + 1 } ?? 0
+        guard startIndex < recent.count, let t0 = recent[startIndex].game_seconds,
+              t1 - t0 >= 1, let startRows = recent[startIndex].operators else { return nil }
         if let id = id {
             guard let start = startRows[id]?.healing, let end = endRows[id]?.healing, end >= start else { return nil }
             return (end - start) / (t1 - t0)

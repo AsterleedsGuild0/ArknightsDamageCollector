@@ -76,6 +76,7 @@ do {
     let history = OverlayHistory()
     var snapshot = LivePresentation(phase: "live", gameSeconds: 1, round: 1)
     snapshot.rows = [row("char_guard", damage: 200, healing: 0, rate: 10), row("char_medic", damage: 10, healing: 100, rate: 20)]
+    snapshot.recentDps = 30; snapshot.recentHps = 15
     history.observe(snapshot, now: 1)
     snapshot.gameSeconds = 2; history.observe(snapshot, now: 2)
     let (_, healing) = history.series(metric: "hps", total: false, window: 60)
@@ -83,8 +84,9 @@ do {
     let (start, damage) = history.series(metric: "damage", total: false, window: 60, limit: 1)
     try expect(start == 1 && damage.count == 1 && damage[0].id == "char_guard", "Curves start at the first observation and select top counters")
     let (_, total) = history.series(metric: "hps", total: true, window: 60)
-    try expect(total[0].points.last?.1 == 15, "Total HPS sums known operator rates rather than cumulative healing")
+    try expect(total[0].points.last?.1 == 15, "Total HPS follows the measured team rate")
     snapshot.gameSeconds = 3; snapshot.rows[0] = row("char_guard", damage: 250, healing: 0, rate: nil)
+    snapshot.recentDps = nil; snapshot.recentHps = nil
     history.observe(snapshot, now: 3)
     try expect(history.series(metric: "dps", total: true, window: 60).1[0].points.last?.1 == nil,
                "Unknown rates break a curve instead of becoming zero")
@@ -137,6 +139,25 @@ do {
     try expect(baseline.recentDPS(for: "char_guard") == 200 && baseline.recentHPS() == 200,
                "Rates become available when the observed span reaches one second")
 
+    // One operator has a gap while the other keeps healing. Their independent
+    // baselines differ, so summing their per-operator rates is not a team rate.
+    let mixedRates = DamageHistory()
+    for (i, heals) in [(100.0, 100.0), (nil, 150.0), (150.0, 300.0), (200.0, 300.0)].enumerated() {
+        mixedRates.observe(Sample(status: "live", battle_token: "mixed", frame: i * 30,
+            game_seconds: Double(i), ended: 0, operators: [
+                "char_a": Damage(physical: 0, arts: 0, true_damage: 0, elemental: 0, healing: heals.0),
+                "char_b": Damage(physical: 0, arts: 0, true_damage: 0, elemental: 0, healing: heals.1)
+            ], observed_epoch: Double(i)))
+    }
+    let mixedHistory = OverlayHistory()
+    let liveNames = LiveNames(resources: Bundle.main.bundleURL, tableURL: nil, language: "en")
+    let mixedValue = livePresentation(history: mixedRates, phase: "live", detail: nil,
+                                      revision: 1, observedAt: nil, names: liveNames)
+    mixedHistory.observe(mixedValue, now: 4)
+    try expect(mixedValue.recentHps == 50 &&
+               mixedHistory.series(metric: "hps", total: true, window: 60).1[0].points.last?.1 == 50,
+               "Chart and dashboard must use the same measured team HPS interval")
+
     let gameHistory = DamageHistory()
     for (seconds, damage) in [(0.0, 1.0), (2.0, 101.0), (4.0, 401.0), (5.5, 551.0)] {
         _ = gameHistory.observe(Sample(status: "live", battle_token: "fixture", frame: Int(seconds * 30),
@@ -159,6 +180,8 @@ do {
     interruption.observe(partial, now: 2)
     try expect(interruption.points.isEmpty && interruption.latest.rows[0].recentDps == nil,
                "A missing table cannot resurrect the previous rate")
+    try expect(interruption.visible(keepSeconds: 1, now: 8),
+               "An active battle waiting for counters does not start the previous-result timer")
     partial.phase = "live"; partial.gameSeconds = 4
     partial.rows = [row("char_guard", damage: 80, healing: 20, rate: 25)]
     interruption.observe(partial, now: 4)
@@ -198,6 +221,7 @@ do {
     let lowRateHistory = OverlayHistory()
     var lowSnap = LivePresentation(phase: "live", gameSeconds: 1, round: 1)
     lowSnap.rows = [row("char_guard", damage: 4.5, healing: 0, rate: 4.5)]
+    lowSnap.recentDps = 4.5
     lowRateHistory.observe(lowSnap, now: 1)
     lowSnap.gameSeconds = 2; lowRateHistory.observe(lowSnap, now: 2)
     let lowCurveText = overlayCurve(lowRateHistory, widget: config.widget("curve"), chinese: false).operations.compactMap { op -> String? in
@@ -287,6 +311,7 @@ do {
     var shortSnap = LivePresentation(phase: "live", gameSeconds: 1, round: 1)
     shortSnap.rows = [row("char_guard", damage: 1000, healing: 0, rate: 500),
                       row("char_medic", damage: 50, healing: 400, rate: 200)]
+    shortSnap.recentDps = 700; shortSnap.recentHps = 350
     shortHistory.observe(shortSnap, now: 1)
     shortSnap.gameSeconds = 20; shortHistory.observe(shortSnap, now: 20)
     var shortCurveValues = config.widget("curve").values

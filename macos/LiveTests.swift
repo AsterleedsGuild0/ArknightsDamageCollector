@@ -32,6 +32,8 @@ func runLiveTests() throws {
     let ending = DamageHistory()
     ending.observe(sample(10, 1, 100, ended: 1)); ending.observe(sample(10, 1, 100, ended: 1))
     try expect(ending.completed.count == 1, "Repeated settlement is one round")
+    try expect(!ending.observe(sample(11, 1.1, 100, ended: 1)) && ending.display?.last.game_seconds == 1,
+               "An advancing spectator clock cannot dilute a completed local result")
     ending.observe(sample(11, 1.1, 110, ended: 1))
     try expect(ending.completed.count == 1 && ending.display?.last.operators?["char_example"]?.total == 110, "Settlement correction updates the same round")
     ending.observe(sample(12, 1.2, 110))
@@ -39,6 +41,10 @@ func runLiveTests() throws {
     let carried = DamageHistory()
     carried.observe(sample(10, 1, 100)); carried.observe(sample(11, 1.1, -1, ended: 1))
     try expect(carried.display?.last.ended == 1 && carried.display?.countersCarriedForward == true && carried.display?.last.operators?["char_example"]?.total == 100, "Empty settlement carries the last counters")
+    try expect(carried.averageDPS(for: "char_example") == nil,
+               "The fallback table cannot divide a carried counter by settlement time")
+    try expect(carried.observe(sample(11, 1.1, 100, ended: 1)) && carried.display?.countersCarriedForward == false,
+               "A measured settlement replaces equal carried counters")
     carried.observe(sample(12, 1.2, 120, ended: 1))
     try expect(carried.completed.count == 1 && carried.display?.countersCarriedForward == false && carried.display?.last.operators?["char_example"]?.total == 120, "Real settlement corrects carried counters")
     carried.observe(sample(13, 1.3, -1, ended: 1))
@@ -132,6 +138,19 @@ func runLiveTests() throws {
     try expect(pause.current?.number == 1 && pause.recentDPS(for: "char_example") == nil, "Resume does not fabricate DPS over an unobserved interval")
     pause.observe(sample(110, 11, 1100))
     try expect(pause.recentDPS(for: "char_example") == 100, "Recent DPS resumes after two observations")
+    let partial = DamageHistory()
+    for second in 1...4 {
+        var row = sample(second, Double(second), Double(second * 100))
+        row.operators?["char_example"]?.healing = second == 2 ? nil : Double(second * 20)
+        partial.observe(row)
+        if second == 3 {
+            try expect(partial.recentHPS() == nil && partial.recentHPS(for: "char_example") == nil &&
+                       partial.recentDPS() == 100,
+                       "HPS cannot cross a missing healing counter, even when damage is continuous")
+        }
+    }
+    try expect(partial.recentHPS() == 20 && partial.recentHPS(for: "char_example") == 20,
+               "One measured second after a missing healing value restores HPS")
     let multiple = DamageHistory()
     var mixed = sample(1, 1, 100)
     mixed.operators?["char_second"] = Damage(physical: 0, arts: 80, true_damage: 30, elemental: 20)

@@ -99,20 +99,19 @@ func livePresentation(history: DamageHistory, phase: String, detail: String?, di
     value.gameSeconds = seconds
     if phase == "live", let board = round.last.board, board.valid { value.board = board }
     value.total = total
-    let measured = !round.countersCarriedForward && seconds > 0
-    value.averageDps = measured ? total / seconds : nil
+    value.averageDps = round.average(total)
     value.recentDps = phase == "live" ? history.recentDPS() : nil
     value.totalHealing = totalHealing(operators)
-    value.averageHps = measured ? value.totalHealing.map { $0 / seconds } : nil
+    value.averageHps = round.average(value.totalHealing)
     value.recentHps = phase == "live" ? history.recentHPS() : nil
     value.groupState = round.last.ended == 1
         ? (round.countersCarriedForward ? "carriedForward" : "ended")
         : (history.current == nil ? "lastObserved" : "active")
     value.rows = operators.map { id, damage in
         LiveRow(id: id, name: names.name(id), total: damage.total,
-                averageDps: measured ? damage.total / seconds : nil,
+                averageDps: round.average(damage.total),
                 recentDps: phase == "live" ? history.recentDPS(for: id) : nil,
-                healing: damage.healing, averageHps: measured ? history.averageHPS(for: id) : nil,
+                healing: damage.healing, averageHps: round.average(damage.healing),
                 recentHps: phase == "live" ? history.recentHPS(for: id) : nil,
                 physical: damage.physical, arts: damage.arts, trueDamage: damage.true_damage,
                 elemental: damage.elemental, share: total > 0 ? damage.total / total : 0)

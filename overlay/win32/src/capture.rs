@@ -59,6 +59,57 @@ struct Counters {
     healing: f64,
 }
 
+impl Counters {
+    fn damage(self) -> f64 {
+        self.physical + self.arts + self.true_damage + self.elemental
+    }
+}
+
+impl Entry {
+    // Validate the whole cumulative table before it changes the board's high-water marks.
+    // Dropping a bad row only on the GUI wire would make totals and shares disagree.
+    fn valid_counters(&self) -> bool {
+        if !(1..=128).contains(&self.operators.len())
+            || self.game_seconds < 0.0
+            || !self.game_seconds.is_finite()
+            || self.counters_carried_forward && !self.ended
+        {
+            return false;
+        }
+        let (mut damage, mut healing) = (0.0, 0.0);
+        for (key, c) in &self.operators {
+            if !key.starts_with("char_")
+                || key.len() > 256
+                || [c.physical, c.arts, c.true_damage, c.elemental, c.healing]
+                    .into_iter()
+                    .any(|n| n < 0.0)
+            {
+                return false;
+            }
+            damage += c.damage();
+            healing += c.healing;
+        }
+        damage.is_finite() && healing.is_finite()
+    }
+}
+
+impl Placement {
+    fn valid(&self) -> bool {
+        !self.level.is_empty()
+            && self.level.len() <= 256
+            && (1..=256).contains(&self.width)
+            && (1..=256).contains(&self.height)
+            && self.units.len() <= 128
+            && self.units.iter().all(|unit| {
+                unit.key.starts_with("char_")
+                    && unit.key.len() <= 110
+                    && unit.col < self.width
+                    && unit.row < self.height
+                    && unit.height <= 1
+            })
+    }
+}
+
 pub struct Row {
     /// The operator's key, such as `char_143_ghost`.
     pub key: String,
@@ -148,10 +199,6 @@ impl Event {
     fn local_round(self) -> Option<(u64, u64)> {
         (self.round_marker != 0).then_some((self.stream_id, self.round_marker))
     }
-
-    fn gap(self) -> bool {
-        self.round_marker == 0 || self.phase == Phase::Starting
-    }
 }
 
 #[derive(Clone)]
@@ -176,8 +223,8 @@ pub struct Board {
     round: Option<(u64, u64)>,
     latest: Option<(Event, Instant)>,
     last_record: Position,
-    /// Hide rates while a known interruption is still ahead of the file tail.
-    last_gap: Position,
+    /// Minimum file position required for live rates and active status.
+    fresh_from: Position,
     samples: VecDeque<Sample>,
     placement: Option<Placement>,
     keep: Option<Duration>,
@@ -196,7 +243,7 @@ impl Board {
             round: None,
             latest: None,
             last_record: (0, 0),
-            last_gap: (0, 0),
+            fresh_from: (0, 0),
             samples: VecDeque::new(),
             placement: None,
             keep,
@@ -250,14 +297,13 @@ impl Board {
             || entry.sequence == 0
             || position <= self.last_record
             || self.round.is_some_and(|current| round < current)
+            || !entry.valid_counters()
         {
             return;
         }
         // A snapshot is itself evidence of a local frame, even before its stderr event arrives.
         let phase = if entry.ended {
             Phase::Settling
-        } else if entry.operators.is_empty() {
-            Phase::Starting
         } else {
             Phase::Capturing
         };
@@ -293,14 +339,12 @@ impl Board {
             .map(|t| t.as_millis() as f64);
         self.latest_breakdown = entry.operators;
         for (key, c) in &self.latest_breakdown {
-            damage.insert(
-                key.clone(),
-                c.physical + c.arts + c.true_damage + c.elemental,
-            );
+            damage.insert(key.clone(), c.damage());
             healing.insert(key.clone(), c.healing);
         }
-        self.placement = entry.board.filter(|_| {
+        self.placement = entry.board.filter(|board| {
             phase == Phase::Capturing
+                && board.valid()
                 && self.latest_event().is_some_and(|event| {
                     event.phase == Phase::Capturing && event.position() == position
                 })
@@ -357,12 +401,13 @@ impl Board {
             }
         }
 
-        if event.gap() {
-            self.last_gap = self.last_gap.max(position);
-        }
-
         let active =
             event.round_marker != 0 && matches!(event.phase, Phase::Starting | Phase::Capturing);
+        // Capturing is also emitted on a change of attribution within the same round.
+        // Until that row arrives, the totals belong to the previous observation.
+        if event.round_marker == 0 || active {
+            self.fresh_from = self.fresh_from.max(position);
+        }
         if let Some((latest, received)) = self.latest
             && position <= latest.position()
         {
@@ -455,7 +500,7 @@ impl Board {
         self.latest_event().is_some_and(|e| {
             e.phase == Phase::Capturing && e.local_round() == self.round && e.round_marker != 0
         }) && !self.ended
-            && self.last_record >= self.last_gap
+            && self.last_record >= self.fresh_from
     }
 
     pub fn live_phase(&self, has_game: bool) -> &'static str {
@@ -520,7 +565,7 @@ impl Board {
     }
 
     fn recent_rate(&self, key: Option<&str>, healing: bool) -> Option<f64> {
-        if self.frozen || self.last_record < self.last_gap {
+        if self.frozen || self.last_record < self.fresh_from {
             return None;
         }
         let at = self.samples.len().checked_sub(1)?;
@@ -713,8 +758,6 @@ fn live_snapshot(
     let rows: Vec<WireRow> = board
         .rows()
         .into_iter()
-        .filter(|row| row.key.starts_with("char_") && row.key.len() <= 256)
-        .take(128)
         .map(|row| {
             let mut name = operator_name(&row.key);
             if name.is_empty() || name.len() > 1024 || name.chars().any(char::is_control) {
@@ -745,34 +788,6 @@ fn live_snapshot(
             }
         })
         .collect();
-    let valid_board = board.placement().and_then(|placement| {
-        if placement.level.is_empty()
-            || placement.level.len() > 256
-            || !(1..=256).contains(&placement.width)
-            || !(1..=256).contains(&placement.height)
-        {
-            return None;
-        }
-        let units: Vec<UnitTile> = placement
-            .units
-            .iter()
-            .filter(|unit| {
-                unit.key.starts_with("char_")
-                    && unit.key.len() <= 110
-                    && unit.col < placement.width
-                    && unit.row < placement.height
-                    && unit.height <= 1
-            })
-            .take(128)
-            .cloned()
-            .collect();
-        Some(Placement {
-            level: placement.level.clone(),
-            width: placement.width,
-            height: placement.height,
-            units,
-        })
-    });
     WireSnapshot {
         phase,
         detail,
@@ -798,7 +813,11 @@ fn live_snapshot(
             clean_opt(board.recent_hps())
         },
         rows,
-        board: if show_rates { valid_board } else { None },
+        board: if show_rates {
+            board.placement().cloned()
+        } else {
+            None
+        },
     }
 }
 
@@ -1009,6 +1028,42 @@ mod tests {
         }
         board.observe(serde_json::from_value(value).unwrap(), Instant::now());
         assert_eq!(totals(&board), [100.0]);
+    }
+
+    #[test]
+    fn invalid_v3_counters_never_split_the_total_from_the_rows() {
+        let now = Instant::now();
+        let mut board = Board::new(None);
+        observe(&mut board, live(1, 1), 1.0, 100.0, now);
+        for invalid in ["key", "time", "negative", "overflow", "carried", "missing"] {
+            let mut row = frame(live(2, 1), 2.0, 200.0);
+            match invalid {
+                "key" => row["operators"]["other"] = row["operators"][KEY].clone(),
+                "time" => row["game_seconds"] = (-1.0).into(),
+                "negative" => row["operators"][KEY]["healing"] = (-1.0).into(),
+                "overflow" => {
+                    row["operators"][KEY]["physical"] = 1e308.into();
+                    row["operators"][KEY]["arts"] = 1e308.into();
+                }
+                "carried" => row["counters_carried_forward"] = true.into(),
+                _ => row["operators"] = serde_json::json!({}),
+            }
+            board.observe(serde_json::from_value(row).unwrap(), now);
+            assert_eq!(snapshot(&board).total, Some(100.0), "{invalid}");
+        }
+        observe(&mut board, live(3, 1), 3.0, 300.0, now);
+        assert_eq!(snapshot(&board).total, Some(300.0));
+        assert_eq!(board.recent_dps(), None);
+    }
+
+    #[test]
+    fn malformed_tiles_hide_labels_without_losing_valid_counters() {
+        let mut board = Board::new(None);
+        let mut row = frame(live(1, 1), 1.0, 100.0);
+        row["board"]["units"][0]["col"] = row["board"]["width"].clone();
+        board.observe(serde_json::from_value(row).unwrap(), Instant::now());
+        assert!(board.placement().is_none() && snapshot(&board).board.is_none());
+        assert_eq!(board.total_damage(), 100.0);
     }
 
     #[test]
@@ -1450,6 +1505,50 @@ mod tests {
 
     fn snapshot(board: &Board) -> WireSnapshot {
         live_snapshot(board, board.live_phase(true), None, 1, str::to_owned)
+    }
+
+    #[test]
+    fn attribution_transition_waits_for_the_matching_file_row() {
+        let now = Instant::now();
+        for file_first in [false, true] {
+            let mut board = Board::new(None);
+            observe(&mut board, live(1, 1), 1.0, 100.0, now);
+            observe(&mut board, live(2, 1), 2.0, 200.0, now);
+            let changed = Event {
+                estimated: true,
+                ..live(3, 1)
+            };
+            if !file_first {
+                board.follow(changed, now);
+                let pending = snapshot(&board);
+                assert_eq!(pending.group_state, Some("lastObserved"));
+                assert_eq!(
+                    (pending.total, pending.estimated),
+                    (Some(200.0), Some(false))
+                );
+                assert!(pending.board.is_none() && pending.recent_dps.is_none());
+                assert!(board.rows()[0].dps.is_none() && board.recent_hps().is_none());
+            }
+            observe(&mut board, changed, 3.0, 600.0, now);
+            board.follow(changed, now);
+            let resumed = snapshot(&board);
+            assert_eq!((resumed.phase, resumed.estimated), ("live", Some(true)));
+            assert!(resumed.board.is_some() && resumed.recent_dps.is_none());
+            observe(
+                &mut board,
+                Event {
+                    sequence: 4,
+                    ..changed
+                },
+                4.0,
+                700.0,
+                now,
+            );
+            assert_eq!(
+                (board.recent_dps(), board.recent_hps()),
+                (Some(100.0), Some(25.0))
+            );
+        }
     }
 
     #[test]

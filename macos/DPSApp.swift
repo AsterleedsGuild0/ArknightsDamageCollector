@@ -321,17 +321,15 @@ final class DPSApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTa
         } else { status.stringValue = self.label("实时采集中 · 每 0.5 秒采集", "Live · Every 0.5 s") }
     }
     func redraw() {
-        let snapshot = history.display?.last
-        guard snapshot != nil else {
+        guard let round = history.display, let operators = round.last.operators,
+              let seconds = round.last.game_seconds else {
             totals.stringValue = self.label("等待战斗数据", "Waiting for battle data"); sortedIDs = []; table.reloadData(); return
         }
-        sortedIDs = (snapshot?.operators ?? [:]).keys.sorted {
-            let a = snapshot!.operators![$0]!.total, b = snapshot!.operators![$1]!.total
-            return a == b ? $0 < $1 : a > b
-        }
-        let total = snapshot?.operators?.values.reduce(0) { $0+$1.total } ?? 0
-        let seconds = snapshot?.game_seconds ?? 0
-        let round = history.display!
+        sortedIDs = operators.sorted {
+            let a = $0.value.total, b = $1.value.total
+            return a == b ? $0.key < $1.key : a > b
+        }.map(\.key)
+        let total = operators.values.reduce(0) { $0 + $1.total }
         let state: String
         if round.last.ended == 1 {
             state = round.countersCarriedForward
@@ -345,7 +343,7 @@ final class DPSApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTa
         let label = self.label("第 \(round.number) 组 · \(state)", "Group \(round.number) · \(state)")
         let duration = String(format: "%.1f", seconds)
         let damage = number(total)
-        let average = number(seconds > 0 ? total / seconds : 0)
+        let average = round.average(total).map(number) ?? "—"
         totals.stringValue = self.label("\(label)  总伤害 \(damage)    平均 DPS \(average)    战斗 \(duration) 秒",
                                         "\(label)  Damage \(damage)    Avg. DPS \(average)    Time \(duration) s")
         detail.stringValue = self.label(
@@ -362,7 +360,7 @@ final class DPSApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTa
         switch id {
         case "name": text = chinese ? operatorName(key) : operatorCodename(key)
         case "total": text = number(damage.total)
-        case "dps": text = number(history.averageDPS(for: key))
+        case "dps": text = history.averageDPS(for: key).map(number) ?? "—"
         case "recent": text = monitoring && reader?.isRunning == true && sourceStatus == "live" ? history.recentDPS(for: key).map(number) ?? "—" : "—"
         case "physical": text = number(damage.physical)
         case "arts": text = number(damage.arts)

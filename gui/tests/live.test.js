@@ -302,3 +302,33 @@ test('returning to an expired spectator result does not archive the same local b
   expect(live.history).toHaveLength(1);
   expect(live.history[0].snapshot.total).toBe(700);
 });
+
+test('a short display pause breaks the plotted line without dropping the local round or peaks', async () => {
+  platform = 'windows';
+  setActivePinia(createPinia());
+  const live = useLiveStore();
+  await live.load();
+  await live.connect();
+  function tick(revision, phase, seconds, rate) {
+    deliver({
+      ...live.snapshot,
+      revision,
+      phase,
+      round: 5,
+      groupState: 'active',
+      rateSegment: 1,
+      gameSeconds: seconds,
+      recentDps: rate,
+      recentHps: rate,
+      rows: [{ id: 'char_test', recentDps: rate, recentHps: rate }],
+    });
+  }
+  tick(1, 'live', 1, 100);
+  tick(2, 'live', 2, 120);
+  tick(3, 'paused', 2, null);
+  tick(4, 'live', 3, 40);
+  tick(5, 'live', 4, 60);
+  expect(live.trend.map((point) => point.seconds)).toEqual([3, 4]);
+  expect([live.peakDps, live.peakHps]).toEqual([120, 120]);
+  expect(live.history).toHaveLength(0);
+});

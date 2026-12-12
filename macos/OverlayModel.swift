@@ -3,6 +3,8 @@ import Foundation
 struct OverlayPoint {
     let seconds: Double
     let rows: [LiveRow]
+    let recentDps: Double?
+    let recentHps: Double?
 }
 
 struct OverlaySeries {
@@ -18,7 +20,7 @@ final class OverlayHistory {
     private var endedAt: Double?
 
     func observe(_ value: LivePresentation, now: Double) {
-        let observedRows = value.rows
+        let observed = value
         var value = value
         let changedRound = value.round != latest.round
         let clockReset = (value.gameSeconds ?? 0) < (latest.gameSeconds ?? 0)
@@ -42,11 +44,13 @@ final class OverlayHistory {
         if value.phase == "live" || value.groupState == "ended", let seconds = value.gameSeconds {
             // Only the meter retains rates. Settlement corrects the cumulative endpoint.
             if points.last?.seconds == seconds { points.removeLast() }
-            points.append(OverlayPoint(seconds: seconds, rows: observedRows))
+            points.append(OverlayPoint(seconds: seconds, rows: observed.rows,
+                recentDps: observed.phase == "live" ? observed.recentDps : nil,
+                recentHps: observed.phase == "live" ? observed.recentHps : nil))
             points.removeAll { $0.seconds < seconds - 605 }
             if points.count > 1300 { points.removeFirst(points.count - 1300) }
         }
-        if value.phase == "live" {
+        if value.phase == "live" || value.groupState == "active" {
             endedAt = nil
         } else if ["waitingBattle", "waitingDamage", "ended"].contains(value.phase),
                   !value.rows.isEmpty, endedAt == nil {
@@ -64,25 +68,31 @@ final class OverlayHistory {
         let end = points.last?.seconds ?? 0
         let start = max(points.first?.seconds ?? 0, end - window)
         let selected = points.filter { $0.seconds >= start }
-        let names = Dictionary(latest.rows.map { ($0.id, $0.name) }, uniquingKeysWith: { _, last in last })
+        if total {
+            // Individual windows can differ when one healing counter was unavailable.
+            // Plot the same common interval as the dashboard, including unknown rates.
+            let samples = selected.map { point -> (Double, Double?) in
+                switch metric {
+                case "hps": return (point.seconds, point.recentHps)
+                case "damage": return (point.seconds, point.rows.isEmpty ? nil : point.rows.reduce(0) { $0 + $1.total })
+                default: return (point.seconds, point.recentDps)
+                }
+            }
+            return (start, [OverlaySeries(id: "total", name: "total", points: samples)])
+        }
         let ranked = latest.rows.filter { (metric == "hps" ? $0.healing ?? 0 : $0.total) > 0 }.sorted {
             let a = metric == "hps" ? $0.healing ?? 0 : $0.total
             let b = metric == "hps" ? $1.healing ?? 0 : $1.total
             return a == b ? $0.id < $1.id : a > b
         }
-        let ids = total ? ["total"] : ranked.prefix(limit).map(\.id)
-        let series = ids.map { id in
-            OverlaySeries(id: id, name: total ? "total" : names[id] ?? id, points: selected.map { point in
-                let rows = total ? point.rows : point.rows.filter { $0.id == id }
-                let values: [Double?] = rows.map { row in
-                    switch metric {
-                    case "hps": return row.recentHps
-                    case "damage": return row.total
-                    default: return row.recentDps
-                    }
+        let series = ranked.prefix(limit).map { current in
+            OverlaySeries(id: current.id, name: current.name, points: selected.map { point in
+                let row = point.rows.first { $0.id == current.id }
+                switch metric {
+                case "hps": return (point.seconds, row?.recentHps)
+                case "damage": return (point.seconds, row?.total)
+                default: return (point.seconds, row?.recentDps)
                 }
-                let known = !values.isEmpty && values.allSatisfy { $0 != nil }
-                return (point.seconds, known ? values.compactMap { $0 }.reduce(0, +) : nil)
             })
         }
         return (start, series)
