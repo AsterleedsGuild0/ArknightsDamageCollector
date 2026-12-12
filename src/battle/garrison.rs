@@ -68,6 +68,8 @@ pub(super) struct Engagement {
 #[derive(PartialEq, Eq)]
 pub(super) enum View {
     State(Phase),
+    /// The engagement is known even though its counters cannot be attributed to us.
+    Suspended(Phase, Engagement),
     /// The local battle ended, but its side or participation record is already gone.
     Finished(Engagement),
     Local(Local),
@@ -249,10 +251,10 @@ impl<M: Memory> Reader<'_, M> {
             "invalid observer indices",
         )?;
         if view != seat || dead > 0 {
-            return Ok(View::State(Phase::Spectating));
+            return Ok(View::Suspended(Phase::Spectating, id));
         }
         if cached > 0 && cached as u32 != seat {
-            return Ok(View::State(Phase::Uncertain));
+            return Ok(View::Suspended(Phase::Uncertain, id));
         }
 
         // Only ordinary combat has a per-seat completion flag. Joint defense and
@@ -270,7 +272,7 @@ impl<M: Memory> Reader<'_, M> {
             if ended {
                 View::Finished(id)
             } else {
-                View::State(Phase::Uncertain)
+                View::Suspended(Phase::Uncertain, id)
             }
         };
         if battle.side == 0 || (kind == Kind::Normal && finish.is_none()) {

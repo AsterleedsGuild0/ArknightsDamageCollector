@@ -621,6 +621,38 @@ mod tests {
     }
 
     #[test]
+    fn settlement_quality_changes_reach_both_transports_even_when_totals_match() -> io::Result<()> {
+        let messages = [
+            local_frame(1, false, false, false),
+            local_frame(1, false, true, false),
+            Message::InvalidFrame,
+            local_frame(1, false, true, true),
+            local_frame(1, false, true, true),
+        ];
+        let mut events = Vec::new();
+        let mut rows = Vec::new();
+        let result = Stream::new(1).dispatch(
+            messages.into_iter().map(Ok),
+            |event| {
+                if event.phase == Phase::Settling {
+                    events.push((event.sequence, event.estimated));
+                }
+                Ok(())
+            },
+            |_, sequence, obs| {
+                if obs.frame.ended {
+                    rows.push((sequence, obs.frame.estimated));
+                }
+                Ok(())
+            },
+        )?;
+        assert!(result.is_continue());
+        assert_eq!(events, [(2, false), (4, true)]);
+        assert_eq!(rows, events);
+        Ok(())
+    }
+
+    #[test]
     fn fatal_worker_error_does_not_discard_earlier_transitions() {
         let mut phases = Vec::new();
         let result = Stream::new(1).dispatch(

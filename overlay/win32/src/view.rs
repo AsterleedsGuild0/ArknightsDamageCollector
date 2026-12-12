@@ -739,6 +739,41 @@ mod tests {
     }
 
     #[test]
+    fn file_first_gaps_break_meter_rates_and_curves_before_the_status_arrives() {
+        use crate::{
+            capture::fixture::{event, observe},
+            protocol::{Event, Phase},
+        };
+        use std::time::Instant;
+
+        let now = Instant::now();
+        let live = |seq| Event {
+            estimated: true,
+            ..event(seq, 1, Phase::Capturing)
+        };
+        let mut board = Board::new(None);
+        observe(&mut board, live(1), 9.0, 80.0, now);
+        observe(&mut board, live(2), 10.0, 100.0, now);
+        assert_eq!(board.rows()[0].dps, Some(20.0));
+
+        observe(&mut board, live(4), 11.0, 300.0, now);
+        let row = &board.rows()[0];
+        assert_eq!(row.damage, 300.0);
+        assert_eq!((row.dps, row.hps), (None, None));
+        let mut cfg = Config::default().widgets.curve;
+        for metric in [Metric::Dps, Metric::Hps, Metric::Damage] {
+            cfg.metric = metric;
+            assert!(lines(&curve(&board, &cfg, 1.0, &mut Fixed)).is_empty());
+        }
+
+        board.follow(event(3, 0, Phase::Spectating), now);
+        board.follow(live(4), now);
+        observe(&mut board, live(5), 12.0, 340.0, now);
+        let row = &board.rows()[0];
+        assert_eq!((row.dps, row.hps), (Some(40.0), Some(10.0)));
+    }
+
+    #[test]
     fn an_empty_meter_shows_only_its_title() {
         let meter = Config::default().widgets.meter;
         let picture = super::meter(&Board::new(None), &meter, 1.0, &mut Fixed);

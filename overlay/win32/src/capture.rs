@@ -14,8 +14,6 @@ use std::{
 pub const WINDOW: f64 = 5.0;
 /// Game time kept for the curve: its longest span plus the span behind its oldest rate.
 const HISTORY: f64 = 600.0 + WINDOW;
-/// A missing or delayed file tail must not accumulate an unbounded ledger of status events.
-const MAX_PENDING_GAPS: usize = 64;
 
 #[derive(Deserialize)]
 struct Entry {
@@ -128,12 +126,8 @@ pub struct Board {
     round: Option<(u64, u64)>,
     latest: Option<(Event, Instant)>,
     last_record: Position,
-    /// Breaks ahead of the file tail. Retain the last observed graph until fresh data arrives,
-    /// then start a new trace rather than interpolate across the unobserved interval.
-    gaps: VecDeque<Position>,
-    /// Older gaps compacted when the pipe has outrun the file. In that prefix only cumulative
-    /// snapshots are safe: until the tail catches up, take no differences between them.
-    uncertain_through: Position,
+    /// Hide rates while a known interruption is still ahead of the file tail.
+    last_gap: Position,
     samples: VecDeque<Sample>,
     placement: Option<Placement>,
     keep: Option<Duration>,
@@ -146,8 +140,7 @@ impl Board {
             round: None,
             latest: None,
             last_record: (0, 0),
-            gaps: VecDeque::new(),
-            uncertain_through: (0, 0),
+            last_gap: (0, 0),
             samples: VecDeque::new(),
             placement: None,
             keep,
@@ -221,22 +214,17 @@ impl Board {
             },
             now,
         );
-        let mut interrupted = self.last_record < self.uncertain_through;
         self.last_record = position;
-        while self.gaps.front().is_some_and(|&gap| gap <= position) {
-            self.gaps.pop_front();
-            interrupted = true;
-        }
         if self.retention.as_ref().is_some_and(|hold| hold.expired) {
             return;
         }
-        if interrupted
-            || self.samples.back().is_some_and(|last| {
-                last.estimated != entry.estimated
-                    || !(0.0..=MAX_SAMPLE_GAP_SECONDS)
-                        .contains(&(entry.game_seconds - last.seconds))
-            })
-        {
+        // A skipped poll may be a duplicate or an interruption whose status is
+        // still in the pipe. Only consecutive snapshots establish a rate baseline.
+        if self.samples.back().is_some_and(|last| {
+            last.sequence + 1 != entry.sequence
+                || last.estimated != entry.estimated
+                || !(0.0..=MAX_SAMPLE_GAP_SECONDS).contains(&(entry.game_seconds - last.seconds))
+        }) {
             self.samples.clear();
         }
         let (mut damage, mut healing) = (Totals::new(), Totals::new());
@@ -292,28 +280,7 @@ impl Board {
         }
 
         if event.gap() {
-            if position <= self.last_record {
-                // The file won the race. Keep samples already observed *after* this gap.
-                if self.last_record.0 == event.stream_id && position < self.last_record {
-                    while self
-                        .samples
-                        .front()
-                        .is_some_and(|s| s.sequence <= event.sequence)
-                    {
-                        self.samples.pop_front();
-                    }
-                }
-            } else if position > self.uncertain_through {
-                // Events are ordered on the pipe; an inferred frame can arrive via the other
-                // transport. Keep distinct boundaries even if the intervening start was missed.
-                let at = self.gaps.partition_point(|&gap| gap < position);
-                if self.gaps.get(at) != Some(&position) {
-                    self.gaps.insert(at, position);
-                    if self.gaps.len() > MAX_PENDING_GAPS {
-                        self.uncertain_through = self.gaps.pop_front().expect("full gap ledger");
-                    }
-                }
-            }
+            self.last_gap = self.last_gap.max(position);
         }
 
         let active =
@@ -423,9 +390,7 @@ impl Board {
         };
         let at = self.samples.len() - 1;
         let sum: f64 = last.damage.values().sum();
-        let rates = self
-            .latest_event()
-            .is_none_or(|event| !event.gap() && self.gaps.is_empty());
+        let rates = self.last_record >= self.last_gap;
         let mut rows: Vec<Row> = last
             .damage
             .iter()
@@ -919,7 +884,7 @@ mod tests {
     fn a_long_pipe_backlog_preserves_totals_and_recovers_measurable_rates() {
         let now = Instant::now();
         let mut board = Board::new(None);
-        let last = 2 * (MAX_PENDING_GAPS as u64 + 8) + 1;
+        let last = 145;
         for seq in (2..last).step_by(2) {
             board.follow(event(seq, 0, Phase::Rechecking), now);
             board.follow(live(seq + 1, 4), now);

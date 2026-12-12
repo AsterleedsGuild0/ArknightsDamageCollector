@@ -133,14 +133,22 @@ impl Decoder {
         result
     }
 
+    /// A later SETTLE may have no engagement ID. Forget a superseded group as soon
+    /// as we see the new engagement, even if we only ever spectate it.
+    fn interrupt(&mut self, battle: &Battle, id: Option<Engagement>) {
+        self.interrupted = true;
+        if self.tracking.as_ref().is_some_and(|last| {
+            last.identity != battle.identity || id.is_some_and(|id| id != last.id)
+        }) {
+            self.tracking = None;
+        }
+    }
+
     /// SETTLE/END may arrive after the battle clock has already been reset. Close
     /// only the existing group, at its last observed tick, without reading a new table.
     fn settle(&mut self, battle: &Battle, id: Option<Engagement>) -> Snapshot {
-        let Some(last) = self
-            .tracking
-            .as_mut()
-            .filter(|last| last.identity == battle.identity && id.is_none_or(|id| id == last.id))
-        else {
+        self.interrupt(battle, id);
+        let Some(last) = self.tracking.as_mut() else {
             return Snapshot::State(Phase::Settling);
         };
         last.ended = true;
@@ -178,11 +186,14 @@ impl Decoder {
                 match phase {
                     Phase::Settling => return Ok(self.settle(&battle, None)),
                     Phase::Paused => {}
-                    Phase::Spectating | Phase::Uncertain | Phase::Waiting => {
-                        self.interrupted = true
-                    }
+                    Phase::Waiting => self.interrupt(&battle, None),
                     _ => self.tracking = None,
                 }
+                return Ok(Snapshot::State(*phase));
+            }
+            View::Suspended(phase, id) => {
+                recheck_view()?;
+                self.interrupt(&battle, Some(*id));
                 return Ok(Snapshot::State(*phase));
             }
             View::Finished(id) => (*id, true),
@@ -231,6 +242,10 @@ impl Decoder {
         };
         recheck()?;
         if ended && operators.is_empty() {
+            // Carry the original quality, but a later correction spans the lost side.
+            if matches!(view, View::Finished(_)) {
+                self.interrupted = true;
+            }
             let last = self
                 .tracking
                 .as_mut()
@@ -1303,6 +1318,52 @@ mod tests {
     }
 
     #[test]
+    fn spectating_a_new_engagement_without_preparation_cannot_settle_the_old_one() {
+        for (field, value, phase) in [
+            (OBSERVER + 0x1c, 2, Phase::Spectating),
+            (OBSERVER + 0x24, 2, Phase::Uncertain),
+            (CTRL + PLAYER_SIDE, 0, Phase::Uncertain),
+        ] {
+            let mut scene = Scene::new();
+            let mut decoder = Decoder::default();
+            let first = live(&mut decoder, &scene);
+            assert!(!first.ended);
+            scene.u32(CENTER + 0x3c, 12);
+            scene.u32(field, value);
+            scene.u32(VALUES + 4, f32::NAN.to_bits());
+            assert!(matches!(
+                decoder.sample(&scene, IMAGE),
+                Ok(Snapshot::State(actual)) if actual == phase
+            ));
+            for state in [7, 8] {
+                scene.phase(state, 0);
+                assert!(matches!(
+                    decoder.sample(&scene, IMAGE),
+                    Ok(Snapshot::State(Phase::Settling))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn an_uncertain_side_can_resume_the_same_engagement() {
+        let mut scene = Scene::new();
+        let mut decoder = Decoder::default();
+        let first = live(&mut decoder, &scene);
+        scene.u32(CTRL + PLAYER_SIDE, 0);
+        assert!(matches!(
+            decoder.sample(&scene, IMAGE),
+            Ok(Snapshot::State(Phase::Uncertain))
+        ));
+        scene.u32(CTRL + PLAYER_SIDE, 1);
+        scene.u32(VALUES + 4, 42.0f32.to_bits());
+        let resumed = live(&mut decoder, &scene);
+        assert_eq!(resumed.round_marker, first.round_marker);
+        assert_eq!(resumed.operators["char_example"].physical, 42.0);
+        assert!(resumed.estimated);
+    }
+
+    #[test]
     fn rising_team_totals_cannot_hide_a_reset_or_a_replaced_operator() {
         let mut scene = Scene::new();
         let mut decoder = Decoder::default();
@@ -1447,6 +1508,38 @@ mod tests {
                 Ok(Snapshot::State(Phase::Settling))
             ));
         }
+    }
+
+    #[test]
+    fn losing_exclusive_ownership_at_settlement_only_qualifies_the_correction() {
+        let mut scene = Scene::new();
+        let mut decoder = Decoder::default();
+        let mut history = crate::record::RoundHistory::default();
+        scene.u32(0x17_000 + LIST_HEAD + 8, 0);
+        assert!(live(&mut decoder, &scene).operators.is_empty());
+        scene.u32(0x17_000 + LIST_HEAD + 8, 2);
+        let first = live(&mut decoder, &scene);
+        assert!(!first.estimated);
+        let marker = first.round_marker;
+        history.observe(first).unwrap();
+
+        scene.put(FINISHED, &[1]);
+        scene.list(AREAS, 0x7c_000, 2);
+        scene.u32(AREA + 4, 1);
+        scene.u32(AREA + 8, 25);
+        scene.u32(VALUES + 4, f32::NAN.to_bits());
+        let carried = history.observe(live(&mut decoder, &scene)).unwrap();
+        assert!(carried.frame.ended && carried.counters_carried_forward);
+        assert!(!carried.frame.estimated);
+        assert_eq!(carried.frame.operators["char_example"].physical, 15.5);
+
+        scene.list(AREAS, 0x7c_000, 1);
+        scene.u32(VALUES + 4, 42.0f32.to_bits());
+        let corrected = history.observe(live(&mut decoder, &scene)).unwrap();
+        assert!(corrected.frame.ended && corrected.frame.estimated);
+        assert!(!corrected.counters_carried_forward);
+        assert_eq!(corrected.frame.round_marker, marker);
+        assert_eq!(corrected.frame.operators["char_example"].physical, 42.0);
     }
 
     #[test]

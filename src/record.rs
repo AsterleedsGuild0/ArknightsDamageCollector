@@ -81,7 +81,9 @@ impl RoundHistory {
             if last.frame.ended
                 && (!frame.ended
                     || counters_carried_forward
-                    || (!last.counters_carried_forward && last.frame.operators == frame.operators))
+                    || (!last.counters_carried_forward
+                        && last.frame.estimated == frame.estimated
+                        && last.frame.operators == frame.operators))
             {
                 return None;
             }
