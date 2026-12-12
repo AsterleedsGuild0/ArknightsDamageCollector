@@ -134,6 +134,7 @@ pub enum Phase {
 }
 
 pub const MULTIPLE_GAMES: &str = "Multiple game clients detected; not selecting one.";
+const LOADING: &str = "Waiting for a battle with operator counters.";
 const PREPARING: &str = "Waiting for the next battle to start.";
 const CAPTURING: &str = "Capturing validated damage frames.";
 const WAITING_COUNTERS: &str = "Battle started; waiting for operator counters.";
@@ -167,10 +168,11 @@ pub struct Board {
     phase: Option<Phase>,
     /// Empty ticks hide rates and placement even in an ongoing battle.
     suspended: bool,
-    /// After Loading, these totals stay historical until a fresh reading.
+    /// Loading or preparation separates the displayed totals from the next capture.
     retained: bool,
-    /// Capturing arrived on an empty board before Tail read the group's first row.
-    awaiting_group: bool,
+    /// Confirmed capture groups still ahead of Tail. Status and file reads are
+    /// independent, and a single poll may cover several battles.
+    unread_groups: usize,
     /// Retention belongs to the group present (or already flushed) at preparation.
     preparation_started: Option<Instant>,
     /// Where the operators stood in the round's newest line.
@@ -192,7 +194,7 @@ impl Board {
             phase: None,
             suspended: false,
             retained: false,
-            awaiting_group: false,
+            unread_groups: 0,
             preparation_started: None,
             placement: None,
         }
@@ -233,9 +235,10 @@ impl Board {
         self.keep = keep;
     }
 
-    fn observe(&mut self, entry: Entry) {
+    /// Whether the entry contributed a sample to the board.
+    fn observe(&mut self, entry: Entry) -> bool {
         if entry.schema_version != 2 {
-            return;
+            return false;
         }
         let round = (entry.capture_id, entry.stream_id, entry.round_marker);
         let new_group = self.round.as_ref() != Some(&round);
@@ -245,17 +248,21 @@ impl Board {
             self.display_round = entry.round_marker.max(self.display_round.saturating_add(1));
             self.round = Some(round);
             self.samples.clear();
-            // A confirmed but unread group owns any queued preparation or close.
-            // Otherwise this row starts a different group, possibly before Capturing.
-            if !std::mem::take(&mut self.awaiting_group) {
+            // Consume one confirmation per distinct group, never per row.
+            // A group ahead of the status pipe must not inherit the last deadline.
+            if self.unread_groups > 0 {
+                self.unread_groups -= 1;
+            } else {
                 self.closed = false;
                 self.preparation_started = None;
                 self.retained = false;
             }
+        } else if self.is_empty() {
+            // A correction to the last closed group cannot reopen it.
+            return false;
         }
-        if self.closed || self.awaiting_group {
-            // Ignore late corrections, including while waiting for a distinct group.
-            return;
+        if self.closed {
+            return false;
         }
         if !self.suspended {
             self.retained = false;
@@ -283,6 +290,7 @@ impl Board {
             damage,
             healing,
         });
+        true
     }
 
     pub(crate) fn push(&mut self, sample: Sample) {
@@ -302,7 +310,7 @@ impl Board {
             "Client or data layout unsupported; waiting for a different process." => Some("error"),
             "Waiting for the authorized read-only worker." => Some("starting"),
             "Waiting for the official Windows client." | MULTIPLE_GAMES => Some("waitingGame"),
-            "Waiting for a battle with operator counters." => Some("waitingBattle"),
+            LOADING => Some("waitingBattle"),
             WAITING_COUNTERS => Some("waitingDamage"),
             "No validated frame at this tick; nothing was written." => Some("syncing"),
             PREPARING => Some("waitingBattle"),
@@ -323,18 +331,25 @@ impl Board {
                 "waitingGame" | "waitingBattle" | "starting" | "error"
             );
         } else if raw == CAPTURING {
-            // The recorder flushes before Capturing. Starting alone promises no row.
-            if self.is_empty() && !self.awaiting_group {
-                self.awaiting_group = true;
+            // The recorder flushes before Capturing. Loading/Preparing arm a
+            // new confirmation even with older totals still on the screen.
+            // Neither Starting alone nor repeated Capturing adds another group.
+            if self.retained || (self.is_empty() && self.unread_groups == 0) {
+                self.unread_groups = self.unread_groups.saturating_add(1);
+                self.retained = false;
                 self.closed = false;
             }
             self.suspended = false;
         }
     }
 
+    fn is_retained(&self) -> bool {
+        self.retained || self.unread_groups > 0
+    }
+
     fn shows_live_figures(&self) -> bool {
         !self.suspended
-            && !self.retained
+            && !self.is_retained()
             && !self.round_ended
             && self.phase != Some(Phase::Preparation)
     }
@@ -346,7 +361,7 @@ impl Board {
             return;
         }
         match phase {
-            Phase::Preparation if !self.is_empty() || self.awaiting_group => {
+            Phase::Preparation if !self.is_empty() || self.unread_groups > 0 => {
                 self.preparation_started = Some(now);
             }
             Phase::Battle if self.preparation_started.is_some() => self.close(),
@@ -390,7 +405,7 @@ impl Board {
         }
         match self.phase() {
             Some(Phase::Battle) => {
-                if self.is_empty() || self.retained && !self.is_round_ended() {
+                if self.is_empty() || self.is_retained() && !self.is_round_ended() {
                     "waitingDamage"
                 } else if self.is_round_ended() {
                     "ended"
@@ -647,7 +662,7 @@ fn live_snapshot(
             "ended"
         })
     } else if board.phase() == Some(Phase::Battle)
-        && !board.retained
+        && !board.is_retained()
         && !matches!(phase, "waitingGame" | "waitingBattle")
     {
         Some("active")
@@ -765,10 +780,16 @@ impl Tail {
         let Some(end) = self.pending.iter().rposition(|&b| b == b'\n') else {
             return Ok(());
         };
+        let mut observed = false;
         for line in self.pending[..end].split(|&b| b == b'\n') {
             if let Ok(entry) = serde_json::from_slice::<Entry>(line) {
-                board.observe(entry);
+                observed |= board.observe(entry);
             }
+        }
+        // Capturing follows a flush, so any confirmations left after reading
+        // the batch were resumes of the same group, not future battles.
+        if observed {
+            board.unread_groups = 0;
         }
         self.pending.drain(..=end);
         Ok(())
@@ -1107,14 +1128,13 @@ mod tests {
     fn loading_then_starting_without_preparation_keeps_old_totals_inactive() {
         let now = Instant::now();
         let mut board = Board::new(None);
-        let loading = "Waiting for a battle with operator counters.";
         let status = |board: &mut Board, line| {
             board.follow_status(line, now);
             board.live_phase(line, true)
         };
         status(&mut board, CAPTURING);
         observe(&mut board, &line(1, 6.0, 600.0));
-        let loading_phase = status(&mut board, loading);
+        let loading_phase = status(&mut board, LOADING);
         let frozen = board.freeze(loading_phase);
         let waiting_phase = status(&mut board, WAITING_COUNTERS);
         assert_eq!(waiting_phase, "waitingDamage");
@@ -1188,9 +1208,8 @@ mod tests {
 
     #[test]
     fn first_row_after_loading_survives_either_status_order() {
-        let loading = "Waiting for a battle with operator counters.";
         for row_first in [false, true] {
-            check_first_row(&[loading, WAITING_COUNTERS], row_first);
+            check_first_row(&[LOADING, WAITING_COUNTERS], row_first);
         }
     }
 
@@ -1201,47 +1220,147 @@ mod tests {
         }
     }
 
-    #[test]
-    fn queued_preparation_expires_the_first_unread_group_before_starting() {
-        let dir = scratch("queued-preparation");
+    /// A poll drains statuses before reading the flushed file. Exercise the same
+    /// deadline on startup, with A still visible, and with both groups unread.
+    fn check_queued_preparation(name: &str, boundary: Option<&str>, read_first: bool) {
+        let dir = scratch(name);
         let path = dir.join("1-7.jsonl");
-        fs::write(
-            &path,
-            format!("{}\n{}\n", line(1, 1.0, 100.0), line(1, 6.0, 600.0)),
-        )
-        .unwrap();
+        let mut writer = File::create(&path).unwrap();
         let mut tail = Tail::open(&path).unwrap();
         let now = Instant::now();
         let keep = Duration::from_secs(1);
         let mut board = Board::new(Some(keep));
+        let snapshot = |board: &Board, raw| {
+            live_snapshot(board, board.live_phase(raw, true), None, 1, str::to_owned)
+        };
 
-        // One poll drains both statuses before opening the already flushed rows.
+        writeln!(writer, "{}", line(1, 1.0, 100.0)).unwrap();
+        writeln!(writer, "{}", line(1, 6.0, 600.0)).unwrap();
         board.follow_status(CAPTURING, now);
+        let (round, total) = if let Some(boundary) = boundary {
+            if read_first {
+                tail.poll(&mut board).unwrap();
+            }
+            board.follow_status(boundary, now);
+            board.follow_status(WAITING_COUNTERS, now);
+            if read_first && boundary == LOADING {
+                let state = snapshot(&board, WAITING_COUNTERS);
+                assert_eq!(
+                    (state.group_state, state.total),
+                    (Some("lastObserved"), Some(600.0))
+                );
+            }
+            writeln!(writer, "{}", line(2, 1.0, 9.0)).unwrap();
+            writeln!(writer, "{}", line(2, 2.0, 11.0)).unwrap();
+            board.follow_status(CAPTURING, now);
+            (2, 11.0)
+        } else {
+            (1, 600.0)
+        };
+
         board.follow_status(PREPARING, now);
         tail.poll(&mut board).unwrap();
-        let state = live_snapshot(&board, "waitingBattle", None, 1, str::to_owned);
+        let state = snapshot(&board, PREPARING);
         assert_eq!(
             (state.group_state, state.round, state.total),
-            (Some("lastObserved"), Some(1), Some(600.0))
+            (Some("lastObserved"), Some(round), Some(total))
         );
         assert!(!board.expire(now + keep - Duration::from_millis(1)));
         assert!(board.expire(now + keep));
         board.follow_status(WAITING_COUNTERS, now + keep);
         tail.poll(&mut board).unwrap();
-        let state = live_snapshot(
-            &board,
-            board.live_phase(WAITING_COUNTERS, true),
-            None,
-            2,
-            str::to_owned,
+        let state = snapshot(&board, WAITING_COUNTERS);
+        assert_eq!(
+            (state.phase, state.group_state, state.round, state.total),
+            ("waitingDamage", None, None, None)
         );
-        assert_eq!(state.phase, "waitingDamage");
+
+        // The next first row can arrive before its Capturing status.
+        writeln!(writer, "{}", line(round + 1, 1.0, 19.0)).unwrap();
+        tail.poll(&mut board).unwrap();
+        board.follow_status(CAPTURING, now + keep);
+        let state = snapshot(&board, CAPTURING);
         assert_eq!(
             (state.group_state, state.round, state.total),
-            (None, None, None)
+            (Some("active"), Some(round + 1), Some(19.0))
         );
-        drop(tail);
+        drop((writer, tail));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn queued_preparation_expires_the_first_unread_group_before_starting() {
+        check_queued_preparation("queued-preparation", None, false);
+    }
+
+    #[test]
+    fn queued_preparation_expires_b_while_a_was_retained() {
+        check_queued_preparation("retained-first", Some(LOADING), true);
+    }
+
+    #[test]
+    fn queued_preparation_expires_b_when_both_groups_are_unread() {
+        for boundary in [LOADING, PREPARING] {
+            check_queued_preparation("two-queued", Some(boundary), false);
+        }
+    }
+
+    #[test]
+    fn resuming_the_same_group_cannot_reserve_the_next_early_row() {
+        let dir = scratch("same-group-resume");
+        let path = dir.join("1-7.jsonl");
+        let mut writer = File::create(&path).unwrap();
+        let mut tail = Tail::open(&path).unwrap();
+        let now = Instant::now();
+        let mut board = Board::new(Some(Duration::ZERO));
+        writeln!(writer, "{}", line(1, 6.0, 600.0)).unwrap();
+        board.follow_status(CAPTURING, now);
+        tail.poll(&mut board).unwrap();
+        writeln!(writer, "{}", line(1, 7.0, 610.0)).unwrap();
+        for status in [LOADING, CAPTURING, PREPARING] {
+            board.follow_status(status, now);
+        }
+        tail.poll(&mut board).unwrap();
+        assert_eq!(board.total_damage(), 610.0);
+        writeln!(writer, "{}", line(2, 1.0, 9.0)).unwrap();
+        tail.poll(&mut board).unwrap();
+        assert!(!board.expire(now));
+        board.follow_status(CAPTURING, now);
+        assert_eq!((board.round_marker(), board.total_damage()), (Some(2), 9.0));
+        drop((writer, tail));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn extra_statuses_and_rows_do_not_consume_another_group() {
+        let now = Instant::now();
+        let mut board = Board::new(Some(Duration::ZERO));
+        for status in [
+            CAPTURING,
+            LOADING,
+            WAITING_COUNTERS,
+            CAPTURING,
+            "No validated frame at this tick; nothing was written.",
+            CAPTURING,
+            PREPARING,
+        ] {
+            board.follow_status(status, now);
+        }
+        for (group, time, damage) in [
+            (1, 1.0, 100.0),
+            (1, 6.0, 600.0),
+            (2, 1.0, 9.0),
+            (2, 2.0, 11.0),
+            (3, 1.0, 19.0),
+        ] {
+            observe(&mut board, &line(group, time, damage));
+        }
+        assert!(!board.expire(now));
+        board.follow_status(CAPTURING, now);
+        assert_eq!(
+            (board.round_marker(), board.total_damage()),
+            (Some(3), 19.0)
+        );
     }
 
     #[test]
