@@ -2,10 +2,18 @@ import { expect, mock, test } from 'bun:test';
 import { createPinia, setActivePinia } from 'pinia';
 import { nextTick, ref } from 'vue';
 import { useLiveSorting, useRetention } from '../src/liveControls';
+import {
+  dockModes,
+  fillOverlay,
+  overlayDefaults,
+  positionedIds,
+  widgetLayout,
+} from '../src/overlayConfig';
 
 let platform;
 let deliver;
 let starts;
+let onSave;
 mock.module('@tauri-apps/api/core', () => ({
   Channel: class {
     constructor(callback) {
@@ -13,6 +21,8 @@ mock.module('@tauri-apps/api/core', () => ({
     }
   },
   invoke: async (command, args) => {
+    // Tauri serializes the command before the asynchronous layout event is delivered.
+    if (command === 'save_settings') return onSave(structuredClone(args));
     if (command === 'runtime_capabilities')
       return { nativeStats: true, autoStart: platform === 'macos', platform };
     if (command === 'subscribe_live') deliver = args.onEvent.onmessage;
@@ -21,8 +31,173 @@ mock.module('@tauri-apps/api/core', () => ({
   },
 }));
 const { useLiveStore } = await import('../src/stores/live');
+const { useSettingsStore } = await import('../src/stores/settings');
 const { reportText } = await import('../src/report');
 const { i18n, errorText } = await import('../src/i18n');
+
+test('docking is off for legacy layouts and omits operator labels', () => {
+  const { widgets } = fillOverlay({
+    widgets: {
+      meter: { x: 0.3, y: 0.6, scale: 1.5 },
+      curve: { dock: 8, dockY: 2 },
+      status: { dock: dockModes.auto, dockY: 0 },
+      heads: { dock: dockModes.left },
+    },
+  });
+  expect(widgetLayout(widgets.meter)).toEqual({ x: 0.3, y: 0.6, scale: 1.5, dock: 0, dockY: -1 });
+  expect(widgets.curve.dock).toBe(dockModes.inside);
+  expect(widgets.curve.dockY).toBe(-1);
+  expect(widgets.status.dock).toBe(dockModes.auto);
+  expect(widgets.status.dockY).toBe(0);
+  expect(widgets.heads).not.toHaveProperty('dock');
+  const invalid = fillOverlay({ widgets: { meter: { x: NaN, scale: Infinity } } });
+  expect(invalid.widgets.meter.x).toBe(0.01);
+  expect(invalid.widgets.meter.scale).toBe(1);
+});
+
+function freshSettings(overlay = {}) {
+  setActivePinia(createPinia());
+  // The immediate language watcher sets the root element's language on store creation.
+  const document = globalThis.document;
+  let settings;
+  try {
+    globalThis.document ??= { documentElement: {} };
+    settings = useSettingsStore();
+  } finally {
+    if (!document) delete globalThis.document;
+  }
+  const initial = {
+    language: 'system',
+    overlay: fillOverlay(overlay),
+    outputDir: '/captures',
+    autoUpdateOperators: false,
+    operatorsUrl: '',
+  };
+  settings.saved = initial;
+  settings.draft = structuredClone(initial);
+  return settings;
+}
+
+test('a drag updates saved docking without overwriting pending edits', () => {
+  const settings = freshSettings();
+  settings.applyLayout({ meter: { dock: dockModes.right, dockY: 0.6 } });
+  expect(settings.dirty).toBe(false);
+  settings.draft.overlay.widgets.meter.dock = dockModes.auto;
+  settings.applyLayout({ meter: { dock: dockModes.inside, x: 0.7 } });
+  expect(settings.saved.overlay.widgets.meter.dock).toBe(dockModes.inside);
+  expect(settings.draft.overlay.widgets.meter.dock).toBe(dockModes.auto);
+  expect(settings.draft.overlay.widgets.meter.x).toBe(0.7);
+  expect(settings.dirty).toBe(true);
+});
+
+const customized = {
+  keepSeconds: 180,
+  widgets: {
+    meter: {
+      x: 0.43,
+      y: 0.5,
+      scale: 1.8,
+      dock: 1,
+      dockY: 0.6,
+      maxRows: 17,
+      columns: { hps: true },
+    },
+    status: { x: 0.12, dock: 2, opacity: 0.4, text: { size: 32 } },
+    curve: { dock: 3, width: 600, dualAxis: true, enabled: true },
+    heads: { enabled: true, offsetY: 31, scale: 1.6 },
+  },
+};
+
+function reportSavedLayout(store, { settings, base }) {
+  const edits = {};
+  for (const id of positionedIds) {
+    const layout = widgetLayout(settings.overlay.widgets[id]);
+    for (const [key, value] of Object.entries(layout)) {
+      if (base[id]?.[key] !== value) (edits[id] ??= {})[key] = value;
+    }
+  }
+  store.applyLayout(edits);
+}
+
+test('the control page resets only coordinates and docking, including after a delayed layout report', async () => {
+  const store = freshSettings(customized);
+  store.draft.overlay.widgets.meter.scale = 2.1;
+  store.draft.overlay.widgets.curve.dock = 2;
+  store.draft.outputDir = '/pending';
+  let request;
+  onSave = (args) => {
+    request = args;
+  };
+  expect(await store.restorePositions()).toBe(true);
+  const expected = fillOverlay(customized);
+  for (const id of positionedIds) {
+    expect(request.base[id]).toEqual({ scale: expected.widgets[id].scale });
+    const { x, y } = overlayDefaults.widgets[id];
+    Object.assign(expected.widgets[id], { x, y, dock: 0, dockY: -1 });
+  }
+  expect(request.settings.overlay).toEqual(expected);
+  expect(request.restore).toBe('positions');
+  expect(request.settings.outputDir).toBe('/captures');
+  reportSavedLayout(store, request);
+  expect(store.saved.overlay).toEqual(expected);
+  expect(store.draft.overlay.widgets.curve.dock).toBe(0);
+  expect(store.draft.overlay.widgets.meter.scale).toBe(2.1);
+  expect(store.draft.outputDir).toBe('/pending');
+  expect(store.dirty).toBe(true);
+});
+
+test('overlay defaults reset every widget and retention, with undo preserving unsaved edits', async () => {
+  const store = freshSettings(customized);
+  store.draft.outputDir = '/pending';
+  store.draft.overlay.widgets.curve.dock = 2;
+  store.draft.overlay.widgets.meter.opacity = 0.2;
+  const writes = [];
+  onSave = (args) => {
+    writes.push(args);
+    reportSavedLayout(store, args);
+  };
+  const undo = await store.restoreOverlayDefaults();
+  expect(writes[0].base).toEqual({});
+  expect(writes[0].restore).toBe('overlay');
+  expect(writes[0].settings.overlay).toEqual(overlayDefaults);
+  expect(store.saved.overlay).toEqual(overlayDefaults);
+  expect(store.overlayAtDefaults).toBe(true);
+  expect(store.saved.outputDir).toBe('/captures');
+  expect(store.saved.autoUpdateOperators).toBe(false);
+  expect(store.draft.outputDir).toBe('/pending');
+  expect(await undo()).toBe(true);
+  expect(store.saved.overlay).toEqual(fillOverlay(customized));
+  expect(store.draft.overlay.widgets.curve.dock).toBe(2);
+  expect(store.draft.overlay.widgets.meter.opacity).toBe(0.2);
+  expect(store.draft.outputDir).toBe('/pending');
+  expect(store.dirty).toBe(true);
+  const staleUndo = await store.restoreOverlayDefaults();
+  store.applyLayout({ status: { dock: 2 } });
+  expect(await staleUndo()).toBe(false);
+  expect(store.saved.overlay.widgets.status.dock).toBe(2);
+});
+
+test('a saved reset remains visible if the running overlay cannot receive it', async () => {
+  const store = freshSettings(customized);
+  onSave = (args) => {
+    reportSavedLayout(store, args);
+    throw { kind: 'overlayConfig', detail: 'delivery failed' };
+  };
+  expect(await store.restoreOverlayDefaults()).toBeUndefined();
+  expect(store.overlayAtDefaults).toBe(true);
+  expect(store.error).toContain('delivery failed');
+});
+
+test('a failed restore leaves the saved settings and draft unchanged', async () => {
+  const store = freshSettings(customized);
+  store.draft.overlay.keepSeconds = 60;
+  onSave = () => Promise.reject({ kind: 'writeSettings', path: 'test', detail: 'failed' });
+  expect(await store.restorePositions()).toBe(false);
+  expect(await store.restoreOverlayDefaults()).toBeUndefined();
+  expect(store.error).toContain('failed');
+  expect(store.saved.overlay).toEqual(fillOverlay(customized));
+  expect(store.draft.overlay.keepSeconds).toBe(60);
+});
 
 test('a timed setting survives both toggles across the supported range', () => {
   const config = ref();

@@ -13,6 +13,13 @@ use std::{
 pub const FILE_NAME: &str = "settings.json";
 pub type OverlayConfig = Map<String, Value>;
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RestoreScope {
+    Positions,
+    Overlay,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -52,7 +59,20 @@ impl Language {
 
 /// The widgets with a place of their own, and the fields a move or scale in the game changes.
 const PLACED: [&str; 3] = ["meter", "status", "curve"];
-const COORDINATES: [&str; 3] = ["x", "y", "scale"];
+const COORDINATES: [&str; 5] = ["x", "y", "scale", "dock", "dockY"];
+
+fn valid_coordinate(key: &str, value: &Value) -> bool {
+    let Some(number) = value.as_f64() else {
+        return false;
+    };
+    match key {
+        "dock" => matches!(number, 0.0 | 1.0 | 2.0 | 3.0),
+        "dockY" => number == -1.0 || (0.0..=1.0).contains(&number),
+        "x" | "y" => (0.0..=1.0).contains(&number),
+        "scale" => (0.25..=4.0).contains(&number),
+        _ => false,
+    }
+}
 
 #[derive(Deserialize)]
 pub struct LayoutReport {
@@ -169,9 +189,23 @@ impl Settings {
         &mut self,
         base: &OverlayConfig,
         mut disk: Self,
+        restore: Option<RestoreScope>,
     ) -> (OverlayConfig, OverlayConfig) {
-        let edits = self.take_layout(base);
+        let mut edits = self.take_layout(base);
         let mut current = disk.take_layout(&OverlayConfig::new());
+        // A reset touches only its own fields. Preserve disk-only widget options on
+        // a position reset and keep other tabs intact on both kinds of reset.
+        if let Some(scope) = restore {
+            match scope {
+                RestoreScope::Positions => {
+                    for fields in edits.values_mut().filter_map(Value::as_object_mut) {
+                        fields.remove("scale");
+                    }
+                }
+                RestoreScope::Overlay => disk.overlay = std::mem::take(&mut self.overlay),
+            }
+            *self = disk;
+        }
         for (id, fields) in &edits {
             if let Some(saved) = current.get_mut(id).and_then(Value::as_object_mut) {
                 saved.retain(|key, _| fields.get(key).is_none());
@@ -196,7 +230,7 @@ impl Settings {
                     let mut edits = Map::new();
                     for key in COORDINATES {
                         if let Some(value) = widget.remove(key)
-                            && value.is_number()
+                            && valid_coordinate(key, &value)
                             && Some(&value) != base.get(id).and_then(|widget| widget.get(key))
                         {
                             edits.insert(key.into(), value);
@@ -220,7 +254,7 @@ impl Settings {
             let Some(coords) = position.as_object_mut() else {
                 return false;
             };
-            coords.retain(|key, value| COORDINATES.contains(&key.as_str()) && value.is_number());
+            coords.retain(|key, value| valid_coordinate(key, value));
             if coords.is_empty() {
                 return false;
             }
@@ -414,6 +448,24 @@ mod tests {
     }
 
     #[test]
+    fn invalid_drag_fields_never_replace_a_saved_position() {
+        let mut settings = Settings::default();
+        let initial = serde_json::from_str(r#"{"meter":{"x":0.5,"y":0.25,"scale":1.25}}"#).unwrap();
+        settings.merge_layout(initial);
+        let bad =
+            serde_json::from_str(r#"{"meter":{"x":-1,"y":1.5,"scale":0,"dock":2,"dockY":0.0}}"#)
+                .unwrap();
+        assert_eq!(
+            Value::Object(settings.merge_layout(bad)),
+            serde_json::json!({"meter":{"dock":2,"dockY":0.0}})
+        );
+        assert_eq!(
+            settings.overlay["widgets"]["meter"],
+            serde_json::json!({"x":0.5,"y":0.25,"scale":1.25,"dock":2,"dockY":0.0})
+        );
+    }
+
+    #[test]
     fn saving_a_form_does_not_send_or_reset_unedited_layout() {
         let settings = |overlay: &str| Settings {
             overlay: serde_json::from_str(overlay).unwrap(),
@@ -422,7 +474,7 @@ mod tests {
         let disk = settings(r#"{"widgets":{"meter":{"x":0.7,"scale":1.5}}}"#);
         let base = serde_json::from_str(r#"{"meter":{"x":0.1,"y":0.2,"scale":1}}"#).unwrap();
         let mut form = settings(r#"{"widgets":{"meter":{"x":0.1,"y":0.2,"scale":2,"maxRows":5}}}"#);
-        let (update, edits) = form.prepare_save(&base, disk);
+        let (update, edits) = form.prepare_save(&base, disk, None);
         assert_eq!(
             Value::Object(update),
             serde_json::json!({"widgets":{"meter":{"scale":2,"maxRows":5}}})
@@ -438,6 +490,102 @@ mod tests {
     }
 
     #[test]
+    fn position_reset_keeps_a_concurrent_scale_but_full_reset_replaces_it() {
+        let mut order = LayoutOrder::default();
+        let before = order.start();
+        let layout = |text| serde_json::from_str::<OverlayConfig>(text).unwrap();
+        let mut disk = Settings::default();
+        disk.merge_layout(layout(
+            r#"{"meter":{"x":0.4,"scale":2,"dock":2,"dockY":0.5}}"#,
+        ));
+        let mut form = Settings::default();
+        form.merge_layout(layout(
+            r#"{"meter":{"x":0.01,"y":0.2,"scale":1.5,"dock":0,"dockY":-1}}"#,
+        ));
+        disk.output_dir = "/latest".to_owned();
+        disk.overlay["widgets"]["meter"]["customStyle"] = Value::from("preserve");
+        let (live, edits) = form.prepare_save(
+            &layout(r#"{"meter":{"scale":1.5}}"#),
+            disk,
+            Some(RestoreScope::Positions),
+        );
+        assert_eq!(form.output_dir, "/latest");
+        assert_eq!(form.overlay["widgets"]["meter"]["customStyle"], "preserve");
+        let reset = order.form_saved(&edits);
+        assert_eq!(form.overlay["widgets"]["meter"]["scale"], 2);
+        assert_eq!(
+            live["widgets"]["meter"],
+            serde_json::json!({"x":0.01,"y":0.2,"dock":0,"dockY":-1,"customStyle":"preserve"})
+        );
+        let late = |revision| LayoutReport {
+            revision,
+            layout: layout(r#"{"meter":{"x":0.8,"scale":2.5,"dock":1,"dockY":0.9}}"#),
+        };
+        assert_eq!(
+            order.accept(late(before))["meter"],
+            serde_json::json!({"scale":2.5})
+        );
+
+        let mut defaults = form.clone();
+        defaults.merge_layout(layout(r#"{"meter":{"scale":1}}"#));
+        defaults.output_dir.clear();
+        let (live, edits) =
+            defaults.prepare_save(&OverlayConfig::new(), form, Some(RestoreScope::Overlay));
+        assert_eq!(defaults.output_dir, "/latest");
+        order.form_saved(&edits);
+        assert_eq!(live["widgets"]["meter"]["scale"], 1);
+        assert!(
+            order.accept(late(reset))["meter"]
+                .as_object()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn docking_survives_a_stale_form_and_does_not_erase_the_inside_position() {
+        let dir = scratch("docking");
+        let path = dir.join(FILE_NAME);
+        let mut order = LayoutOrder::default();
+        let revision = order.start();
+        let layout = |text| serde_json::from_str::<OverlayConfig>(text).unwrap();
+        let base = layout(r#"{"meter":{"x":0.25,"y":0.2,"dock":0,"dockY":-1}}"#);
+        let mut form = Settings::default();
+        form.merge_layout(base.clone());
+        let mut disk = form.clone();
+        let drag = layout(
+            r#"{"meter":{"dock":2.0,"dockY":0.4},"heads":{"dock":1},"curve":{"dock":4,"dockY":2}}"#,
+        );
+        let merged = disk.merge_layout(order.accept(LayoutReport {
+            revision,
+            layout: drag,
+        }));
+        assert_eq!(merged, layout(r#"{"meter":{"dock":2.0,"dockY":0.4}}"#));
+        form.merge_layout(layout(r#"{"meter":{"scale":1.5}}"#));
+        let (live, _) = form.prepare_save(&base, disk, None);
+        assert_eq!(live, layout(r#"{"widgets":{"meter":{"scale":1.5}}}"#));
+        save(&path, &form).unwrap();
+        let mut restored = load(&path).unwrap();
+        let persisted = &restored.overlay["widgets"]["meter"];
+        assert_eq!(
+            persisted,
+            &serde_json::json!({"x":0.25,"y":0.2,"dock":2.0,"dockY":0.4,"scale":1.5})
+        );
+        let reset = layout(r#"{"meter":{"dock":0,"dockY":-1}}"#);
+        order.form_saved(&reset);
+        restored.merge_layout(reset);
+        let late = order.accept(LayoutReport {
+            revision,
+            layout: layout(r#"{"meter":{"dock":1,"dockY":0.8,"scale":2}}"#),
+        });
+        assert_eq!(
+            restored.merge_layout(late),
+            layout(r#"{"meter":{"scale":2}}"#)
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn delayed_overlay_updates_keep_newer_form_edits_on_disk() {
         let dir = scratch("layout-order");
         let path = dir.join(FILE_NAME);
@@ -450,7 +598,7 @@ mod tests {
         let base = serde_json::from_str(r#"{"meter":{"x":0.1,"scale":1}}"#).unwrap();
         let mut form = settings;
         form.merge_layout(serde_json::from_str(r#"{"meter":{"scale":2}}"#).unwrap());
-        let (_, edits) = form.prepare_save(&base, load(&path).unwrap());
+        let (_, edits) = form.prepare_save(&base, load(&path).unwrap(), None);
         save(&path, &form).unwrap();
         let saved = order.form_saved(&edits);
 

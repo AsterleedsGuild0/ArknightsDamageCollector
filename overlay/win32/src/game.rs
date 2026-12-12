@@ -1,12 +1,15 @@
 //! Finds the official client's window and its client area in screen pixels.
-use crate::view::Rect;
+use crate::{placement::Space, view::Rect};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use windows_sys::{
     Win32::{
         Foundation::{HWND, LPARAM, POINT, RECT, S_OK},
         Graphics::{
             Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
-            Gdi::ClientToScreen,
+            Gdi::{
+                ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+                MonitorFromWindow,
+            },
         },
         System::{
             LibraryLoader::{GetModuleHandleW, GetProcAddress},
@@ -186,7 +189,25 @@ fn covering_bounds(hwnd: HWND) -> Option<Rect> {
         {
             return None;
         }
-        // The visible frame excludes the invisible resize borders of GetWindowRect.
+    }
+    visible_frame(hwnd)
+}
+
+impl From<RECT> for Rect {
+    fn from(r: RECT) -> Self {
+        Self {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        }
+    }
+}
+
+/// DWM excludes the invisible resize borders included by GetWindowRect.
+pub fn visible_frame(hwnd: HWND) -> Option<Rect> {
+    // SAFETY: Both out buffers point to the live RECT and invalid windows fail harmlessly.
+    unsafe {
         let mut bounds = RECT::default();
         let framed = DwmGetWindowAttribute(
             hwnd,
@@ -197,13 +218,25 @@ fn covering_bounds(hwnd: HWND) -> Option<Rect> {
         if !framed && GetWindowRect(hwnd, &mut bounds) == 0 {
             return None;
         }
-        Some(Rect {
-            left: bounds.left,
-            top: bounds.top,
-            right: bounds.right,
-            bottom: bounds.bottom,
-        })
+        Some(bounds.into())
     }
+}
+
+/// Work area of the monitor with the largest intersection, excluding taskbars.
+pub fn dock_space(hwnd: HWND) -> Option<Space> {
+    let frame = visible_frame(hwnd)?;
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: The monitor comes from the window and info is a sized out buffer.
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 {
+            return None;
+        }
+    }
+    Space::on_monitor(frame, info.rcWork.into(), info.rcMonitor.into())
 }
 
 /// The pointer in screen pixels, if known.

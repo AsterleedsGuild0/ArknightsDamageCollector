@@ -77,6 +77,13 @@ do {
                "The Swift layout wire envelope matches the upstream revision and layout contract")
     layouts.append(6, "heads", ["x": 0.2]); layouts.append(6, "meter", ["color": 1, "x": .nan])
     try expect(layouts.take() == nil, "Only finite placed coordinates enter the bounded output queue")
+    layouts.append(7, "meter", ["dock": 2, "dockY": 0.25])
+    layouts.append(8, "meter", ["dockY": 0.75])
+    layouts.append(8, "heads", ["dock": 1])
+    let pendingSide = layouts.take(), pendingHeight = layouts.take()
+    try expect(pendingSide?.revision == 7 && pendingSide?.layout == ["meter": ["dock": 2]] &&
+               pendingHeight?.revision == 8 && pendingHeight?.layout == ["meter": ["dockY": 0.75]],
+               "Dock changes and outside heights retain their independent form revisions")
 
     func row(_ id: String, damage: Double, healing: Double?, rate: Double?) -> LiveRow {
         LiveRow(id: id, name: id, total: damage, averageDps: damage, recentDps: rate,
@@ -84,6 +91,21 @@ do {
                 physical: damage, arts: 0, trueDamage: 0, elemental: 0, share: 0.5)
     }
     let history = OverlayHistory()
+    let narrowHistory = OverlayHistory()
+    var big = LivePresentation(phase: "live", gameSeconds: 1, round: 1)
+    big.rows = [row("char_test", damage: 2_000_000, healing: 1_000_000, rate: 1_000_000)]
+    narrowHistory.observe(big, now: 1)
+    big.gameSeconds = 2
+    narrowHistory.observe(big, now: 2)
+    var narrowValues = config.widget("curve").values
+    narrowValues["dualAxis"] = true
+    narrowValues["scale"] = 0.68
+    let narrowChart = overlayCurve(narrowHistory, widget: OverlayWidget(id: "curve", values: narrowValues),
+                                   chinese: true, maxWidth: 96)
+    try expect(narrowChart.operations.allSatisfy { op in
+        if case let .text(_, rect, _, _) = op { return rect.minX >= 0 && rect.maxX <= narrowChart.size.width }
+        return true
+    }, "High DPS and HPS ticks stay inside narrow chart margins")
     var snapshot = LivePresentation(phase: "live", gameSeconds: 1, round: 1)
     snapshot.rows = [row("char_guard", damage: 200, healing: 0, rate: 10), row("char_medic", damage: 10, healing: 100, rate: 20)]
     snapshot.recentDps = 30; snapshot.recentHps = 15
@@ -418,5 +440,6 @@ do {
     }
     try expect(nonFiniteMeterText.contains("—") && !nonFiniteMeterText.contains("—/s"),
                "Non-finite rates render as unavailable without a trailing unit suffix")
+    try checkDocking(resources: URL(fileURLWithPath: CommandLine.arguments[1]).deletingLastPathComponent(), expect: expect)
     print("Native overlay: \(checks) assertions passed; synthetic fixtures only")
 } catch { fputs("\(error)\n", stderr); exit(1) }

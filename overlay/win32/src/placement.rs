@@ -1,0 +1,534 @@
+//! Screen coordinates, independent of Win32. Only explicit gestures change saved positions.
+use crate::{
+    config::{Config, Dock, Position, WidgetId},
+    view::Rect,
+};
+
+type Point = (i32, i32);
+const GAP: i32 = 6;
+
+/// The visible game frame includes the title bar. The client area remains the scale reference.
+#[derive(Clone, Copy, Debug)]
+pub struct Space {
+    pub frame: Rect,
+    pub work: Rect,
+}
+
+impl Space {
+    /// Some desktops report a work area spanning several displays. Only use the part
+    /// on the game's monitor, and fall back inside if the rectangles disagree.
+    pub fn on_monitor(frame: Rect, work: Rect, monitor: Rect) -> Option<Self> {
+        let work = Rect {
+            left: work.left.max(monitor.left),
+            top: work.top.max(monitor.top),
+            right: work.right.min(monitor.right),
+            bottom: work.bottom.min(monitor.bottom),
+        };
+        if work.left.max(frame.left) >= work.right.min(frame.right)
+            || work.top.max(frame.top) >= work.bottom.min(frame.bottom)
+        {
+            return None;
+        }
+        Some(Self { frame, work })
+    }
+
+    /// Prefer a full-size layout on either side. Below 96 px a compact table is unreadable.
+    pub fn compact_width(self, preference: Dock, natural: i32) -> Option<i32> {
+        let left = self.frame.left - self.work.left - GAP;
+        let right = self.work.right - self.frame.right - GAP;
+        let widest = left.max(right);
+        if widest < 96 || widest >= natural {
+            return None;
+        }
+        match preference {
+            Dock::Inside => None,
+            Dock::Left if left >= 96 => Some(left),
+            Dock::Right if right >= 96 => Some(right),
+            _ => Some(widest),
+        }
+    }
+
+    fn side(self, preference: Dock, (width, height): Point, used: [i32; 2]) -> Option<usize> {
+        let free = [
+            self.frame.left - self.work.left,
+            self.work.right - self.frame.right,
+        ];
+        let first = match preference {
+            Dock::Inside => return None,
+            Dock::Left => 0,
+            Dock::Right => 1,
+            Dock::Auto => usize::from(free[1] >= free[0]),
+        };
+        [first, 1 - first].into_iter().find(|&side| {
+            free[side] >= width + GAP && used[side] + height <= self.work.bottom - self.work.top
+        })
+    }
+}
+
+struct Item {
+    id: WidgetId,
+    position: Position,
+    size: Point,
+}
+
+pub fn inside(client: Rect, position: Position, size: Point) -> Point {
+    (
+        span(client.left, client.right, position.x, size.0),
+        span(client.top, client.bottom, position.y, size.1),
+    )
+}
+
+/// Place independent inside widgets as before. Pack each outside column in desired height order.
+/// A temporary fallback never overwrites the saved side or either anchor.
+pub fn targets(
+    client: Rect,
+    space: Option<Space>,
+    widgets: impl Iterator<Item = (WidgetId, Position, Point)>,
+) -> [Option<Point>; WidgetId::PLACED.len()] {
+    let mut result = [None; WidgetId::PLACED.len()];
+    let mut docked = Vec::new();
+    for (id, position, size) in widgets {
+        result[id as usize] = Some(inside(client, position, size));
+        if position.dock != Dock::Inside && space.is_some() {
+            docked.push(Item { id, position, size });
+        }
+    }
+    let Some(space) = space else { return result };
+    // Place the widest first so a narrow widget can still use the other side.
+    docked.sort_by_key(|item| (-item.size.0, item.position.dock == Dock::Auto));
+    let mut columns: [Vec<_>; 2] = [vec![], vec![]];
+    let mut used = [0; 2];
+    for Item { id, position, size } in docked {
+        let Some(side) = space.side(position.dock, size, used) else {
+            continue;
+        };
+        let x = if side == 0 {
+            space.frame.left - GAP - size.0
+        } else {
+            space.frame.right + GAP
+        };
+        let y = if position.dock_y < 0.0 {
+            position.y
+        } else {
+            position.dock_y
+        };
+        let top = span(client.top, client.bottom, y, size.1);
+        columns[side].push((id, x, top, size.1));
+        used[side] += size.1 + GAP;
+    }
+    for (mut column, mut remaining) in columns.into_iter().zip(used) {
+        column.sort_by_key(|&(id, _, top, _)| (top, id));
+        let mut next = space.work.top;
+        for (id, x, top, height) in column {
+            // Reserve space below for the rest before clamping this widget.
+            let y = top.clamp(next, space.work.bottom - (remaining - GAP));
+            result[id as usize] = Some((x, y));
+            next = y + height + GAP;
+            remaining -= height + GAP;
+        }
+    }
+    result
+}
+
+/// The cursor crosses the actual window edge. Recompute from the press on each move:
+/// crossing back and forth during one drag must not destroy the last inside position.
+pub struct Drag {
+    pub id: WidgetId,
+    pub baseline: Position,
+    // A form save rebases the report, never the physical start of the gesture.
+    original: Position,
+    moved: (bool, bool),
+    offset: Point,
+    press: Point,
+    last: Point,
+}
+
+impl Drag {
+    pub fn new(id: WidgetId, baseline: Position, at: Point, offset: Point) -> Self {
+        let press = (at.0 + offset.0, at.1 + offset.1);
+        Self {
+            id,
+            baseline,
+            original: baseline,
+            moved: (false, false),
+            offset,
+            press,
+            last: press,
+        }
+    }
+
+    pub fn move_to(
+        &mut self,
+        cursor: Point,
+        size: Point,
+        client: Rect,
+        frame: Rect,
+    ) -> Option<Position> {
+        // Releases and stationary polls must not undo an intervening form save.
+        if cursor == self.last {
+            return None;
+        }
+        self.last = cursor;
+        self.moved.0 |= cursor.0 != self.press.0;
+        self.moved.1 |= cursor.1 != self.press.1;
+        let mut position = self.baseline;
+        let side = |x| {
+            if x < frame.left {
+                Dock::Left
+            } else if x >= frame.right {
+                Dock::Right
+            } else {
+                Dock::Inside
+            }
+        };
+        let edge = side(cursor.0);
+        let y = fraction(cursor.1 - self.offset.1, client.top, client.bottom, size.1);
+        if cursor == self.press && self.original.dock != Dock::Inside {
+            position.dock = self.original.dock;
+            if self.moved.1 {
+                position.dock_y = self.original.dock_y;
+            }
+        } else if edge == Dock::Inside {
+            let entering = self.original.dock != Dock::Inside;
+            position.dock = Dock::Inside;
+            if entering || cursor.0 != self.press.0 {
+                position.x = fraction(cursor.0 - self.offset.0, client.left, client.right, size.0);
+            } else if self.moved.0 {
+                position.x = self.original.x;
+            }
+            if entering || cursor.1 != self.press.1 {
+                position.y = y;
+            } else if self.moved.1 {
+                position.y = self.original.y;
+            }
+        } else {
+            // A vertical adjustment on the fallback side must retain Auto or the preferred side.
+            let same = position.dock != Dock::Inside && side(self.press.0) == edge;
+            if !same {
+                position.dock = edge;
+            }
+            if !same || cursor.1 != self.press.1 {
+                position.dock_y = y;
+            }
+        }
+        Some(position)
+    }
+
+    pub fn changes(&self, config: &Config) -> impl Iterator<Item = (&'static str, f32)> {
+        let before = self.baseline;
+        let after = config.common(self.id).position;
+        [
+            ("x", before.x, after.x),
+            ("y", before.y, after.y),
+            (
+                "dock",
+                u8::from(before.dock) as f32,
+                u8::from(after.dock) as f32,
+            ),
+            ("dockY", before.dock_y, after.dock_y),
+        ]
+        .into_iter()
+        .filter_map(|(key, before, after)| (before != after).then_some((key, after)))
+    }
+}
+
+/// The top-left coordinate placing a widget of `size` at `fraction` of `from..to`, kept inside.
+fn span(from: i32, to: i32, fraction: f32, size: i32) -> i32 {
+    from + (((to - from) as f32 * fraction).round() as i32)
+        .min(to - from - size)
+        .max(0)
+}
+
+/// The fraction of `from..to` that `span` turns into `at`, for a widget of `size` kept inside.
+fn fraction(at: i32, from: i32, to: i32, size: i32) -> f32 {
+    let length = to - from;
+    if length <= 0 {
+        return 0.0;
+    }
+    (at - from).clamp(0, (length - size).max(0)) as f32 / length as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::options::{self, Command};
+    const CLIENT: Rect = Rect {
+        left: 400,
+        top: 100,
+        right: 1200,
+        bottom: 700,
+    };
+    const FRAME: Rect = Rect {
+        left: 396,
+        top: 70,
+        right: 1204,
+        bottom: 704,
+    };
+
+    #[test]
+    fn only_narrow_docks_get_a_temporary_fitted_width() {
+        let mut space = Space {
+            frame: Rect {
+                left: 55,
+                top: 88,
+                right: 1335,
+                bottom: 844,
+            },
+            work: Rect {
+                left: 0,
+                top: 75,
+                right: 1512,
+                bottom: 949,
+            },
+        };
+        assert_eq!(space.compact_width(Dock::Inside, 363), None);
+        assert_eq!(space.compact_width(Dock::Right, 61), None);
+        assert_eq!(space.compact_width(Dock::Right, 363), Some(171));
+        assert_eq!(space.compact_width(Dock::Left, 449), Some(171));
+        space.frame.left += 61;
+        space.frame.right += 61;
+        assert_eq!(space.compact_width(Dock::Auto, 449), Some(110));
+        space.frame.left = 101;
+        space.frame.right = 1411;
+        assert_eq!(space.compact_width(Dock::Right, 449), None);
+        space.frame.left = 102;
+        assert_eq!(space.compact_width(Dock::Left, 449), Some(96));
+        space.frame.left = 500;
+        assert_eq!(space.compact_width(Dock::Right, 449), None);
+    }
+
+    #[test]
+    fn both_platforms_use_the_same_window_geometry() {
+        #[derive(serde::Deserialize)]
+        struct Case {
+            name: String,
+            work: [i32; 4],
+            monitor: Option<[i32; 4]>,
+            items: Vec<serde_json::Value>,
+        }
+        let cases: Vec<Case> =
+            serde_json::from_str(include_str!("../../docking-cases.json")).unwrap();
+        for case in cases {
+            let rect = |[left, top, right, bottom]: [i32; 4]| Rect {
+                left,
+                top,
+                right,
+                bottom,
+            };
+            let work = rect(case.work);
+            let space = Space::on_monitor(FRAME, work, case.monitor.map(rect).unwrap_or(work));
+            let widgets = WidgetId::PLACED
+                .into_iter()
+                .zip(&case.items)
+                .map(|(id, item)| {
+                    let config =
+                        Config::from_value(serde_json::json!({"widgets": { (id.key()): item }}))
+                            .unwrap();
+                    (
+                        id,
+                        config.common(id).position,
+                        serde_json::from_value(item["size"].clone()).unwrap(),
+                    )
+                });
+            let result = targets(CLIENT, space, widgets);
+            for (got, item) in result.into_iter().zip(&case.items) {
+                assert_eq!(serde_json::json!(got), item["at"], "{}", case.name);
+            }
+        }
+    }
+
+    #[test]
+    fn dragging_across_a_negative_origin_monitor_keeps_every_outside_panel_on_screen() {
+        let work = Rect {
+            left: -1920,
+            top: -140,
+            right: 0,
+            bottom: 900,
+        };
+        for left in (-1920..=-1000).step_by(10) {
+            let frame = Rect {
+                left,
+                top: -130,
+                right: left + 1000,
+                bottom: 810,
+            };
+            let space = Some(Space { frame, work });
+            for scale in [1, 2, 3] {
+                for dock in [Dock::Left, Dock::Right, Dock::Auto] {
+                    let position = Position {
+                        dock,
+                        ..Position::inside(0.1, 0.7)
+                    };
+                    let sizes = [
+                        (280 * scale, 180 * scale),
+                        (110 * scale, 40 * scale),
+                        (310 * scale, 160 * scale),
+                    ];
+                    let items = WidgetId::PLACED
+                        .into_iter()
+                        .zip(sizes)
+                        .map(|(id, size)| (id, position, size));
+                    let result = targets(frame, space, items);
+                    let mut outside = Vec::new();
+                    for (point, (width, height)) in result.into_iter().zip(sizes) {
+                        let (x, y) = point.unwrap();
+                        if x >= frame.left && x + width <= frame.right {
+                            continue;
+                        }
+                        assert!(
+                            x >= work.left
+                                && x + width <= work.right
+                                && y >= work.top
+                                && y + height <= work.bottom
+                        );
+                        assert!(x + width + GAP == frame.left || x == frame.right + GAP);
+                        for &(l, t, r, b) in &outside {
+                            assert!(
+                                x + width <= l || x >= r || y + height + GAP <= t || y >= b + GAP
+                            );
+                        }
+                        outside.push((x, y, x + width, y + height));
+                    }
+                    assert!(!outside.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dragging_out_and_back_preserves_the_inside_anchor_until_drop() {
+        let id = WidgetId::Meter;
+        let mut config = Config::default();
+        let start = Position::inside(0.25, 0.2);
+        let mut drag = Drag::new(id, start, (600, 220), (20, 10));
+        let size = (160, 90);
+        assert!(drag.move_to((620, 230), size, CLIENT, FRAME).is_none());
+        let inside = drag.move_to((900, 350), size, CLIENT, FRAME).unwrap();
+        assert_eq!(inside.dock, Dock::Inside);
+        let right = drag.move_to((1220, 350), size, CLIENT, FRAME).unwrap();
+        assert_eq!(
+            (right.dock, right.dock_y, right.x, right.y),
+            (Dock::Right, 0.4, start.x, start.y)
+        );
+        config.common_mut(id).position = right;
+        let message = crate::config::layout_message(id, 5, drag.changes(&config)).unwrap();
+        let report: serde_json::Value =
+            serde_json::from_str(message.strip_prefix("layout ").unwrap()).unwrap();
+        assert_eq!(
+            report["layout"]["meter"],
+            serde_json::json!({"dock": 2.0, "dockY": 0.4})
+        );
+        let mut drag = Drag::new(id, right, (1210, 340), (20, 10));
+        let left = drag.move_to((390, 350), size, CLIENT, FRAME).unwrap();
+        assert_eq!(left.dock, Dock::Left);
+        let back = drag.move_to((820, 410), size, CLIENT, FRAME).unwrap();
+        assert_eq!((back.dock, back.x, back.y), (Dock::Inside, 0.5, 0.5));
+        assert!(drag.move_to((820, 410), size, CLIENT, FRAME).is_none());
+    }
+
+    #[test]
+    fn a_vertical_drag_on_a_fallback_preserves_the_requested_side() {
+        for dock in [Dock::Auto, Dock::Right, Dock::Left] {
+            let start = Position {
+                dock,
+                ..Position::inside(0.2, 0.2)
+            };
+            let mut drag = Drag::new(WidgetId::Meter, start, (230, 220), (10, 10));
+            let updated = drag.move_to((240, 350), (160, 90), CLIENT, FRAME).unwrap();
+            assert_eq!(
+                updated,
+                Position {
+                    dock_y: 0.4,
+                    ..start
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn form_revision_during_a_drag_rebases_only_the_edited_fields() {
+        let id = WidgetId::Meter;
+        let mut config = Config::default();
+        let mut drag = Drag::new(id, config.common(id).position, (408, 220), (10, 10));
+        let cursor = (1260, 410);
+        config.common_mut(id).position = drag.move_to(cursor, (150, 80), CLIENT, FRAME).unwrap();
+        let (revision, saved) = drag_update(
+            &mut drag,
+            &config,
+            r#"update {"revision":6,"config":{"widgets":{"meter":{"dock":1,"scale":1.5}}}}"#,
+        );
+        assert_eq!(saved.common(id).position.dock, Dock::Left);
+        assert!(drag.move_to(cursor, (150, 80), CLIENT, FRAME).is_none());
+        assert_eq!(
+            crate::config::layout_message(id, revision, drag.changes(&saved)).as_deref(),
+            Some(r#"layout {"layout":{"meter":{"dockY":0.5}},"revision":6}"#)
+        );
+    }
+
+    #[test]
+    fn a_dragged_position_maps_back_to_the_same_place() {
+        let (from, to, size) = (100, 1100, 200);
+        for at in [100, 101, 350, 899, 900] {
+            assert_eq!(span(from, to, fraction(at, from, to, size), size), at);
+        }
+        // Dragged past either edge, the widget stays inside.
+        assert_eq!(span(from, to, fraction(40, from, to, size), size), 100);
+        assert_eq!(span(from, to, fraction(1000, from, to, size), size), 900);
+    }
+
+    fn drag_update(drag: &mut Drag, config: &Config, line: &str) -> (u64, Config) {
+        let Some(Ok(Command::Update(update))) = options::command(line) else {
+            panic!("expected a live form update");
+        };
+        (
+            update.revision,
+            update.apply(config, Some((drag.id, &mut drag.baseline))),
+        )
+    }
+
+    #[test]
+    fn releasing_at_the_press_position_after_a_reset_reports_the_move_back() {
+        let id = WidgetId::Meter;
+        let mut config = Config::parse(r#"{"widgets":{"meter":{"x":0.4,"y":0.3}}}"#).unwrap();
+        let mut drag = Drag::new(id, Position::inside(0.4, 0.3), (400, 300), (0, 0));
+        let area = Rect {
+            left: 0,
+            top: 0,
+            right: 1000,
+            bottom: 1000,
+        };
+        config.common_mut(id).position = drag.move_to((600, 500), (100, 100), area, area).unwrap();
+
+        let (revision, mut config) = drag_update(
+            &mut drag,
+            &config,
+            r#"update {"revision":2,"config":{"widgets":{"meter":{"x":0.01}}}}"#,
+        );
+        assert_eq!(
+            crate::config::layout_message(id, revision, drag.changes(&config)).as_deref(),
+            Some(r#"layout {"layout":{"meter":{"y":0.5}},"revision":2}"#)
+        );
+
+        config.common_mut(id).position = drag.move_to((400, 300), (100, 100), area, area).unwrap();
+        assert_eq!(
+            crate::config::layout_message(id, revision, drag.changes(&config)).as_deref(),
+            Some(r#"layout {"layout":{"meter":{"x":0.4}},"revision":2}"#)
+        );
+    }
+
+    #[test]
+    fn scale_and_other_widget_edits_do_not_absorb_an_unsaved_drag() {
+        let id = WidgetId::Meter;
+        let config = Config::parse(r#"{"widgets":{"meter":{"x":0.6,"y":0.5}}}"#).unwrap();
+        let mut drag = Drag::new(id, Position::inside(0.4, 0.3), (400, 300), (0, 0));
+        let (revision, config) = drag_update(
+            &mut drag,
+            &config,
+            r#"update {"revision":3,"config":{"widgets":{"meter":{"scale":2},"status":{"y":0.2}}}}"#,
+        );
+        assert_eq!(
+            crate::config::layout_message(id, revision, drag.changes(&config)).as_deref(),
+            Some(r#"layout {"layout":{"meter":{"x":0.6,"y":0.5}},"revision":3}"#)
+        );
+    }
+}

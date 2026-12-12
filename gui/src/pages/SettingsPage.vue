@@ -1,6 +1,12 @@
 <script setup lang="ts">
-import { mdiAccountGroupOutline, mdiChartBoxOutline, mdiFolderOutline, mdiRefresh } from '@mdi/js';
-import { computed, ref } from 'vue';
+import {
+  mdiAccountGroupOutline,
+  mdiChartBoxOutline,
+  mdiFolderOutline,
+  mdiRefresh,
+  mdiRestore,
+} from '@mdi/js';
+import { computed, ref, shallowRef } from 'vue';
 import { useI18n } from 'vue-i18n';
 import OverlaySettings from '../components/OverlaySettings.vue';
 import { errorText } from '../i18n';
@@ -16,6 +22,19 @@ const overlay = useOverlayStore();
 const live = useLiveStore();
 const tab = ref<'overlay' | 'capture' | 'operators'>('overlay');
 const saved = ref(false);
+const restored = ref(false);
+const undo = shallowRef<() => Promise<boolean>>();
+
+async function restoreDefaults() {
+  saved.value = false;
+  undo.value = await settings.restoreOverlayDefaults();
+  restored.value = !!undo.value;
+}
+
+async function undoRestore() {
+  restored.value = false;
+  await undo.value?.();
+}
 
 /** A source by its host, which is enough to tell GitHub, jsDelivr, and a mirror apart. */
 function source(url: string) {
@@ -51,6 +70,7 @@ const outcomeText = computed(() => {
 });
 
 async function save() {
+  restored.value = false;
   saved.value = await settings.save();
 }
 </script>
@@ -70,7 +90,7 @@ async function save() {
 
     <v-card-text v-if="settings.draft">
       <v-tabs-window v-model="tab">
-        <v-tabs-window-item value="overlay">
+        <v-tabs-window-item value="overlay" :inert="settings.saving">
           <OverlaySettings />
         </v-tabs-window-item>
 
@@ -153,9 +173,18 @@ async function save() {
       <v-alert type="error" variant="tonal">{{ settings.error }}</v-alert>
     </v-card-text>
 
-    <v-card-actions>
+    <v-card-actions class="flex-wrap">
+      <v-btn
+        v-if="tab === 'overlay' && settings.draft"
+        :prepend-icon="mdiRestore"
+        variant="tonal"
+        :disabled="settings.saving || settings.overlayAtDefaults"
+        @click="restoreDefaults"
+      >
+        {{ t('settings.restoreDefaults') }}
+      </v-btn>
       <v-spacer />
-      <v-btn variant="text" :disabled="!settings.dirty" @click="settings.revert">
+      <v-btn variant="text" :disabled="!settings.dirty || settings.saving" @click="settings.revert">
         {{ t('settings.revert') }}
       </v-btn>
       <v-btn
@@ -170,4 +199,12 @@ async function save() {
     </v-card-actions>
   </v-card>
   <v-snackbar v-model="saved" timeout="2000">{{ t('settings.saved') }}</v-snackbar>
+  <v-snackbar v-model="restored" location="top end" min-width="0" timeout="6000">
+    {{ t('settings.defaultsRestored') }}
+    <template #actions>
+      <v-btn v-if="settings.overlayAtDefaults" :disabled="settings.saving" @click="undoRestore">
+        {{ t('settings.undo') }}
+      </v-btn>
+    </template>
+  </v-snackbar>
 </template>

@@ -159,13 +159,14 @@ async fn save_settings(
     session: State<'_, Session>,
     mut settings: Settings,
     base: OverlayConfig,
+    restore: Option<settings::RestoreScope>,
 ) -> Result<(), Error> {
     settings.validate()?;
     let path = settings_path(&app)?;
     let mut lifecycle = lock(&session.lifecycle);
     let (update, revision) = {
         let mut order = lock(&session.settings);
-        let (update, edits) = settings.prepare_save(&base, read_settings(&path)?);
+        let (update, edits) = settings.prepare_save(&base, read_settings(&path)?, restore);
         write_settings(&path, &settings)?;
         let revision = order.form_saved(&edits);
         notify_layout(&app, &edits);

@@ -2,9 +2,19 @@ import { defineStore } from 'pinia';
 import { computed, ref, toRaw, watch } from 'vue';
 import { type Language, type Settings, loadSettings, saveSettings } from '../api';
 import { applyLanguage, errorText } from '../i18n';
-import { fillOverlay, positionedIds, type Layout, type OverlayConfig } from '../overlayConfig';
+import {
+  fillOverlay,
+  layoutKeys,
+  overlayDefaults,
+  positionedIds,
+  widgetLayout,
+  type Layout,
+  type OverlayConfig,
+} from '../overlayConfig';
 
 type DisplaySettings = Omit<Settings, 'overlay'> & { overlay: OverlayConfig };
+type Restore = { scope: 'positions' } | { scope: 'overlay'; draft: OverlayConfig };
+const positionKeys = ['x', 'y', 'dock', 'dockY'] as const;
 
 /** Saved and draft have the same filled shape (including the eight palette slots). Compare
  * their values without depending on IPC object key order or serializing the form on each edit. */
@@ -29,6 +39,11 @@ export const useSettingsStore = defineStore('settings', () => {
   const saving = ref(false);
 
   const dirty = computed(() => !sameDisplay(draft.value, saved.value));
+  const overlayAtDefaults = computed(
+    () =>
+      sameDisplay(saved.value?.overlay, overlayDefaults) &&
+      sameDisplay(draft.value?.overlay, overlayDefaults),
+  );
   /** The last failure, in the current language. */
   const error = computed(() => {
     const cause = failure.value ?? layoutFailure.value;
@@ -44,7 +59,7 @@ export const useSettingsStore = defineStore('settings', () => {
       if (!coords) continue;
       const current = saved.value.overlay.widgets[id];
       const form = draft.value.overlay.widgets[id];
-      for (const key of ['x', 'y', 'scale'] as const) {
+      for (const key of layoutKeys) {
         const next = coords[key];
         if (next === undefined) continue;
         if (form[key] === current[key]) form[key] = next;
@@ -66,28 +81,53 @@ export const useSettingsStore = defineStore('settings', () => {
     }
   }
 
-  async function write(settings: DisplaySettings): Promise<boolean> {
+  async function write(settings: DisplaySettings, restore?: Restore): Promise<boolean> {
     if (saving.value || !saved.value) return false;
     saving.value = true;
     try {
       // Keep a detached snapshot; edits made while the file is being written stay in the draft.
       const sent = structuredClone(toRaw(settings));
+      const current = saved.value.overlay.widgets;
       const base: Layout = {};
+      // Omit the fields being reset from the comparison base so a late drag cannot
+      // undo the reset, even when a value was already at its default in the GUI.
       for (const id of positionedIds) {
-        const { x, y, scale } = saved.value.overlay.widgets[id];
-        base[id] = { x, y, scale };
+        if (restore?.scope === 'positions') {
+          base[id] = { scale: current[id].scale };
+          for (const key of positionKeys) {
+            sent.overlay.widgets[id][key] = overlayDefaults.widgets[id][key];
+          }
+        } else if (!restore) base[id] = widgetLayout(current[id]);
       }
-      await saveSettings(sent, base);
+      let deliveryError: unknown = null;
+      try {
+        await saveSettings(sent, base, restore?.scope);
+      } catch (cause) {
+        // The config command can fail after the disk write. Keep the persisted reset
+        // visible so a subsequent save cannot silently restore the old configuration.
+        if (!restore || (cause as { kind?: string } | null)?.kind !== 'overlayConfig') throw cause;
+        deliveryError = cause;
+      }
       // Layout comes only from the ordered overlay-layout events, even for form edits.
       // Replacing the save snapshot must not discard events delivered while it was in flight.
-      const current = saved.value.overlay.widgets;
+      if (restore?.scope === 'overlay' && draft.value) {
+        draft.value.overlay = structuredClone(restore.draft);
+      }
       for (const id of positionedIds) {
-        const { x, y, scale } = current[id];
-        Object.assign(sent.overlay.widgets[id], { x, y, scale });
+        const target = sent.overlay.widgets[id];
+        if (restore && draft.value) {
+          const form = draft.value.overlay.widgets[id];
+          for (const key of restore.scope === 'positions' ? positionKeys : layoutKeys) {
+            // Undo may restore a pending form edit that differs from the saved layout.
+            if (restore.scope === 'positions' || form[key] === target[key])
+              form[key] = current[id][key];
+          }
+        }
+        Object.assign(target, widgetLayout(current[id]));
       }
       saved.value = sent;
-      failure.value = null;
-      return true;
+      failure.value = deliveryError;
+      return deliveryError === null;
     } catch (cause) {
       failure.value = cause;
       return false;
@@ -98,6 +138,29 @@ export const useSettingsStore = defineStore('settings', () => {
 
   function save(): Promise<boolean> {
     return draft.value ? write(draft.value) : Promise.resolve(false);
+  }
+
+  function restorePositions() {
+    return saved.value ? write(saved.value, { scope: 'positions' }) : Promise.resolve(false);
+  }
+
+  async function restoreOverlayDefaults() {
+    if (!saved.value || !draft.value || saving.value) return;
+    const previous = structuredClone(toRaw(saved.value.overlay));
+    const form = structuredClone(toRaw(draft.value.overlay));
+    const written = await write(
+      { ...toRaw(saved.value), overlay: overlayDefaults },
+      {
+        scope: 'overlay',
+        draft: overlayDefaults,
+      },
+    );
+    if (!written) return;
+    // Undo belongs to this reset only. Never roll back a subsequent drag or form edit.
+    return async () => {
+      if (!saved.value || !overlayAtDefaults.value) return false;
+      return write({ ...toRaw(saved.value), overlay: previous }, { scope: 'overlay', draft: form });
+    };
   }
 
   async function setLanguage(next: Language): Promise<boolean> {
@@ -117,9 +180,12 @@ export const useSettingsStore = defineStore('settings', () => {
     error,
     saving,
     dirty,
+    overlayAtDefaults,
     language,
     load,
     save,
+    restorePositions,
+    restoreOverlayDefaults,
     setLanguage,
     revert,
     applyLayout,

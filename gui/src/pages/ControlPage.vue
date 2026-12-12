@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { mdiContentCopy, mdiPlay, mdiStop } from '@mdi/js';
-import { computed, shallowRef } from 'vue';
+import { mdiContentCopy, mdiPlay, mdiRestore, mdiStop } from '@mdi/js';
+import { computed, ref, shallowRef } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { copyText, type OverlayExit } from '../api';
 import { errorText } from '../i18n';
@@ -13,6 +13,12 @@ const { t } = useI18n();
 const overlay = useOverlayStore();
 const settings = useSettingsStore();
 const operators = useOperatorsStore();
+const positionsRestored = ref(false);
+
+async function restorePositions() {
+  positionsRestored.value = await settings.restorePositions();
+}
+
 const copied = shallowRef<{ exit: OverlayExit; error: unknown } | null>(null);
 
 function isCurrent(exit: OverlayExit) {
@@ -94,7 +100,7 @@ async function copyReport() {
       </v-alert>
       <v-alert v-if="overlay.error" type="error" variant="tonal">{{ overlay.error }}</v-alert>
     </v-card-text>
-    <v-card-actions>
+    <v-card-actions class="flex-wrap">
       <v-btn
         :prepend-icon="mdiPlay"
         :variant="overlay.running ? 'tonal' : 'flat'"
@@ -114,6 +120,18 @@ async function copyReport() {
       >
         {{ t('control.stop') }}
       </v-btn>
+      <v-spacer />
+      <v-btn
+        :prepend-icon="mdiRestore"
+        variant="tonal"
+        :disabled="!settings.saved || settings.saving"
+        @click="restorePositions"
+      >
+        {{ t('control.restorePositions') }}
+      </v-btn>
     </v-card-actions>
   </v-card>
+  <v-snackbar v-model="positionsRestored" location="top" timeout="2400">
+    {{ t('control.positionsRestored') }}
+  </v-snackbar>
 </template>

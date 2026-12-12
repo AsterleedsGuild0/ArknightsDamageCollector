@@ -72,7 +72,7 @@ final class OverlayConfiguration {
             var widget = widgets[id] as? [String: Any] ?? [:]
             let previous = previousWidgets[id] as? [String: Any] ?? [:]
             let supplied = suppliedWidgets[id] as? [String: Any] ?? [:]
-            for key in ["x", "y", "scale"] {
+            for key in ["x", "y", "scale", "dock", "dockY"] {
                 if overlayNumber(supplied[key]) == nil {
                     if let existing = previous[key] { widget[key] = existing }
                 } else if let applied = overlayNumber(widget[key]) {
@@ -93,7 +93,8 @@ final class OverlayConfiguration {
     var keepSeconds: Double { overlayNumber(value["keepSeconds"]) ?? 0 }
 
     @discardableResult func move(_ id: String, x: Double? = nil, y: Double? = nil,
-                                 scale: Double? = nil) -> [String: Double] {
+                                 scale: Double? = nil, dock: OverlayDock? = nil,
+                                 dockY: Double? = nil) -> [String: Double] {
         guard ["meter", "status", "curve"].contains(id) else { return [:] }
         var widgets = value["widgets"] as? [String: [String: Any]] ?? [:]
         var widget = widgets[id] ?? [:]
@@ -101,10 +102,12 @@ final class OverlayConfiguration {
         for (key, input, minimum, maximum) in [("x", x, 0.0, 1.0), ("y", y, 0.0, 1.0),
                                               ("scale", scale, 0.25, 4.0)] {
             if let input = input, input.isFinite {
-                let clamped = min(maximum, max(minimum, input))
-                widget[key] = clamped; layout[key] = clamped
+                layout[key] = min(maximum, max(minimum, input))
             }
         }
+        if let dock = dock { layout["dock"] = dock.rawValue }
+        if let dockY = dockY, dockY == -1 || (0...1).contains(dockY) { layout["dockY"] = dockY }
+        for (key, field) in layout { widget[key] = field }
         widgets[id] = widget; value["widgets"] = widgets
         return layout
     }
@@ -126,6 +129,8 @@ final class OverlayConfiguration {
                 return input.boolValue
             }
             guard let input = overlayNumber(input) else { return fallback }
+            if key == "dock" { return OverlayDock(rawValue: input)?.rawValue ?? fallback }
+            if key == "dockY" { return (0...1).contains(input) ? input : fallback }
             let range = ranges[key]
             let minimum = range?["min"] ?? 0
             let maximum = range?["max"] ?? (key == "keepSeconds" ? 3600 : 1)
