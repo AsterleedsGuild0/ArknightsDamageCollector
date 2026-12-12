@@ -37,14 +37,14 @@ pub fn overlay_path() -> Result<PathBuf, Error> {
 pub struct Overlay {
     child: Child,
     pub editing: bool,
-    readers: Option<live::Readers>,
+    readers: live::Readers,
     id: u64,
     collector: PathBuf,
     program: String,
     args: Vec<String>,
     feed: Feed,
     generation: u64,
-    ended: bool,
+    stop_attempted: bool,
 }
 
 impl Overlay {
@@ -92,14 +92,14 @@ impl Overlay {
             Self {
                 child,
                 editing: false,
-                readers: Some(readers),
+                readers,
                 id,
                 collector,
                 program,
                 args,
                 feed: feed.clone(),
                 generation,
-                ended: false,
+                stop_attempted: false,
             },
             input,
         ))
@@ -113,22 +113,23 @@ impl Overlay {
         let Some(status) = self.child.try_wait()? else {
             return Ok(None);
         };
-        if !self
-            .readers
-            .as_mut()
-            .expect("readers exist until Stop")
-            .ready_to_report()
-        {
+        if !self.readers.ready_to_report() {
             return Ok(None);
         }
-        let failure =
-            (!status.success()).then(|| self.last_message().unwrap_or_else(|| status.to_string()));
-        self.feed.stop(self.generation, failure);
+        match status.code() {
+            Some(75) => self.feed.fail(self.generation, "appBusy", None),
+            Some(74) => self.feed.fail(self.generation, "appLockAccess", None),
+            _ => {
+                let failure = (!status.success())
+                    .then(|| self.last_message().unwrap_or_else(|| status.to_string()));
+                self.feed.stop(self.generation, failure);
+            }
+        }
         Ok(Some(status))
     }
 
     pub fn last_message(&self) -> Option<String> {
-        self.readers.as_ref().and_then(live::Readers::last_message)
+        self.readers.last_message()
     }
 
     pub fn id(&self) -> u64 {
@@ -148,44 +149,37 @@ impl Overlay {
     }
 
     fn end_with_timeout(&mut self, timeout: Duration) -> Result<(), Error> {
-        if self.ended {
-            return Ok(());
-        }
-        self.ended = true;
+        self.stop_attempted = true;
+        let mut forced = false;
         // The owner drops Input first. EOF asks the bridge to stop only its own reader/windows.
         let until = Instant::now() + timeout;
         while self.child.try_wait().map_err(Error::stop)?.is_none() {
             if Instant::now() >= until {
                 self.child.kill().map_err(Error::stop)?;
                 self.child.wait().map_err(Error::stop)?;
-                if let Some(readers) = self.readers.take() {
-                    readers.drain();
-                }
-                self.feed.stop(self.generation, None);
-                return Err(Error::StopTimedOut);
+                forced = true;
+                break;
             }
             thread::sleep(Duration::from_millis(25));
         }
-        let released = self.readers.take().is_none_or(live::Readers::drain);
+        let released = self.readers.drain();
         self.feed.stop(self.generation, None);
-        if !released {
+        if forced || !released {
             return Err(Error::StopTimedOut);
         }
         Ok(())
     }
 
-    fn end(&mut self) -> Result<(), Error> {
+    pub fn stop(&mut self) -> Result<(), Error> {
         self.end_with_timeout(Duration::from_secs(5))
-    }
-
-    pub fn stop(mut self) -> Result<(), Error> {
-        self.end()
     }
 }
 
 impl Drop for Overlay {
     fn drop(&mut self) {
-        let _ = self.end();
+        if !self.stop_attempted {
+            let _ = self.stop();
+        }
     }
 }
 
@@ -217,7 +211,7 @@ printf 'layout {"revision":1,"layout":{"meter":{"x":0.42}}}\n'"#,
         let feed = Feed::default();
         let layouts = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&layouts);
-        let (overlay, input) =
+        let (mut overlay, input) =
             Overlay::start(1, &path, &Settings::default(), None, &feed, move |report| {
                 sink.lock().unwrap().push(report);
             })
@@ -233,6 +227,26 @@ printf 'layout {"revision":1,"layout":{"meter":{"x":0.42}}}\n'"#,
         overlay.stop().unwrap();
         assert_eq!(layouts.lock().unwrap().len(), 1);
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn bridge_lock_failures_reach_the_localized_live_page_without_stderr() {
+        for (code, key) in [(74, "appLockAccess"), (75, "appBusy")] {
+            let path = script(key, &format!("exit {code}"));
+            let feed = Feed::default();
+            let (mut overlay, input) =
+                Overlay::start(1, &path, &Settings::default(), None, &feed, |_| {}).unwrap();
+            drop(input);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while overlay.exit_status().unwrap().is_none() {
+                assert!(Instant::now() < deadline, "bridge did not exit");
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(feed.diagnostic().as_deref(), Some(key));
+            assert!(overlay.last_message().is_none());
+            overlay.stop().unwrap();
+            fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
     }
 
     #[test]
@@ -286,6 +300,37 @@ exit 1"#,
         assert!(start.elapsed() < Duration::from_millis(100));
         overlay.stop().unwrap();
         assert!(path.with_extension("sh.done").exists());
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn repeated_stop_keeps_ownership_until_the_last_pipe_closes() {
+        let path = script(
+            "retry-cleanup",
+            r#"(for i in $(seq 1 400); do [ ! -e "$0.end" ] || break; sleep 0.02; done) >/dev/null &
+exit 1"#,
+        );
+        let (overlay, input) = Overlay::start(
+            5,
+            &path,
+            &Settings::default(),
+            None,
+            &Feed::default(),
+            |_| {},
+        )
+        .unwrap();
+        drop(input);
+        let session = crate::Session::default();
+        let first = session.finish(overlay);
+        let pending = crate::lock(&session.overlay).take().unwrap();
+        let second = session.finish(pending);
+        fs::write(path.with_extension("sh.end"), "").unwrap();
+        assert!(matches!(first, Err(Error::StopTimedOut)));
+        assert!(matches!(second, Err(Error::StopTimedOut)));
+        let mut owned = crate::lock(&session.overlay).take().unwrap();
+        let _ = owned.exit_status().unwrap();
+        session.finish(owned).unwrap();
+        assert!(crate::lock(&session.overlay).is_none());
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

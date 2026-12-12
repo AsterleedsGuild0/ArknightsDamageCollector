@@ -46,6 +46,22 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Session {
+    // Called with lifecycle held, after dropping stdin and releasing the status mutex.
+    // A timed-out macOS bridge can still have a descendant holding a pipe open.
+    fn finish(&self, overlay: Overlay) -> Result<(), Error> {
+        #[cfg(target_os = "macos")]
+        {
+            let mut overlay = overlay;
+            if let Err(error) = overlay.stop() {
+                *lock(&self.overlay) = Some(overlay);
+                return Err(error);
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        overlay.stop()
+    }
+
     fn send(
         &self,
         lifecycle: &mut Option<Input>,
@@ -194,7 +210,7 @@ async fn start_overlay(
     lifecycle.take();
     // It has exited; end anything it left, such as a collector still holding its lock.
     if let Some(previous) = previous {
-        previous.stop()?;
+        session.finish(previous)?;
     }
     // The first usable name table; the GUI shows the damaged ones it passed over.
     let names = operators::current(&operators_path(&app)?, operators::bundled().as_deref())
@@ -228,7 +244,7 @@ async fn start_overlay(
     )?;
     if let Err(error) = input.update(revision, &settings.overlay) {
         drop(input);
-        overlay.stop()?;
+        session.finish(overlay)?;
         return Err(Error::start(error));
     }
     *lock(&session.overlay) = Some(overlay);
@@ -243,7 +259,7 @@ async fn stop_overlay(session: State<'_, Session>) -> Result<(), Error> {
     lifecycle.take();
     let overlay = lock(&session.overlay).take();
     match overlay {
-        Some(overlay) => overlay.stop(),
+        Some(overlay) => session.finish(overlay),
         None => Ok(()),
     }
 }
@@ -453,7 +469,7 @@ fn main() {
             lifecycle.take();
             let overlay = lock(&session.overlay).take();
             if let Some(overlay) = overlay
-                && let Err(error) = overlay.stop()
+                && let Err(error) = session.finish(overlay)
             {
                 eprintln!("Cannot stop the overlay: {error:?}");
             }

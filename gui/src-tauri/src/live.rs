@@ -157,27 +157,36 @@ pub enum Message {
     Layout(crate::settings::LayoutReport),
 }
 
-pub fn read<R: BufRead>(reader: &mut R) -> io::Result<Option<Message>> {
+#[derive(Debug)]
+struct StreamError {
+    key: &'static str,
+    detail: Option<String>,
+}
+
+impl StreamError {
+    fn protocol(key: &'static str) -> Self {
+        Self { key, detail: None }
+    }
+}
+
+fn read<R: BufRead>(reader: &mut R) -> Result<Option<Message>, StreamError> {
     let mut bytes = Vec::new();
     loop {
-        let available = reader.fill_buf()?;
+        let available = reader.fill_buf().map_err(|error| StreamError {
+            key: "streamRead",
+            detail: Some(error.to_string()),
+        })?;
         if available.is_empty() {
             return if bytes.is_empty() {
                 Ok(None)
             } else {
-                Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "Truncated live message",
-                ))
+                Err(StreamError::protocol("streamTruncated"))
             };
         }
         let newline = available.iter().position(|&byte| byte == b'\n');
         let count = newline.map_or(available.len(), |index| index + 1);
         if bytes.len() + count > MAX_MESSAGE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Live message exceeds bound",
-            ));
+            return Err(StreamError::protocol("streamOversized"));
         }
         bytes.extend_from_slice(&available[..count]);
         reader.consume(count);
@@ -186,16 +195,15 @@ pub fn read<R: BufRead>(reader: &mut R) -> io::Result<Option<Message>> {
         }
     }
     if let Some(json) = bytes.strip_prefix(b"layout ") {
-        let layout = serde_json::from_slice(json).map_err(io::Error::other)?;
+        let layout =
+            serde_json::from_slice(json).map_err(|_| StreamError::protocol("streamInvalid"))?;
         return Ok(Some(Message::Layout(layout)));
     }
     let payload = bytes.strip_prefix(b"live ").unwrap_or(&bytes);
-    let value: Snapshot = serde_json::from_slice(payload).map_err(io::Error::other)?;
+    let value: Snapshot =
+        serde_json::from_slice(payload).map_err(|_| StreamError::protocol("streamInvalid"))?;
     if !value.valid() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Invalid live presentation",
-        ));
+        return Err(StreamError::protocol("streamInvalid"));
     }
     Ok(Some(Message::Snapshot(Box::new(value))))
 }
@@ -239,9 +247,39 @@ impl Input {
 /// worker thread, including when a descendant keeps a descriptor open.
 pub struct Readers {
     output: JoinHandle<()>,
-    diagnostics: JoinHandle<bool>,
+    diagnostics: Option<JoinHandle<bool>>,
     last_line: Arc<Mutex<Option<String>>>,
     exited_at: Option<Instant>,
+}
+
+// Retain the start of one logical line and discard its entire tail before
+// publishing it. A child's stderr must never contain a stdout parser error.
+fn read_diagnostic(reader: &mut impl BufRead) -> io::Result<Option<String>> {
+    const LIMIT: usize = 4096;
+    let mut bytes = Vec::new();
+    if reader
+        .by_ref()
+        .take((LIMIT + 1) as u64)
+        .read_until(b'\n', &mut bytes)?
+        == 0
+    {
+        return Ok(None);
+    }
+    let truncated = bytes.len() > LIMIT && !bytes.ends_with(b"\n");
+    if truncated {
+        reader.skip_until(b'\n')?;
+        bytes.truncate(LIMIT);
+        if let Err(error) = std::str::from_utf8(&bytes)
+            && error.error_len().is_none()
+        {
+            bytes.truncate(error.valid_up_to());
+        }
+    }
+    let mut text = String::from_utf8_lossy(&bytes).trim().to_owned();
+    if truncated {
+        text.push('…');
+    }
+    Ok(Some(text))
 }
 
 impl Readers {
@@ -258,21 +296,16 @@ impl Readers {
         let diagnostics = thread::spawn(move || {
             let mut reader = BufReader::new(stderr);
             loop {
-                let mut bytes = Vec::new();
-                match reader.by_ref().take(4096).read_until(b'\n', &mut bytes) {
-                    Ok(0) => return true,
+                match read_diagnostic(&mut reader) {
+                    Ok(None) => return true,
                     Err(_) => return false,
-                    Ok(_) => {
-                        let text = String::from_utf8_lossy(&bytes);
-                        if !text.trim().is_empty() {
-                            *line.lock().unwrap_or_else(PoisonError::into_inner) =
-                                Some(text.trim().to_owned());
-                        }
+                    Ok(Some(text)) if !text.is_empty() => {
+                        *line.lock().unwrap_or_else(PoisonError::into_inner) = Some(text);
                     }
+                    Ok(_) => {}
                 }
             }
         });
-        let errors = Arc::clone(&last_line);
         let output = thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             loop {
@@ -281,10 +314,7 @@ impl Readers {
                     Ok(Some(Message::Layout(layout))) => on_layout(layout),
                     Ok(None) => break,
                     Err(error) => {
-                        let message = error.to_string();
-                        *errors.lock().unwrap_or_else(PoisonError::into_inner) =
-                            Some(message.clone());
-                        feed.stop(generation, Some(message));
+                        feed.fail(generation, error.key, error.detail);
                         break;
                     }
                 }
@@ -292,7 +322,7 @@ impl Readers {
         });
         Self {
             output,
-            diagnostics,
+            diagnostics: Some(diagnostics),
             last_line,
             exited_at: None,
         }
@@ -307,23 +337,30 @@ impl Readers {
 
     pub fn ready_to_report(&mut self) -> bool {
         let since = self.exited_at.get_or_insert_with(Instant::now);
-        (self.output.is_finished() && self.diagnostics.is_finished())
+        (self.output.is_finished()
+            && self
+                .diagnostics
+                .as_ref()
+                .is_none_or(JoinHandle::is_finished))
             || since.elapsed() >= Duration::from_millis(200)
     }
 
     /// Only Stop waits, with the GUI's overlay mutex released. On macOS the
     /// reader inherits stderr and releases its instance lock before EOF.
-    pub fn drain(self) -> bool {
+    pub fn drain(&mut self) -> bool {
         let deadline = Instant::now() + Duration::from_secs(2);
-        while (!self.output.is_finished() || !self.diagnostics.is_finished())
-            && Instant::now() < deadline
+        while !self.output.is_finished()
+            || self.diagnostics.as_ref().is_some_and(|t| !t.is_finished())
         {
+            if Instant::now() >= deadline {
+                // Leave both readers with their owner so another Stop can retry.
+                return false;
+            }
             thread::sleep(Duration::from_millis(10));
         }
-        if self.output.is_finished() {
-            let _ = self.output.join();
-        }
-        self.diagnostics.is_finished() && self.diagnostics.join().unwrap_or(false)
+        self.diagnostics
+            .take()
+            .is_none_or(|handle| handle.join().unwrap_or(false))
     }
 }
 
@@ -344,9 +381,12 @@ impl State {
     }
 
     /// Keep the last measured totals (and their session ID) until a new frame arrives.
-    fn transition(&mut self, phase: &str, detail: Option<String>) {
+    fn transition(&mut self, phase: &str, diagnostic: Option<&str>, detail: Option<String>) {
         self.snapshot.phase = phase.into();
-        self.snapshot.diagnostic = None;
+        self.snapshot.diagnostic = diagnostic.map(str::to_owned);
+        if self.snapshot.group_state.as_deref() == Some("active") {
+            self.snapshot.group_state = Some("lastObserved".into());
+        }
         self.snapshot.detail = detail;
         self.snapshot.recent_dps = None;
         self.snapshot.recent_hps = None;
@@ -376,6 +416,11 @@ impl Default for Feed {
 }
 
 impl Feed {
+    #[cfg(all(target_os = "macos", test))]
+    pub fn diagnostic(&self) -> Option<String> {
+        self.0.lock().unwrap().snapshot.diagnostic.clone()
+    }
+
     pub fn subscribe(&self, channel: Channel<Snapshot>) {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = channel.send(state.snapshot.clone());
@@ -385,7 +430,7 @@ impl Feed {
     pub fn begin(&self) -> u64 {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         state.generation += 1;
-        state.transition("starting", None);
+        state.transition("starting", None, None);
         state.generation
     }
 
@@ -402,17 +447,25 @@ impl Feed {
     }
 
     pub fn stop(&self, generation: u64, failure: Option<String>) {
+        self.finish(generation, None, failure);
+    }
+
+    pub fn fail(&self, generation: u64, diagnostic: &'static str, detail: Option<String>) {
+        self.finish(generation, Some(diagnostic), detail);
+    }
+
+    fn finish(&self, generation: u64, diagnostic: Option<&str>, failure: Option<String>) {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if generation != state.generation {
             return;
         }
         state.generation += 1;
-        let phase = if failure.is_some() {
+        let phase = if diagnostic.is_some() || failure.is_some() {
             "error"
         } else {
             "stopped"
         };
-        state.transition(phase, failure);
+        state.transition(phase, diagnostic, failure);
     }
 }
 
@@ -420,6 +473,85 @@ impl Feed {
 mod tests {
     use super::*;
     use std::io::BufReader;
+
+    #[test]
+    fn stderr_is_bounded_per_line_even_when_the_tail_spans_buffers() {
+        let raw = format!(
+            "Cannot start {}中{}\nsecond line\n{}",
+            "x".repeat(4082),
+            "tail".repeat(5000),
+            "a".repeat(4096)
+        );
+        let mut reader = BufReader::with_capacity(17, raw.as_bytes());
+        let line = read_diagnostic(&mut reader).unwrap().unwrap();
+        assert_eq!(line, format!("Cannot start {}…", "x".repeat(4082)));
+        assert_eq!(
+            read_diagnostic(&mut reader).unwrap().as_deref(),
+            Some("second line")
+        );
+        assert_eq!(
+            read_diagnostic(&mut reader).unwrap(),
+            Some("a".repeat(4096))
+        );
+        assert!(read_diagnostic(&mut reader).unwrap().is_none());
+    }
+
+    #[test]
+    fn stop_archives_only_unsettled_groups() {
+        for (from, to) in [
+            ("active", "lastObserved"),
+            ("ended", "ended"),
+            ("carriedForward", "carriedForward"),
+            ("lastObserved", "lastObserved"),
+        ] {
+            let feed = Feed::default();
+            let id = feed.begin();
+            feed.publish(
+                id,
+                Snapshot {
+                    group_state: Some(from.into()),
+                    ..Snapshot::default()
+                },
+            );
+            feed.stop(id, None);
+            assert_eq!(
+                feed.0.lock().unwrap().snapshot.group_state.as_deref(),
+                Some(to)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protocol_failures_are_localizable_and_do_not_pollute_stderr() {
+        use std::process::{Command, Stdio};
+        for message in ["", "actual error"] {
+            let mut child = Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    r#"printf '%s\n' "$1" >&2; printf 'live {'"#,
+                    "script",
+                    message,
+                ])
+                .stderr(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let feed = Feed::default();
+            let id = feed.begin();
+            let mut readers = Readers::start(&mut child, feed.clone(), id, |_| {});
+            child.wait().unwrap();
+            assert!(readers.drain());
+            feed.stop(id, readers.last_message());
+            let s = feed.0.lock().unwrap();
+            assert_eq!(s.snapshot.diagnostic.as_deref(), Some("streamTruncated"));
+            assert!(s.snapshot.detail.is_none());
+            assert_eq!(
+                readers.last_message().as_deref(),
+                (!message.is_empty()).then_some(message)
+            );
+        }
+    }
 
     #[test]
     fn accepts_complete_messages_and_rejects_truncated_or_oversized_ones() {

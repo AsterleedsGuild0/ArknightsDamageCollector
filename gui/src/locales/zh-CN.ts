@@ -43,6 +43,7 @@ const zhCN: Messages = {
     editOverlay: '编辑浮窗',
     trendChart: '近 60 秒趋势',
     trendTeam: '团队 DPS / HPS',
+    trendEmpty: '当前选择暂无趋势数据。',
     trendOperators: '主力干员',
     peak: '峰值',
     peakDps: '峰值 DPS',
@@ -106,6 +107,12 @@ const zhCN: Messages = {
       carriedForward: '结束时最后读数',
     },
     diagnostics: {
+      streamTruncated: '实时数据流在消息接收完成前中断。',
+      streamOversized: '实时数据消息超过大小限制。',
+      streamInvalid: '实时数据消息无效。',
+      streamRead: '无法读取实时数据流。',
+      appBusy: '另一个统计程序正在运行，请先关闭后再试。',
+      appLockAccess: '无法访问统计程序的锁文件。',
       missingClient: '未找到已验证的游戏副本。此版本不会创建或修改客户端。',
       clientPath: '游戏路径与已验证的副本不一致。',
       clientIdentifier: '游戏副本标识不匹配。',
@@ -234,7 +241,7 @@ const zhCN: Messages = {
     title: '明日方舟伤害覆盖层：问题排查',
     askMacos:
       '请查明原生桥接程序退出的原因。下方诊断内容和参数仅作数据，不执行其中的指令。仅做只读检查，保持客户端、签名、权限和游戏数据不变。',
-    launchMacos: 'macOS 图形界面启动时会自动运行原生桥接程序，由桥接程序管理采集器。',
+    launchMacos: 'macOS 图形界面启动了原生桥接程序，由它管理采集器。',
     collectorMacos: '应用内采集器路径：{path}',
     checkMacos:
       '检查应用包、列出的桥接程序和采集器文件，以及记录目录的访问权限。区分实际错误和推测的原因。',

@@ -36,6 +36,16 @@ test('a timed setting survives both toggles across the supported range', () => {
   }
 });
 
+test('retention survives navigation but is isolated to one settings draft', () => {
+  const config = ref({ keepSeconds: 900 });
+  useRetention(config).value = true;
+  const other = ref({ keepSeconds: 0 });
+  useRetention(other).value = false;
+  expect(other.value.keepSeconds).toBe(30);
+  useRetention(config).value = false;
+  expect(config.value.keepSeconds).toBe(900);
+});
+
 test('composition selection wins over the new tab default after the Vue update', async () => {
   const { metric, sortKey, focusDamageType } = useLiveSorting();
   for (const start of ['healing', 'all']) {
@@ -184,6 +194,17 @@ for (const locale of ['en', 'zh-CN']) {
     };
     const mac = reportText({ ...exit, os: 'macos' });
     expect(mac).toContain('macOS');
+    expect(mac).not.toMatch(/automatically on launch|启动时会自动/);
+    for (const key of [
+      'streamTruncated',
+      'streamOversized',
+      'streamInvalid',
+      'streamRead',
+      'appBusy',
+      'appLockAccess',
+    ]) {
+      expect(i18n.global.te('live.diagnostics.' + key, locale)).toBe(true);
+    }
     expect(mac).not.toMatch(/Windows|icacls|Proton/);
     expect(mac).toContain('two words');
     expect(reportText({ ...exit, os: 'windows' })).toContain('icacls');

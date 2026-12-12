@@ -44,15 +44,18 @@ export function useLiveSorting() {
   return { metric, sortKey, sortDesc, toggleSort, focusDamageType };
 }
 
+// Keep transient state with this draft across component remounts. Reverting or
+// loading a different draft must not carry over an unsaved duration.
+const timedKeep = new WeakMap<OverlayConfig, number>();
+
 export function useRetention(config: Readonly<Ref<OverlayConfig | undefined>>) {
-  let lastTimedKeep = 30;
   return computed({
     get: () => (config.value?.keepSeconds ?? 0) === 0,
     set(untilNext: boolean) {
       const current = config.value;
       if (!current) return;
-      if (current.keepSeconds > 0) lastTimedKeep = current.keepSeconds;
-      current.keepSeconds = untilNext ? 0 : lastTimedKeep;
+      if (current.keepSeconds > 0) timedKeep.set(current, current.keepSeconds);
+      current.keepSeconds = untilNext ? 0 : (timedKeep.get(current) ?? 30);
     },
   });
 }

@@ -1388,7 +1388,7 @@ const errorMessages = computed(() => {
 
     <!-- Collapsible 60s Interactive Trend Chart -->
     <v-expand-transition>
-      <section v-if="showTrend && trendChart" class="surface-card mb-3 pa-4">
+      <section v-if="showTrend" class="surface-card mb-3 pa-4">
         <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
           <div class="d-flex align-center flex-wrap ga-2">
             <v-btn-toggle
@@ -1405,7 +1405,7 @@ const errorMessages = computed(() => {
               {{ hoveredReadout.secondsLabel }}
             </span>
           </div>
-          <div class="d-flex align-center flex-wrap ga-3 text-caption tabular">
+          <div v-if="trendChart" class="d-flex align-center flex-wrap ga-3 text-caption tabular">
             <template v-if="hoveredReadout">
               <span v-for="entry in hoveredReadout.entries" :key="entry.id" class="legend-item">
                 <span
@@ -1443,7 +1443,9 @@ const errorMessages = computed(() => {
           </div>
         </div>
 
+        <p v-if="!trendChart" class="text-medium-emphasis">{{ t('live.trendEmpty') }}</p>
         <svg
+          v-else
           class="trend-svg tabular"
           :viewBox="`0 0 ${CHART_WIDTH} ${CHART_HEIGHT}`"
           @mousemove="onChartMove"
