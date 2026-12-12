@@ -1,4 +1,5 @@
 import { computed, ref, watch, type Ref } from 'vue';
+import type { Messages } from './locales/en';
 import type { OverlayConfig } from './overlayConfig';
 
 type MetricTab = 'damage' | 'healing' | 'all';
@@ -7,8 +8,45 @@ type DamageSortKey = 'total' | 'share' | 'averageDps' | 'recentDps' | DamageType
 type HealingSortKey = 'healing' | 'healingShare' | 'averageHps' | 'recentHps' | 'peakHps';
 export type SortKey = DamageSortKey | HealingSortKey;
 
+type HeaderText = `live.${keyof Messages['live']}`;
+interface LiveColumn {
+  key: SortKey;
+  label: HeaderText;
+  title?: HeaderText;
+}
+
+const metricColumns: Record<MetricTab, readonly LiveColumn[]> = {
+  damage: [
+    { key: 'total', label: 'live.total' },
+    { key: 'share', label: 'live.share' },
+    { key: 'averageDps', label: 'live.averageShort', title: 'live.average' },
+    { key: 'recentDps', label: 'live.recentShort', title: 'live.recent' },
+    { key: 'physical', label: 'live.physical' },
+    { key: 'arts', label: 'live.arts' },
+    { key: 'trueDamage', label: 'live.trueDamage' },
+    { key: 'elemental', label: 'live.elemental' },
+  ],
+  healing: [
+    { key: 'healing', label: 'live.healing' },
+    { key: 'healingShare', label: 'live.share' },
+    { key: 'averageHps', label: 'live.averageShort', title: 'live.averageHps' },
+    { key: 'recentHps', label: 'live.recentShort', title: 'live.recentHps' },
+    { key: 'peakHps', label: 'live.peak', title: 'live.peakHps' },
+    { key: 'total', label: 'live.incidentalDamage' },
+  ],
+  all: [
+    { key: 'total', label: 'live.total' },
+    { key: 'share', label: 'live.damageShare' },
+    { key: 'recentDps', label: 'live.dpsShort', title: 'live.recent' },
+    { key: 'healing', label: 'live.healing' },
+    { key: 'healingShare', label: 'live.healingShare' },
+    { key: 'recentHps', label: 'live.hpsShort', title: 'live.recentHps' },
+  ],
+};
+
 export function useLiveSorting() {
   const metric = ref<MetricTab>('damage');
+  const columns = computed(() => metricColumns[metric.value]);
   const sortKey = ref<SortKey>('total');
   const sortDesc = ref(true);
 
@@ -41,7 +79,7 @@ export function useLiveSorting() {
     }
   }
 
-  return { metric, sortKey, sortDesc, toggleSort, focusDamageType };
+  return { metric, columns, sortKey, sortDesc, toggleSort, focusDamageType };
 }
 
 // Keep transient state with this draft across component remounts. Reverting or

@@ -59,6 +59,30 @@ test('composition selection wins over the new tab default after the Vue update',
   }
 });
 
+test('tab headers keep row order, translations and sort direction in sync', () => {
+  const { metric, columns, sortKey, sortDesc, toggleSort } = useLiveSorting();
+  const order = {
+    damage: 'total share averageDps recentDps physical arts trueDamage elemental',
+    healing: 'healing healingShare averageHps recentHps peakHps total',
+    all: 'total share recentDps healing healingShare recentHps',
+  };
+  for (const [tab, keys] of Object.entries(order)) {
+    metric.value = tab;
+    expect(columns.value.map((column) => column.key)).toEqual(keys.split(' '));
+    for (const column of columns.value) {
+      for (const locale of ['zh-CN', 'en']) {
+        expect(i18n.global.te(column.label, locale)).toBe(true);
+        if (column.title) expect(i18n.global.te(column.title, locale)).toBe(true);
+      }
+      toggleSort(column.key);
+      expect(sortKey.value).toBe(column.key);
+      const descending = sortDesc.value;
+      toggleSort(column.key);
+      expect(sortDesc.value).toBe(!descending);
+    }
+  }
+});
+
 test('a corrected live tick replaces the same chart point and its peaks without changing history', async () => {
   platform = 'windows';
   setActivePinia(createPinia());

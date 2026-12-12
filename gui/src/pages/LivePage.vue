@@ -55,7 +55,7 @@ const isDark = computed(() => theme.global.current.value.dark);
 const live = useLiveStore();
 const overlay = useOverlayStore();
 
-const { metric, sortKey, sortDesc, toggleSort, focusDamageType } = useLiveSorting();
+const { metric, columns, sortKey, sortDesc, toggleSort, focusDamageType } = useLiveSorting();
 const activeOnly = ref(false);
 const expandedId = ref<string | null>(null);
 const showTrend = ref(false);
@@ -305,7 +305,8 @@ const damageActiveCount = computed(
 const healingActiveCount = computed(
   () => viewSnapshot.value.rows.filter((row) => (row.healing ?? 0) > 0).length,
 );
-const tableColumnCount = computed(() => (metric.value === 'damage' ? 10 : 8));
+// Two fixed columns precede the metric-specific figures.
+const tableColumnCount = computed(() => columns.value.length + 2);
 
 /** Team damage composition by type for the stacked bar and interactive legend. */
 const composition = computed(() => {
@@ -1716,284 +1717,25 @@ const errorMessages = computed(() => {
             <th class="rank-col sticky-rank">#</th>
             <th class="operator-col sticky-operator">{{ t('live.operator') }}</th>
 
-            <!-- Damage / DPS Tab Headers (10 cols total) -->
-            <template v-if="metric === 'damage'">
-              <th
-                class="sortable"
-                :class="{ 'col-active': sortKey === 'total' }"
-                @click="toggleSort('total')"
-              >
-                <span>{{ t('live.total') }}</span>
-                <v-icon
-                  v-if="sortKey === 'total'"
-                  :icon="sortDesc ? mdiArrowDown : mdiArrowUp"
-                  size="13"
-                  class="ms-1"
-                />
-              </th>
-              <th
-                class="sortable"
-                :class="{ 'col-active': sortKey === 'share' }"
-                @click="toggleSort('share')"
-              >
-                <span>{{ t('live.share') }}</span>
-                <v-icon
-                  v-if="sortKey === 'share'"
-                  :icon="sortDesc ? mdiArrowDown : mdiArrowUp"
-                  size="13"
-                  class="ms-1"
-                />
-              </th>
-              <th
-                class="sortable"
-                :class="{ 'col-active': sortKey === 'averageDps' }"
-                :title="t('live.average')"
-                @click="toggleSort('averageDps')"
-              >
-                <span>{{ t('live.averageShort') }}</span>
-                <v-icon
-                  v-if="sortKey === 'averageDps'"
-                  :icon="sortDesc ? mdiArrowDown : mdiArrowUp"
-                  size="13"
-                  class="ms-1"
-                />
-              </th>
-              <th
-                class="sortable"
-                :class="{ 'col-active': sortKey === 'recentDps' }"
-                :title="t('live.recent')"
-                @click="toggleSort('recentDps')"
-              >
-                <span>{{ t('live.recentShort') }}</span>
-                <v-icon
-                  v-if="sortKey === 'recentDps'"
-                  :icon="sortDesc ? mdiArrowDown : mdiArrowUp"
-                  size="13"
-                  class="ms-1"
-                />
-              </th>
-              <th
-                class="sortable"
-                :class="{ 'col-active': sortKey === 'physical' }"
-                @click="toggleSort('physical')"
-              >
-                <span>{{ t('live.physical') }}</span>
-                <v-icon
-                  v-if="sortKey === 'physical'"
-                  :icon="sortDesc ? mdiArrowDown : mdiArrowUp"
-                  size="13"
-                  class="ms-1"
-                />
-              </th>
-              <th
-                class="sortable"
-                :class="{ 'col-active': sortKey === 'arts' }"
-                @click="toggleSort('arts')"
-              >
-                <span>{{ t('live.arts') }}</span>
-                <v-icon
-                  v-if="sortKey === 'arts'"
-                  :icon="sortDesc ? mdiArrowDown : mdiArrowUp"
-                  size="13"
-                  class="ms-1"
-                />
-              </th>
-              <th
-                class="sortable"
-                :class="{ 'col-active': sortKey === 'trueDamage' }"
-                @click="toggleSort('trueDamage')"
-              >
-                <span>{{ t('live.trueDamage') }}</span>
-                <v-icon
-                  v-if="sortKey === 'trueDamage'"
-                  :icon="sortDesc ? mdiArrowDown : mdiArrowUp"
-                  size="13"
-                  class="ms-1"
-                />
-              </th>
-              <th
-                class="sortable"
-                :class="{ 'col-active': sortKey === 'elemental' }"
-                @click="toggleSort('elemental')"
-              >
-                <span>{{ t('live.elemental') }}</span>
-                <v-icon
-                  v-if="sortKey === 'elemental'"
-                  :icon="sortDesc ? mdiArrowDown : mdiArrowUp"
-                  size="13"
-                  class="ms-1"
-                />
-              </th>
-            </template>
-
-            <!-- Healing / HPS Tab Headers (8 cols total) -->
-            <template v-else-if="metric === 'healing'">
-              <th
-                class="sortable"
-                :class="{ 'col-active': sortKey === 'healing' }"
-                @click="toggleSort('healing')"
-              >
-                <span>{{ t('live.healing') }}</span>
-                <v-icon
-                  v-if="sortKey === 'healing'"
-                  :icon="sortDesc ? mdiArrowDown : mdiArrowUp"
-                  size="13"
-                  class="ms-1"
-                />
-              </th>
-              <th
-                class="sortable"
-                :class="{ 'col-active': sortKey === 'healingShare' }"
-                @click="toggleSort('healingShare')"
-              >
-                <span>{{ t('live.share') }}</span>
-                <v-icon
-                  v-if="sortKey === 'healingShare'"
-                  :icon="sortDesc ? mdiArrowDown : mdiArrowUp"
-                  size="13"
-                  class="ms-1"
-                />
-              </th>
-              <th
-                class="sortable"
-                :class="{ 'col-active': sortKey === 'averageHps' }"
-                :title="t('live.averageHps')"
-                @click="toggleSort('averageHps')"
-              >
-                <span>{{ t('live.averageShort') }}</span>
-                <v-icon
-                  v-if="sortKey === 'averageHps'"
-                  :icon="sortDesc ? mdiArrowDown : mdiArrowUp"
-                  size="13"
-                  class="ms-1"
-                />
-              </th>
-              <th
-                class="sortable"
-                :class="{ 'col-active': sortKey === 'recentHps' }"
-                :title="t('live.recentHps')"
-                @click="toggleSort('recentHps')"
-              >
-                <span>{{ t('live.recentShort') }}</span>
-                <v-icon
-                  v-if="sortKey === 'recentHps'"
-                  :icon="sortDesc ? mdiArrowDown : mdiArrowUp"
-                  size="13"
-                  class="ms-1"
-                />
-              </th>
-              <th
-                class="sortable"
-                :class="{ 'col-active': sortKey === 'peakHps' }"
-                :title="t('live.peakHps')"
-                @click="toggleSort('peakHps')"
-              >
-                <span>{{ t('live.peak') }}</span>
-                <v-icon
-                  v-if="sortKey === 'peakHps'"
-                  :icon="sortDesc ? mdiArrowDown : mdiArrowUp"
-                  size="13"
-                  class="ms-1"
-                />
-              </th>
-              <th
-                class="sortable"
-                :class="{ 'col-active': sortKey === 'total' }"
-                @click="toggleSort('total')"
-              >
-                <span>{{ t('live.incidentalDamage') }}</span>
-                <v-icon
-                  v-if="sortKey === 'total'"
-                  :icon="sortDesc ? mdiArrowDown : mdiArrowUp"
-                  size="13"
-                  class="ms-1"
-                />
-              </th>
-            </template>
-
-            <!-- Combined Tab Headers (8 cols total: Damage + Healing side-by-side) -->
-            <template v-else>
-              <th
-                class="sortable"
-                :class="{ 'col-active': sortKey === 'total' }"
-                @click="toggleSort('total')"
-              >
-                <span>{{ t('live.total') }}</span>
-                <v-icon
-                  v-if="sortKey === 'total'"
-                  :icon="sortDesc ? mdiArrowDown : mdiArrowUp"
-                  size="13"
-                  class="ms-1"
-                />
-              </th>
-              <th
-                class="sortable"
-                :class="{ 'col-active': sortKey === 'share' }"
-                @click="toggleSort('share')"
-              >
-                <span>{{ t('live.damageShare') }}</span>
-                <v-icon
-                  v-if="sortKey === 'share'"
-                  :icon="sortDesc ? mdiArrowDown : mdiArrowUp"
-                  size="13"
-                  class="ms-1"
-                />
-              </th>
-              <th
-                class="sortable"
-                :class="{ 'col-active': sortKey === 'recentDps' }"
-                :title="t('live.recent')"
-                @click="toggleSort('recentDps')"
-              >
-                <span>{{ t('live.dpsShort') }}</span>
-                <v-icon
-                  v-if="sortKey === 'recentDps'"
-                  :icon="sortDesc ? mdiArrowDown : mdiArrowUp"
-                  size="13"
-                  class="ms-1"
-                />
-              </th>
-              <th
-                class="sortable"
-                :class="{ 'col-active': sortKey === 'healing' }"
-                @click="toggleSort('healing')"
-              >
-                <span>{{ t('live.healing') }}</span>
-                <v-icon
-                  v-if="sortKey === 'healing'"
-                  :icon="sortDesc ? mdiArrowDown : mdiArrowUp"
-                  size="13"
-                  class="ms-1"
-                />
-              </th>
-              <th
-                class="sortable"
-                :class="{ 'col-active': sortKey === 'healingShare' }"
-                @click="toggleSort('healingShare')"
-              >
-                <span>{{ t('live.healingShare') }}</span>
-                <v-icon
-                  v-if="sortKey === 'healingShare'"
-                  :icon="sortDesc ? mdiArrowDown : mdiArrowUp"
-                  size="13"
-                  class="ms-1"
-                />
-              </th>
-              <th
-                class="sortable"
-                :class="{ 'col-active': sortKey === 'recentHps' }"
-                :title="t('live.recentHps')"
-                @click="toggleSort('recentHps')"
-              >
-                <span>{{ t('live.hpsShort') }}</span>
-                <v-icon
-                  v-if="sortKey === 'recentHps'"
-                  :icon="sortDesc ? mdiArrowDown : mdiArrowUp"
-                  size="13"
-                  class="ms-1"
-                />
-              </th>
-            </template>
+            <th
+              v-for="column in columns"
+              :key="column.key"
+              class="sortable"
+              :class="{ 'col-active': sortKey === column.key }"
+              :title="column.title ? t(column.title) : undefined"
+              :aria-sort="
+                sortKey === column.key ? (sortDesc ? 'descending' : 'ascending') : undefined
+              "
+              @click="toggleSort(column.key)"
+            >
+              <span>{{ t(column.label) }}</span>
+              <v-icon
+                v-if="sortKey === column.key"
+                :icon="sortDesc ? mdiArrowDown : mdiArrowUp"
+                size="13"
+                class="ms-1"
+              />
+            </th>
           </tr>
         </thead>
 
