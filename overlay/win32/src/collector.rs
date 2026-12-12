@@ -27,7 +27,6 @@ pub struct Collector {
     stderr: Option<ChildStderr>,
     pending: Vec<u8>,
     status: String,
-    phase: Option<Phase>,
     exited: bool,
 }
 
@@ -60,7 +59,6 @@ impl Collector {
             stderr,
             pending: Vec::new(),
             status: text::starting_collector().into(),
-            phase: None,
             exited: false,
         })
     }
@@ -74,22 +72,17 @@ impl Collector {
         &self.status
     }
 
-    /// The battle phase the collector last reported.
-    pub fn phase(&self) -> Option<Phase> {
-        self.phase
-    }
-
     /// Takes in status lines without blocking. Returns true once the collector has exited;
     /// `status` then holds its exit summary.
-    pub fn poll(&mut self) -> bool {
+    pub fn poll(&mut self, mut on_phase: impl FnMut(Phase)) -> bool {
         if self.exited {
             return true;
         }
         let exit = self.child.try_wait().ok().flatten();
-        self.read_available();
+        self.read_available(&mut on_phase);
         if let Some(exit) = exit {
             // The collector is gone: drain the pipe so its last error line is not lost.
-            while self.read_available() {}
+            while self.read_available(&mut on_phase) {}
             self.exited = true;
             self.status = text::collector_exited(exit.code(), text::collector_line(&self.status));
         }
@@ -97,7 +90,7 @@ impl Collector {
     }
 
     /// Returns whether bytes were read.
-    fn read_available(&mut self) -> bool {
+    fn read_available(&mut self, on_phase: &mut impl FnMut(Phase)) -> bool {
         let Some(stderr) = &mut self.stderr else {
             return false;
         };
@@ -137,7 +130,7 @@ impl Collector {
             self.pending.drain(..=end);
             if !line.is_empty() {
                 if let Some(phase) = Phase::of(&line) {
-                    self.phase = Some(phase);
+                    on_phase(phase);
                 }
                 self.status = line;
             }

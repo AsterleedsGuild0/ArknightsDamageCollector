@@ -135,7 +135,7 @@ pub fn main() {
         commands: commands(),
         wine,
         live: options.live,
-        paused: false,
+        paused: None,
         live_output: capture::LiveOutput::default(),
         output,
         not_before,
@@ -226,7 +226,8 @@ struct App {
     commands: Receiver<Command>,
     wine: bool,
     live: bool,
-    paused: bool,
+    /// The frozen display. The live board still consumes transitions and capture lines.
+    paused: Option<Board>,
     live_output: capture::LiveOutput,
     output: PathBuf,
     not_before: u128,
@@ -287,21 +288,15 @@ impl App {
         }
         if now >= self.next_poll {
             self.next_poll = now + POLL;
-            if self.collector.poll() {
+            if self.collector.poll(|phase| self.board.follow(phase, now)) {
                 // Without the collector there is nothing to show; a launcher (the GUI) shows why
                 // it ended and can start again.
                 fail(self.collector.status());
             }
-            if !self.paused {
-                if let Some(phase) = self.collector.phase() {
-                    self.board.follow(phase, now);
-                }
-                if self.tail.is_none() {
-                    self.problem = match capture::find_capture(
-                        &self.output,
-                        self.collector.id(),
-                        self.not_before,
-                    ) {
+            if self.tail.is_none() {
+                self.problem =
+                    match capture::find_capture(&self.output, self.collector.id(), self.not_before)
+                    {
                         Ok(Some(path)) => match Tail::open(&path) {
                             Ok(tail) => {
                                 self.tail = Some(tail);
@@ -312,15 +307,14 @@ impl App {
                         Ok(None) => None,
                         Err(error) => Some(text::cannot_read(&self.output, error)),
                     };
-                }
-                if let Some(tail) = &mut self.tail {
-                    self.problem = tail
-                        .poll(&mut self.board)
-                        .err()
-                        .map(text::cannot_read_capture);
-                }
-                self.board.expire(now);
             }
+            if let Some(tail) = &mut self.tail {
+                self.problem = tail
+                    .poll(&mut self.board)
+                    .err()
+                    .map(text::cannot_read_capture);
+            }
+            self.board.expire(now);
             self.rebuild = true;
             self.emit_live();
         }
@@ -366,17 +360,25 @@ impl App {
                     }
                 }
             }
-            Command::Pause => self.paused = true,
+            Command::Pause => {
+                if self.paused.is_none() {
+                    let (phase, _) = self.live_phase();
+                    self.paused = Some(self.board.freeze(phase));
+                }
+            }
             Command::Resume => {
-                self.paused = false;
+                self.paused = None;
                 // Consume pending lines before publishing the first resumed state.
                 self.next_poll = Instant::now();
                 self.rebuild = true;
                 return;
             }
             Command::ShowGame => {
-                if let Some(game) = &self.game {
-                    game::show(game.hwnd);
+                // A second client may have started since we cached the widget target.
+                if self.collector.status() != capture::MULTIPLE_GAMES
+                    && let Lookup::One(hwnd) = game::find()
+                {
+                    game::show(hwnd);
                 }
             }
         }
@@ -385,46 +387,21 @@ impl App {
     }
 
     fn live_phase(&self) -> (&'static str, Option<String>) {
-        if self.paused {
+        if self.paused.is_some() {
             return ("paused", self.problem.clone());
         }
         let raw = self.collector.status();
         let detail = self.problem.clone().or_else(|| {
             matches!(
                 raw,
-                "Multiple game clients detected; not selecting one."
+                capture::MULTIPLE_GAMES
                     | "Client or data layout unsupported; waiting for a different process."
                     | "Waiting for the authorized read-only worker."
                     | "No validated frame at this tick; nothing was written."
             )
             .then(|| text::collector_line(raw).to_owned())
         });
-        let phase = match raw {
-            "Client or data layout unsupported; waiting for a different process." => "error",
-            "Waiting for the authorized read-only worker." => "starting",
-            "Waiting for the official Windows client."
-            | "Multiple game clients detected; not selecting one." => "waitingGame",
-            "Waiting for a battle with operator counters." => "waitingBattle",
-            "No validated frame at this tick; nothing was written." => "syncing",
-            _ if self.board.phase() == Some(capture::Phase::Battle) => {
-                if self.board.is_empty() {
-                    "waitingDamage"
-                } else if self.board.is_round_ended() {
-                    "ended"
-                } else {
-                    "live"
-                }
-            }
-            _ if self.board.phase() == Some(capture::Phase::Preparation) => "waitingBattle",
-            _ if self.board.is_empty() => {
-                if self.game.is_some() {
-                    "waitingBattle"
-                } else {
-                    "waitingGame"
-                }
-            }
-            _ => "live",
-        };
+        let phase = self.board.live_phase(raw, self.game.is_some());
         (phase, detail)
     }
 
@@ -433,9 +410,12 @@ impl App {
             return;
         }
         let (phase, detail) = self.live_phase();
-        let Some(line) = self.live_output.next(&self.board, phase, detail, |id| {
-            text::operator(id).to_owned()
-        }) else {
+        let Some(line) = self.live_output.next(
+            self.paused.as_ref().unwrap_or(&self.board),
+            phase,
+            detail,
+            |id| text::operator(id).to_owned(),
+        ) else {
             return;
         };
         let mut out = io::stdout().lock();
@@ -560,6 +540,7 @@ impl App {
 
     fn place(&mut self) {
         let (phase, _) = self.live_phase();
+        let board = self.paused.as_ref().unwrap_or(&self.board);
         let Some(game) = &mut self.game else {
             return;
         };
@@ -587,7 +568,7 @@ impl App {
         if self.rebuild || base != self.base {
             self.rebuild = false;
             self.base = base;
-            let status = if self.paused {
+            let status = if self.paused.is_some() {
                 text::paused().to_owned()
             } else {
                 self.problem
@@ -603,10 +584,10 @@ impl App {
             });
             let scene = Scene {
                 config: &self.config,
-                board: if self.edit && self.board.is_empty() {
+                board: if self.edit && board.is_empty() {
                     &self.sample
                 } else {
-                    &self.board
+                    board
                 },
                 edit: self.edit,
                 status: &status,
@@ -668,7 +649,7 @@ impl App {
         // was fitted to.
         let heads = &self.config.widgets.heads;
         let lift = f64::from(heads.offset_y * base * heads.scale);
-        let camera = self.board.placement().and_then(|placement| {
+        let camera = board.placement().and_then(|placement| {
             Camera::battle(
                 placement,
                 client.right - client.left,

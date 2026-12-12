@@ -79,6 +79,7 @@ pub struct Row {
 pub type Totals = BTreeMap<String, f64>;
 
 /// One line of the round: cumulative damage and healing per operator at a game time.
+#[derive(Clone)]
 pub struct Sample {
     pub seconds: f64,
     pub damage: Totals,
@@ -132,14 +133,16 @@ pub enum Phase {
     Battle,
 }
 
+pub const MULTIPLE_GAMES: &str = "Multiple game clients detected; not selecting one.";
+const WAITING_COUNTERS: &str = "Battle started; waiting for operator counters.";
+
 impl Phase {
     /// The phase a collector status line reports (`Status::message` in `src/main.rs`; change
     /// both together). Other lines, such as a frame that failed validation, report none.
     pub fn of(line: &str) -> Option<Self> {
         match line {
             "Waiting for the next battle to start." => Some(Self::Preparation),
-            "Battle started; waiting for operator counters."
-            | "Capturing validated damage frames." => Some(Self::Battle),
+            WAITING_COUNTERS | "Capturing validated damage frames." => Some(Self::Battle),
             _ => None,
         }
     }
@@ -147,6 +150,7 @@ impl Phase {
 
 /// The damage on the widgets: the current round's, or the last battle's until the next battle
 /// starts or, with `keep`, until that long after it ended.
+#[derive(Clone)]
 pub struct Board {
     round: Option<(String, u64, u64)>,
     display_round: u64,
@@ -300,6 +304,45 @@ impl Board {
         self.closed = true;
         self.ended = None;
         self.placement = None;
+    }
+
+    /// Keep presentation stable without losing battle boundaries on the live board.
+    pub fn freeze(&self, phase: &str) -> Self {
+        let mut board = self.clone();
+        board.placement = None;
+        if matches!(phase, "waitingGame" | "waitingBattle") {
+            board.phase = None;
+        }
+        board
+    }
+
+    pub fn live_phase(&self, raw: &str, has_game: bool) -> &'static str {
+        match raw {
+            "Client or data layout unsupported; waiting for a different process." => "error",
+            "Waiting for the authorized read-only worker." => "starting",
+            "Waiting for the official Windows client." | MULTIPLE_GAMES => "waitingGame",
+            "Waiting for a battle with operator counters." => "waitingBattle",
+            WAITING_COUNTERS => "waitingDamage",
+            "No validated frame at this tick; nothing was written." => "syncing",
+            _ if self.phase() == Some(Phase::Battle) => {
+                if self.is_empty() {
+                    "waitingDamage"
+                } else if self.is_round_ended() {
+                    "ended"
+                } else {
+                    "live"
+                }
+            }
+            _ if self.phase() == Some(Phase::Preparation) => "waitingBattle",
+            _ if self.is_empty() => {
+                if has_game {
+                    "waitingBattle"
+                } else {
+                    "waitingGame"
+                }
+            }
+            _ => "live",
+        }
     }
 
     pub fn phase(&self) -> Option<Phase> {
@@ -969,6 +1012,51 @@ mod tests {
     }
 
     #[test]
+    fn pause_holds_the_view_but_resume_observes_a_battle_without_a_first_hit() {
+        let mut board = Board::new(None);
+        let now = Instant::now();
+        board.follow(Phase::Battle, now);
+        observe(&mut board, &line(1, 1.0, 100.0));
+        let frozen = board.freeze("live");
+        for line in ["Waiting for the next battle to start.", WAITING_COUNTERS] {
+            board.follow(Phase::of(line).unwrap(), now);
+        }
+        assert_eq!(frozen.total_damage(), 100.0);
+        assert_eq!(
+            live_snapshot(&frozen, "paused", None, 1, str::to_owned).group_state,
+            Some("active")
+        );
+        assert!(board.is_empty());
+        assert_eq!(board.live_phase(WAITING_COUNTERS, true), "waitingDamage");
+        observe(&mut board, &line(2, 1.0, 5.0));
+        assert_eq!(board.total_damage(), 5.0);
+    }
+
+    #[test]
+    fn explicit_waiting_for_counters_hides_stale_rates_and_placement() {
+        let mut board = Board::new(None);
+        board.follow(Phase::Battle, Instant::now());
+        observe(&mut board, &line(1, 1.0, 100.0));
+        observe(&mut board, &line(1, 6.0, 600.0));
+        board.placement = Some(Placement {
+            level: "stage".to_string(),
+            width: 1,
+            height: 1,
+            units: vec![],
+        });
+        let phase = board.live_phase(WAITING_COUNTERS, true);
+        assert_eq!(phase, "waitingDamage");
+        let state = live_snapshot(&board, phase, None, 1, str::to_owned);
+        assert_eq!(state.total, Some(600.0));
+        assert!(state.recent_dps.is_none() && state.recent_hps.is_none() && state.board.is_none());
+        assert!(state.rows[0].recent_dps.is_none() && state.rows[0].recent_hps.is_none());
+        for phase in ["waitingGame", "waitingBattle"] {
+            let state = live_snapshot(&board.freeze(phase), "paused", None, 2, str::to_owned);
+            assert_eq!(state.group_state, Some("lastObserved"));
+        }
+    }
+
+    #[test]
     fn live_snapshot_preserves_breakdown_healing_and_clears_rates_when_paused() {
         let mut board = Board::new(None);
         board.follow(Phase::Battle, Instant::now());
@@ -1001,11 +1089,13 @@ mod tests {
         assert!(retained["recentDps"].is_null());
         assert!(retained["rows"][0]["recentHps"].is_null());
 
-        let paused = output.next(&board, "paused", None, str::to_owned).unwrap();
+        let frozen = board.freeze("waitingBattle");
+        let paused = output.next(&frozen, "paused", None, str::to_owned).unwrap();
         let paused_json: serde_json::Value =
             serde_json::from_str(paused.strip_prefix("live ").unwrap()).unwrap();
         assert_eq!(paused_json["phase"], "paused");
         assert_eq!(paused_json["revision"], 3);
+        assert_eq!(paused_json["groupState"], "lastObserved");
         assert_eq!(paused_json["total"], 600.0);
         assert!(paused_json["recentDps"].is_null());
         assert!(paused_json["recentHps"].is_null());
