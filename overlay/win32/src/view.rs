@@ -112,6 +112,19 @@ impl Picture {
         }
     }
 
+    /// Keep the estimate readable in a dock even when the chart also needs a duration.
+    fn estimate_line(&mut self, pad: i32, title: &Font, color: Rgba, measure: &mut impl Measure) {
+        let label = text::estimated();
+        let font = title.fitted(label, self.width - 2 * pad, measure);
+        self.text(
+            rect(pad, pad, self.width - pad, pad + title.line()),
+            label.into(),
+            &font,
+            color,
+            Align::Left,
+        );
+    }
+
     fn text(&mut self, rect: Rect, text: String, font: &Font, color: Rgba, align: Align) {
         self.ops.push(Op::Text {
             rect,
@@ -341,7 +354,8 @@ pub fn fitted_meter(
         .collect();
 
     list(
-        &text::qualify(&heading, board.estimated()),
+        &text::qualify(&heading, board.estimated() && max_width.is_none()),
+        board.estimated() && max_width.is_some(),
         summary.as_deref(),
         meter_rows,
         columns,
@@ -359,6 +373,7 @@ pub fn fitted_meter(
 #[allow(clippy::too_many_arguments)]
 fn list(
     heading: &str,
+    estimate_line: bool,
     summary: Option<&str>,
     rows: Vec<MeterRow>,
     columns: Vec<Column>,
@@ -383,7 +398,8 @@ fn list(
         ..value.clone()
     };
     let (pad, inset, gap) = (px(10.0, scale), px(6.0, scale), (value.px * 3 / 4).max(1));
-    let title_height = title.line();
+    let badge_height = if estimate_line { title.line() } else { 0 };
+    let title_height = badge_height + title.line();
     let header_height = if rows.is_empty() || columns.is_empty() {
         0
     } else {
@@ -519,9 +535,12 @@ fn list(
     if compact {
         let left = pad + inset;
         let right = width - left;
+        if estimate_line {
+            picture.estimate_line(pad, &title, colors[0], measure);
+        }
         let title_font = title.fitted(heading, inner, measure);
         picture.text(
-            rect(pad, pad, width - pad, pad + title_height),
+            rect(pad, pad + badge_height, width - pad, pad + title_height),
             heading.into(),
             &title_font,
             colors[0],
@@ -1130,7 +1149,9 @@ pub fn curve(
         .map_or(0, |label| {
             gap + swatch + gap / 2 + tag_width + tag_gap + label.min(10 * axis.px)
         });
-    let title_height = title.line();
+    let estimate_line = max_width.is_some() && board.estimated();
+    let badge_height = if estimate_line { title.line() } else { 0 };
+    let title_height = badge_height + title.line();
     let top_tick_half = axis.line() / 2;
     let axis_header_height = if dual_active {
         axis_title.line() + top_tick_half + px(2.0, scale)
@@ -1149,7 +1170,7 @@ pub fn curve(
     } else {
         text::metric(metric)
     };
-    let title_text = text::qualify(title_text, board.estimated());
+    let title_text = text::qualify(title_text, board.estimated() && !estimate_line);
     let duration_text = if max_width.is_some_and(|w| w < 145) {
         format!("{}s", cfg.window_seconds)
     } else {
@@ -1252,6 +1273,9 @@ pub fn curve(
     }
 
     let title_color = Rgba::or(&cfg.title.color, TEXT);
+    if estimate_line {
+        picture.estimate_line(pad, &title, title_color, measure);
+    }
     let title_end = if max_width.is_some() {
         (width - pad - gap - measure.width(&duration_text, &title)).max(pad + 1)
     } else {
@@ -1263,14 +1287,14 @@ pub fn curve(
         title.clone()
     };
     picture.text(
-        rect(pad, pad, title_end, pad + title_height),
+        rect(pad, pad + badge_height, title_end, pad + title_height),
         title_text.into_owned(),
         &heading_font,
         title_color,
         Align::Left,
     );
     picture.text(
-        rect(pad, pad, width - pad, pad + title_height),
+        rect(pad, pad + badge_height, width - pad, pad + title_height),
         duration_text,
         &title,
         title_color,
@@ -1700,6 +1724,55 @@ mod tests {
             .collect();
         assert_eq!(bars.len(), 2);
         assert!(bars[0] > bars[1]);
+    }
+
+    #[test]
+    fn docked_estimate_labels_fit_even_with_both_axes_and_no_status_widget() {
+        use crate::{
+            capture::fixture::{event, observe},
+            protocol::{Event, Phase},
+        };
+        let mut widgets = Config::default().widgets;
+        widgets.status.common.enabled = false;
+        widgets.meter.columns.hps = true;
+        widgets.curve.dual_axis = true;
+        let mut board = Board::new(None);
+        let now = std::time::Instant::now();
+        for seq in 1..=5 {
+            let frame = Event {
+                estimated: true,
+                ..event(seq, 1, Phase::Capturing)
+            };
+            observe(&mut board, frame, seq as f64, 100.0 * seq as f64, now);
+        }
+        for width in [96, 110, 171] {
+            let table = fitted_meter(&board, &widgets.meter, 0.68, Some(width), &mut Fixed);
+            let chart = curve(&board, &widgets.curve, 0.68, Some(width), &mut Fixed);
+            for picture in [&table, &chart] {
+                assert_eq!(picture.width, width);
+                let badge = picture
+                    .ops
+                    .iter()
+                    .find_map(|op| match op {
+                        Op::Text {
+                            rect, text, font, ..
+                        } if text.contains(text::estimated()) => Some((rect, text, font)),
+                        _ => None,
+                    })
+                    .expect("the estimate must remain visible without the status widget");
+                let (rect, label, font) = badge;
+                assert!(
+                    rect.left >= 0
+                        && rect.right <= width
+                        && Fixed.width(label, font) <= rect.right - rect.left
+                );
+                assert!(
+                    font.px >= 8,
+                    "estimate squeezed into {} px at dock width {width}",
+                    font.px
+                );
+            }
+        }
     }
 
     #[test]
