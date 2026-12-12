@@ -61,6 +61,14 @@ impl Language {
 const PLACED: [&str; 3] = ["meter", "status", "curve"];
 const COORDINATES: [&str; 5] = ["x", "y", "scale", "dock", "dockY"];
 
+fn coordinate_range(key: &str) -> Option<(f64, f64)> {
+    match key {
+        "x" | "y" => Some((0.0, 1.0)),
+        "scale" => Some((0.25, 4.0)),
+        _ => None,
+    }
+}
+
 fn valid_coordinate(key: &str, value: &Value) -> bool {
     let Some(number) = value.as_f64() else {
         return false;
@@ -68,9 +76,7 @@ fn valid_coordinate(key: &str, value: &Value) -> bool {
     match key {
         "dock" => matches!(number, 0.0 | 1.0 | 2.0 | 3.0),
         "dockY" => number == -1.0 || (0.0..=1.0).contains(&number),
-        "x" | "y" => (0.0..=1.0).contains(&number),
-        "scale" => (0.25..=4.0).contains(&number),
-        _ => false,
+        _ => coordinate_range(key).is_some_and(|(min, max)| (min..=max).contains(&number)),
     }
 }
 
@@ -139,6 +145,7 @@ impl LayoutOrder {
             let mut edits = live.take_layout(&OverlayConfig::new());
             settings.overlay = reset.before.clone();
             live.overlay = settings.overlay.clone();
+            live.clamp_restored_layout();
             let previous = live.take_layout(&OverlayConfig::new());
             for (id, fields) in previous {
                 if let Value::Object(fields) = fields {
@@ -292,6 +299,25 @@ impl Settings {
         (update, edits)
     }
 
+    /// Match fillOverlay for hand-edited numbers on the live copy only.
+    /// Reports remain strict, and invalid dock modes and anchors use the reset defaults.
+    fn clamp_restored_layout(&mut self) {
+        let Some(widgets) = self.overlay.get_mut("widgets") else {
+            return;
+        };
+        for id in PLACED {
+            for key in COORDINATES {
+                if let Some((min, max)) = coordinate_range(key)
+                    && let Some(value) = widgets.get_mut(id).and_then(|w| w.get_mut(key))
+                    && let Some(n) = value.as_f64()
+                    && !(min..=max).contains(&n)
+                {
+                    *value = Value::from(n.clamp(min, max));
+                }
+            }
+        }
+    }
+
     /// Remove placed coordinates, returning the numeric ones not equal to `base`.
     fn take_layout(&mut self, base: &OverlayConfig) -> OverlayConfig {
         let mut layout = OverlayConfig::new();
@@ -433,6 +459,54 @@ mod tests {
             Err(Error::OverlayChanged)
         ));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn undo_clamps_hand_edited_coordinates_only_for_the_running_overlay() {
+        let path = scratch("undo-ranges").join(FILE_NAME);
+        let disk = Settings {
+            overlay: serde_json::from_str(
+                r#"{"widgets":{
+                "meter":{"scale":0.1,"x":-3,"y":1.5,"dockY":1.2},
+                "curve":{"scale":9,"dock":5},
+                "status":{"scale":"invalid"}
+            }}"#,
+            )
+            .unwrap(),
+            ..Settings::default()
+        };
+        save(&path, &disk).unwrap();
+        let mut form = Settings::default();
+        form.merge_layout(
+            serde_json::from_str(
+                r#"{
+            "meter":{"x":0.01,"y":0.2,"scale":1,"dockY":-1},
+            "curve":{"scale":1,"dock":0},
+            "status":{"scale":1}
+        }"#,
+            )
+            .unwrap(),
+        );
+        let mut order = LayoutOrder::default();
+        let scope = Some(RestoreScope::Overlay);
+        let empty = OverlayConfig::new();
+        let (_, _, id) = order
+            .save_form(&path, &mut form, &empty, scope, None)
+            .unwrap();
+        let (update, _, _) = order
+            .save_form(&path, &mut form, &empty, scope, Some(id))
+            .unwrap();
+        assert_eq!(load(&path).unwrap(), disk);
+        assert_eq!(form, disk);
+        let widgets = &update["widgets"];
+        assert_eq!(widgets["meter"]["scale"], 0.25);
+        assert_eq!(widgets["meter"]["x"], 0.0);
+        assert_eq!(widgets["meter"]["y"], 1.0);
+        assert_eq!(widgets["meter"]["dockY"], -1);
+        assert_eq!(widgets["curve"]["scale"], 4.0);
+        assert_eq!(widgets["curve"]["dock"], 0);
+        assert_eq!(widgets["status"]["scale"], 1);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
