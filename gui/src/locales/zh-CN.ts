@@ -301,6 +301,7 @@ const zhCN: Messages = {
     stopTimedOut: '覆盖层或采集器没有退出。',
     overlayStatus: '无法读取覆盖层状态：{detail}',
     overlayLanguage: '无法切换覆盖层语言：{detail}',
+    overlayChanged: '重置后覆盖层已有新改动，已保留新设置，未执行撤销。',
     overlayConfig: '设置已保存，但无法更新正在运行的覆盖层：{detail}',
     overlayEdit: '无法切换覆盖层的编辑模式：{detail}',
     clipboard: '无法写入剪贴板：{detail}',

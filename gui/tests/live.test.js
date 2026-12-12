@@ -80,10 +80,10 @@ function freshSettings(overlay = {}) {
 
 test('a drag updates saved docking without overwriting pending edits', () => {
   const settings = freshSettings();
-  settings.applyLayout({ meter: { dock: dockModes.right, dockY: 0.6 } });
+  settings.applyLayout({ meter: { dock: dockModes.right, dockY: 0.6 } }, 1);
   expect(settings.dirty).toBe(false);
   settings.draft.overlay.widgets.meter.dock = dockModes.auto;
-  settings.applyLayout({ meter: { dock: dockModes.inside, x: 0.7 } });
+  settings.applyLayout({ meter: { dock: dockModes.inside, x: 0.7 } }, 2);
   expect(settings.saved.overlay.widgets.meter.dock).toBe(dockModes.inside);
   expect(settings.draft.overlay.widgets.meter.dock).toBe(dockModes.auto);
   expect(settings.draft.overlay.widgets.meter.x).toBe(0.7);
@@ -108,15 +108,8 @@ const customized = {
   },
 };
 
-function reportSavedLayout(store, { settings, base }) {
-  const edits = {};
-  for (const id of positionedIds) {
-    const layout = widgetLayout(settings.overlay.widgets[id]);
-    for (const [key, value] of Object.entries(layout)) {
-      if (base[id]?.[key] !== value) (edits[id] ??= {})[key] = value;
-    }
-  }
-  store.applyLayout(edits);
+function receipt(args, sequence, overlay = args.settings.overlay, deliveryError = null) {
+  return { sequence, settings: { ...args.settings, overlay }, deliveryError };
 }
 
 test('the control page resets only coordinates and docking, including after a delayed layout report', async () => {
@@ -127,6 +120,7 @@ test('the control page resets only coordinates and docking, including after a de
   let request;
   onSave = (args) => {
     request = args;
+    return receipt(args, 2);
   };
   expect(await store.restorePositions()).toBe(true);
   const expected = fillOverlay(customized);
@@ -138,7 +132,7 @@ test('the control page resets only coordinates and docking, including after a de
   expect(request.settings.overlay).toEqual(expected);
   expect(request.restore).toBe('positions');
   expect(request.settings.outputDir).toBe('/captures');
-  reportSavedLayout(store, request);
+  store.applyLayout({ meter: { dock: 2, scale: 3 } }, 1);
   expect(store.saved.overlay).toEqual(expected);
   expect(store.draft.overlay.widgets.curve.dock).toBe(0);
   expect(store.draft.overlay.widgets.meter.scale).toBe(2.1);
@@ -154,7 +148,7 @@ test('overlay defaults reset every widget and retention, with undo preserving un
   const writes = [];
   onSave = (args) => {
     writes.push(args);
-    reportSavedLayout(store, args);
+    return receipt(args, writes.length, args.undo ? customized : overlayDefaults);
   };
   const undo = await store.restoreOverlayDefaults();
   expect(writes[0].base).toEqual({});
@@ -166,26 +160,97 @@ test('overlay defaults reset every widget and retention, with undo preserving un
   expect(store.saved.autoUpdateOperators).toBe(false);
   expect(store.draft.outputDir).toBe('/pending');
   expect(await undo()).toBe(true);
+  expect(writes[1].undo).toBe(1);
   expect(store.saved.overlay).toEqual(fillOverlay(customized));
   expect(store.draft.overlay.widgets.curve.dock).toBe(2);
   expect(store.draft.overlay.widgets.meter.opacity).toBe(0.2);
   expect(store.draft.outputDir).toBe('/pending');
   expect(store.dirty).toBe(true);
   const staleUndo = await store.restoreOverlayDefaults();
-  store.applyLayout({ status: { dock: 2 } });
+  store.applyLayout({ status: { dock: 2 } }, 4);
   expect(await staleUndo()).toBe(false);
   expect(store.saved.overlay.widgets.status.dock).toBe(2);
 });
 
+for (const delayed of [false, true]) {
+  test('undo preserves edits equal to defaults, delayed layout = ' + delayed, async () => {
+    const store = freshSettings(customized);
+    const meter = store.draft.overlay.widgets.meter;
+    meter.dock = dockModes.inside;
+    meter.scale = 1;
+    const notify = () => store.applyLayout({ meter: { dock: 1, scale: 1.8 } }, 3);
+    onSave = (args) => {
+      if (!args.undo) return receipt(args, 2);
+      if (!delayed) notify();
+      return receipt(args, 3, customized);
+    };
+    const undo = await store.restoreOverlayDefaults();
+    expect(await undo()).toBe(true);
+    if (delayed) notify();
+    expect(store.saved.overlay.widgets.meter.dock).toBe(dockModes.left);
+    expect(store.draft.overlay.widgets.meter.dock).toBe(dockModes.inside);
+    expect(store.draft.overlay.widgets.meter.scale).toBe(1);
+    expect(store.dirty).toBe(true);
+  });
+}
+
 test('a saved reset remains visible if the running overlay cannot receive it', async () => {
   const store = freshSettings(customized);
-  onSave = (args) => {
-    reportSavedLayout(store, args);
-    throw { kind: 'overlayConfig', detail: 'delivery failed' };
-  };
-  expect(await store.restoreOverlayDefaults()).toBeUndefined();
+  onSave = (args) =>
+    args.undo
+      ? receipt(args, 2, customized)
+      : receipt(args, 1, overlayDefaults, { kind: 'overlayConfig', detail: 'delivery failed' });
+  const undo = await store.restoreOverlayDefaults();
   expect(store.overlayAtDefaults).toBe(true);
   expect(store.error).toContain('delivery failed');
+  expect(typeof undo).toBe('function');
+  expect(await undo()).toBe(true);
+  expect(store.saved.overlay).toEqual(fillOverlay(customized));
+  expect(store.error).toBeNull();
+});
+
+test('a drag committed after the save wins even if delivered before the receipt', async () => {
+  const store = freshSettings(customized);
+  onSave = (args) => {
+    store.applyLayout({ meter: { dock: 2, dockY: 0.4 } }, 3);
+    return receipt(args, 2);
+  };
+  const undo = await store.restoreOverlayDefaults();
+  expect(store.saved.overlay.widgets.meter.dock).toBe(2);
+  expect(store.draft.overlay.widgets.meter.dockY).toBe(0.4);
+  expect(await undo()).toBe(false);
+});
+
+test('a refused stale undo leaves the new drag intact when its notification arrives', async () => {
+  const store = freshSettings(customized);
+  onSave = (args) => receipt(args, 2);
+  const undo = await store.restoreOverlayDefaults();
+  onSave = (args) => {
+    expect(args.undo).toBe(2);
+    throw { kind: 'overlayChanged' };
+  };
+  expect(await undo()).toBe(false);
+  store.applyLayout({ meter: { dock: 2, dockY: 0.4 } }, 3);
+  expect(store.saved.overlay.widgets.meter.dock).toBe(2);
+  expect(store.dirty).toBe(false);
+  expect(store.error).toBe(i18n.global.t('errors.overlayChanged'));
+});
+
+test('undo uses the pre-reset disk position while retaining an unrelated draft scale', async () => {
+  const store = freshSettings(customized);
+  store.draft.overlay.widgets.meter.scale = 1;
+  onSave = (args) =>
+    !args.undo
+      ? receipt(args, 2)
+      : receipt(args, 3, {
+          widgets: { meter: { dock: 2, dockY: 0.4, scale: 1.8 } },
+        });
+  const undo = await store.restoreOverlayDefaults();
+  expect(await undo()).toBe(true);
+  expect(store.draft.overlay.widgets.meter.dock).toBe(2);
+  expect(store.draft.overlay.widgets.meter.scale).toBe(1);
+  expect(store.saved.overlay.widgets.meter.scale).toBe(1.8);
+  expect(store.dirty).toBe(true);
 });
 
 test('a failed restore leaves the saved settings and draft unchanged', async () => {

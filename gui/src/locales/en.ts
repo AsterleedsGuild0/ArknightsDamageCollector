@@ -316,6 +316,7 @@ const en = {
     stopTimedOut: 'The overlay or the collector did not exit.',
     overlayStatus: 'Cannot read the overlay status: {detail}',
     overlayLanguage: 'Cannot switch the overlay language: {detail}',
+    overlayChanged: 'The overlay changed after the reset. Your newer settings were kept.',
     overlayConfig: 'Settings were saved, but the running overlay could not be updated: {detail}',
     overlayEdit: 'Cannot switch overlay edit mode: {detail}',
     clipboard: 'Cannot copy to the clipboard: {detail}',

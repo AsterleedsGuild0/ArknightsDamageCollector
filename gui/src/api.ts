@@ -86,6 +86,7 @@ export type CommandError =
   | { kind: 'gameEnvironment'; variable: string }
   | {
       kind:
+        | 'overlayChanged'
         | 'relativeCaptureDir'
         | 'operatorsUrl'
         | 'liveStopped'
@@ -97,9 +98,24 @@ export type CommandError =
     };
 
 export const loadSettings = () => invoke<Settings>('load_settings');
-/** `base`: the widget coordinates the form read; one the form did not change stays as saved. */
-export const saveSettings = (settings: Settings, base: Layout, restore?: 'positions' | 'overlay') =>
-  invoke<void>('save_settings', { settings, base, restore });
+export interface LayoutNotice {
+  sequence: number;
+  layout: Layout;
+}
+
+export interface SavedForm {
+  sequence: number;
+  settings: Settings;
+  deliveryError: CommandError | null;
+}
+
+/** A receipt includes the actual on-disk layout, including any earlier drag. */
+export const saveSettings = (
+  settings: Settings,
+  base: Layout,
+  restore?: 'positions' | 'overlay',
+  undo?: number,
+) => invoke<SavedForm>('save_settings', { settings, base, restore, undo });
 /** Starts the overlay in `language`, the one the GUI shows. */
 export const startOverlay = (language: Language) => invoke<void>('start_overlay', { language });
 export const stopOverlay = () => invoke<void>('stop_overlay');

@@ -85,11 +85,86 @@ pub struct LayoutReport {
 #[derive(Default)]
 pub struct LayoutOrder {
     revision: u64,
+    // Form revisions cannot order drags made after that form was applied.
+    sequence: u64,
+    reset: Option<Reset>,
     started: u64,
     saved: [[u64; COORDINATES.len()]; PLACED.len()],
 }
 
+struct Reset {
+    id: u64,
+    before: OverlayConfig,
+    written: OverlayConfig,
+}
+
 impl LayoutOrder {
+    /// Only successful writes advance the sequence. Once a newer layout
+    /// wins, dragging back to the defaults must not revive an old Undo.
+    pub fn committed(&mut self, overlay: &OverlayConfig) -> u64 {
+        if self.reset.as_ref().is_some_and(|r| &r.written != overlay) {
+            self.reset = None;
+        }
+        self.sequence += 1;
+        self.sequence
+    }
+
+    /// The caller holds the same lock as record_layout from load through commit.
+    /// Undo must compare against disk, even if the GUI has not seen the last drag.
+    pub fn save_form(
+        &mut self,
+        path: &Path,
+        settings: &mut Settings,
+        base: &OverlayConfig,
+        restore: Option<RestoreScope>,
+        undo: Option<u64>,
+    ) -> Result<(OverlayConfig, u64, u64), Error> {
+        let disk = load(path).map_err(|e| Error::read_settings(path, e))?;
+        let before = (matches!(restore, Some(RestoreScope::Overlay)) && undo.is_none())
+            .then(|| disk.overlay.clone());
+        let (update, edits) = if let Some(id) = undo {
+            let reset = self
+                .reset
+                .as_ref()
+                .filter(|reset| {
+                    matches!(restore, Some(RestoreScope::Overlay))
+                        && reset.id == id
+                        && disk.overlay == reset.written
+                })
+                .ok_or(Error::OverlayChanged)?;
+            // Restore the exact (possibly sparse) file. Stamp every position
+            // from the reset so a delayed report cannot reintroduce its values.
+            *settings = disk;
+            let mut live = settings.clone();
+            let mut edits = live.take_layout(&OverlayConfig::new());
+            settings.overlay = reset.before.clone();
+            live.overlay = settings.overlay.clone();
+            let previous = live.take_layout(&OverlayConfig::new());
+            for (id, fields) in previous {
+                if let Value::Object(fields) = fields {
+                    object(&mut edits, &id).extend(fields);
+                }
+            }
+            live.merge_layout(edits.clone());
+            (live.overlay, edits)
+        } else {
+            settings.prepare_save(base, disk, restore)
+        };
+        save(path, settings).map_err(|e| Error::write_settings(path, e))?;
+        let revision = self.form_saved(&edits);
+        let sequence = self.committed(&settings.overlay);
+        if let Some(before) = before {
+            self.reset = Some(Reset {
+                id: sequence,
+                before,
+                written: settings.overlay.clone(),
+            });
+        } else if undo.is_some() {
+            self.reset = None;
+        }
+        Ok((update, revision, sequence))
+    }
+
     pub fn start(&mut self) -> u64 {
         self.revision += 1;
         self.started = self.revision;
@@ -319,6 +394,88 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("adc-gui-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn undo_checks_persisted_drag_even_at_the_reset_revision() {
+        let dir = scratch("undo-after-drag");
+        let path = dir.join(FILE_NAME);
+        let mut order = LayoutOrder::default();
+        let mut disk = Settings::default();
+        disk.merge_layout(serde_json::from_str(r#"{"meter":{"dock":1}}"#).unwrap());
+        save(&path, &disk).unwrap();
+        let mut form = Settings::default();
+        form.merge_layout(serde_json::from_str(r#"{"meter":{"dock":0,"dockY":-1}}"#).unwrap());
+        let scope = Some(RestoreScope::Overlay);
+        let (_, revision, id) = order
+            .save_form(&path, &mut form, &OverlayConfig::new(), scope, None)
+            .unwrap();
+        let report = LayoutReport {
+            revision,
+            layout: serde_json::from_str(r#"{"meter":{"dock":2,"dockY":0.4}}"#).unwrap(),
+        };
+        let mut newer = load(&path).unwrap();
+        newer.merge_layout(order.accept(report));
+        save(&path, &newer).unwrap();
+        assert!(matches!(
+            order.save_form(&path, &mut form, &OverlayConfig::new(), scope, Some(id)),
+            Err(Error::OverlayChanged)
+        ));
+        assert_eq!(load(&path).unwrap(), newer);
+
+        // Once committed, the intervening drag expires the token even if
+        // a second drag later returns to exactly the reset coordinates.
+        order.committed(&newer.overlay);
+        save(&path, &form).unwrap();
+        order.committed(&form.overlay);
+        assert!(matches!(
+            order.save_form(&path, &mut form, &OverlayConfig::new(), scope, Some(id)),
+            Err(Error::OverlayChanged)
+        ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn undo_restores_the_exact_pre_reset_overlay_once_and_keeps_other_settings() {
+        let dir = scratch("undo-snapshot");
+        let path = dir.join(FILE_NAME);
+        let mut order = LayoutOrder::default();
+        let disk = Settings {
+            overlay: serde_json::from_str(
+                r#"{"widgets":{"meter":{"dock":2,"custom":"untouched"}}}"#,
+            )
+            .unwrap(),
+            ..Settings::default()
+        };
+        save(&path, &disk).unwrap();
+        let mut form = Settings::default();
+        form.merge_layout(
+            serde_json::from_str(r#"{"meter":{"dock":0,"dockY":-1,"scale":1}}"#).unwrap(),
+        );
+        let scope = Some(RestoreScope::Overlay);
+        let empty = OverlayConfig::new();
+        let (_, rev, id) = order
+            .save_form(&path, &mut form, &empty, scope, None)
+            .unwrap();
+        form.language = Language::English;
+        save(&path, &form).unwrap();
+        let (update, _, _) = order
+            .save_form(&path, &mut form, &empty, scope, Some(id))
+            .unwrap();
+        assert_eq!(load(&path).unwrap().overlay, disk.overlay);
+        assert_eq!(form.language, Language::English);
+        assert_eq!(update["widgets"]["meter"]["dock"], 2);
+        assert_eq!(update["widgets"]["meter"]["scale"], 1);
+        let late = LayoutReport {
+            revision: rev,
+            layout: serde_json::from_str(r#"{"meter":{"scale":2}}"#).unwrap(),
+        };
+        assert!(order.accept(late)["meter"].as_object().unwrap().is_empty());
+        assert!(matches!(
+            order.save_form(&path, &mut form, &empty, scope, Some(id)),
+            Err(Error::OverlayChanged)
+        ));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

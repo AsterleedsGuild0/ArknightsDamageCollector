@@ -1,6 +1,12 @@
 import { defineStore } from 'pinia';
 import { computed, ref, toRaw, watch } from 'vue';
-import { type Language, type Settings, loadSettings, saveSettings } from '../api';
+import {
+  type Language,
+  type Settings,
+  type LayoutNotice,
+  loadSettings,
+  saveSettings,
+} from '../api';
 import { applyLanguage, errorText } from '../i18n';
 import {
   fillOverlay,
@@ -13,7 +19,9 @@ import {
 } from '../overlayConfig';
 
 type DisplaySettings = Omit<Settings, 'overlay'> & { overlay: OverlayConfig };
-type Restore = { scope: 'positions' } | { scope: 'overlay'; draft: OverlayConfig };
+type Restore =
+  | { scope: 'positions' }
+  | { scope: 'overlay'; undo?: { id: number; form: OverlayConfig; saved: OverlayConfig } };
 const positionKeys = ['x', 'y', 'dock', 'dockY'] as const;
 
 /** Saved and draft have the same filled shape (including the eight palette slots). Compare
@@ -52,7 +60,22 @@ export const useSettingsStore = defineStore('settings', () => {
   const language = computed<Language>(() => saved.value?.language ?? 'system');
   watch(language, applyLanguage, { immediate: true });
 
-  function applyLayout(layout: Layout) {
+  // A save result and drag events use separate IPC routes. The result already
+  // covers earlier events. Replay only drags committed after the save.
+  let committed = 0;
+  const pending: LayoutNotice[] = [];
+
+  function applyLayout(layout: Layout, sequence: number) {
+    if (sequence <= committed) return;
+    if (saving.value) {
+      pending.push({ layout, sequence });
+      return;
+    }
+    committed = sequence;
+    mergeLayout(layout);
+  }
+
+  function mergeLayout(layout: Layout) {
     if (!saved.value || !draft.value) return;
     for (const id of positionedIds) {
       const coords = layout[id];
@@ -81,7 +104,7 @@ export const useSettingsStore = defineStore('settings', () => {
     }
   }
 
-  async function write(settings: DisplaySettings, restore?: Restore): Promise<boolean> {
+  async function write(settings: DisplaySettings, restore?: Restore) {
     if (saving.value || !saved.value) return false;
     saving.value = true;
     try {
@@ -99,75 +122,80 @@ export const useSettingsStore = defineStore('settings', () => {
           }
         } else if (!restore) base[id] = widgetLayout(current[id]);
       }
-      let deliveryError: unknown = null;
-      try {
-        await saveSettings(sent, base, restore?.scope);
-      } catch (cause) {
-        // The config command can fail after the disk write. Keep the persisted reset
-        // visible so a subsequent save cannot silently restore the old configuration.
-        if (!restore || (cause as { kind?: string } | null)?.kind !== 'overlayConfig') throw cause;
-        deliveryError = cause;
-      }
-      // Layout comes only from the ordered overlay-layout events, even for form edits.
-      // Replacing the save snapshot must not discard events delivered while it was in flight.
+      const undo = restore?.scope === 'overlay' ? restore.undo : undefined;
+      const result = await saveSettings(sent, base, restore?.scope, undo?.id);
+      committed = result.sequence;
+      const overlay = fillOverlay(result.settings.overlay);
       if (restore?.scope === 'overlay' && draft.value) {
-        draft.value.overlay = structuredClone(restore.draft);
-      }
-      for (const id of positionedIds) {
-        const target = sent.overlay.widgets[id];
-        if (restore && draft.value) {
-          const form = draft.value.overlay.widgets[id];
-          for (const key of restore.scope === 'positions' ? positionKeys : layoutKeys) {
-            // Undo may restore a pending form edit that differs from the saved layout.
-            if (restore.scope === 'positions' || form[key] === target[key])
-              form[key] = current[id][key];
+        const form = structuredClone(undo?.form ?? overlay);
+        // Only clean fields follow a drag committed before the reset but
+        // reported late. Unsaved edits may themselves equal the defaults.
+        if (undo) {
+          for (const id of positionedIds) {
+            for (const key of layoutKeys) {
+              if (form.widgets[id][key] === undo.saved.widgets[id][key])
+                form.widgets[id][key] = overlay.widgets[id][key];
+            }
           }
         }
-        Object.assign(target, widgetLayout(current[id]));
+        draft.value.overlay = form;
+      } else {
+        const layout: Layout = {};
+        for (const id of positionedIds) {
+          layout[id] = widgetLayout(overlay.widgets[id]);
+          if (restore?.scope === 'positions' && draft.value) {
+            for (const key of positionKeys)
+              draft.value.overlay.widgets[id][key] = overlay.widgets[id][key];
+          }
+        }
+        mergeLayout(layout);
       }
-      saved.value = sent;
-      failure.value = deliveryError;
-      return deliveryError === null;
+      saved.value = { ...result.settings, overlay };
+      layoutFailure.value = null;
+      failure.value = result.deliveryError;
+      return result;
     } catch (cause) {
       failure.value = cause;
       return false;
     } finally {
       saving.value = false;
+      for (const event of pending.splice(0)) applyLayout(event.layout, event.sequence);
     }
   }
 
-  function save(): Promise<boolean> {
-    return draft.value ? write(draft.value) : Promise.resolve(false);
+  async function save(): Promise<boolean> {
+    const result = draft.value && (await write(draft.value));
+    return !!result && !result.deliveryError;
   }
 
-  function restorePositions() {
-    return saved.value ? write(saved.value, { scope: 'positions' }) : Promise.resolve(false);
+  async function restorePositions() {
+    const result = saved.value && (await write(saved.value, { scope: 'positions' }));
+    return !!result && !result.deliveryError;
   }
 
   async function restoreOverlayDefaults() {
     if (!saved.value || !draft.value || saving.value) return;
     const previous = structuredClone(toRaw(saved.value.overlay));
     const form = structuredClone(toRaw(draft.value.overlay));
-    const written = await write(
+    const result = await write(
       { ...toRaw(saved.value), overlay: overlayDefaults },
-      {
-        scope: 'overlay',
-        draft: overlayDefaults,
-      },
+      { scope: 'overlay' },
     );
-    if (!written) return;
-    // Undo belongs to this reset only. Never roll back a subsequent drag or form edit.
+    if (!result) return;
     return async () => {
       if (!saved.value || !overlayAtDefaults.value) return false;
-      return write({ ...toRaw(saved.value), overlay: previous }, { scope: 'overlay', draft: form });
+      return !!(await write(saved.value, {
+        scope: 'overlay',
+        undo: { id: result.sequence, form, saved: previous },
+      }));
     };
   }
 
   async function setLanguage(next: Language): Promise<boolean> {
     if (!saved.value) return false;
-    const written = await write({ ...toRaw(saved.value), language: next });
-    if (written && draft.value) draft.value.language = next;
-    return written;
+    const result = await write({ ...toRaw(saved.value), language: next });
+    if (result && draft.value) draft.value.language = next;
+    return !!result && !result.deliveryError;
   }
 
   function revert() {
