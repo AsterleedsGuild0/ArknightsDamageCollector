@@ -24,15 +24,15 @@ type Restore =
   | { scope: 'overlay'; undo?: { id: number; form: OverlayConfig; saved: OverlayConfig } };
 const positionKeys = ['x', 'y', 'dock', 'dockY'] as const;
 
-/** Saved and draft have the same filled shape (including the eight palette slots). Compare
- * their values without depending on IPC object key order or serializing the form on each edit. */
-function sameDisplay(left: unknown, right: unknown): boolean {
+/** Compare the fields present in left, independent of IPC key order. The two
+ * display models have the same filled shape. A layout notice is a partial patch. */
+function matchesFields(left: unknown, right: unknown): boolean {
   if (left === right) return true;
   if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object')
     return false;
   const a = left as Record<string, unknown>;
   const b = right as Record<string, unknown>;
-  for (const key in a) if (!sameDisplay(a[key], b[key])) return false;
+  for (const key in a) if (!matchesFields(a[key], b[key])) return false;
   return true;
 }
 
@@ -46,12 +46,14 @@ export const useSettingsStore = defineStore('settings', () => {
   const layoutFailure = ref<unknown>(null);
   const saving = ref(false);
 
-  const dirty = computed(() => !sameDisplay(draft.value, saved.value));
+  const dirty = computed(() => !matchesFields(draft.value, saved.value));
   const overlayAtDefaults = computed(
     () =>
-      sameDisplay(saved.value?.overlay, overlayDefaults) &&
-      sameDisplay(draft.value?.overlay, overlayDefaults),
+      matchesFields(saved.value?.overlay, overlayDefaults) &&
+      matchesFields(draft.value?.overlay, overlayDefaults),
   );
+  const resetSequence = ref<number | null>(null);
+  const canUndoOverlay = computed(() => resetSequence.value !== null && overlayAtDefaults.value);
   /** The last failure, in the current language. */
   const error = computed(() => {
     const cause = failure.value ?? layoutFailure.value;
@@ -66,6 +68,14 @@ export const useSettingsStore = defineStore('settings', () => {
   const pending: LayoutNotice[] = [];
 
   function applyLayout(layout: Layout, sequence: number) {
+    // A post-reset drag consumes Undo even if a later event (or save
+    // receipt) has already put the same fields back at their defaults.
+    if (
+      resetSequence.value !== null &&
+      sequence > resetSequence.value &&
+      !matchesFields(layout, overlayDefaults.widgets)
+    )
+      resetSequence.value = null;
     if (sequence <= committed) return;
     if (saving.value) {
       pending.push({ layout, sequence });
@@ -96,6 +106,7 @@ export const useSettingsStore = defineStore('settings', () => {
     try {
       const raw = await loadSettings();
       const settings = { ...raw, overlay: fillOverlay(raw.overlay) };
+      resetSequence.value = null;
       saved.value = settings;
       draft.value = structuredClone(settings);
       failure.value = null;
@@ -151,10 +162,15 @@ export const useSettingsStore = defineStore('settings', () => {
         mergeLayout(layout);
       }
       saved.value = { ...result.settings, overlay };
+      if (restore?.scope === 'overlay') resetSequence.value = undo ? null : result.sequence;
+      else if (!matchesFields(overlay, overlayDefaults)) resetSequence.value = null;
       layoutFailure.value = null;
       failure.value = result.deliveryError;
       return result;
     } catch (cause) {
+      // A disk change may be detected before its layout notice reaches us.
+      if (cause && typeof cause === 'object' && 'kind' in cause && cause.kind === 'overlayChanged')
+        resetSequence.value = null;
       failure.value = cause;
       return false;
     } finally {
@@ -183,7 +199,8 @@ export const useSettingsStore = defineStore('settings', () => {
     );
     if (!result) return;
     return async () => {
-      if (!saved.value || !overlayAtDefaults.value) return false;
+      if (!saved.value || !canUndoOverlay.value || resetSequence.value !== result.sequence)
+        return false;
       return !!(await write(saved.value, {
         scope: 'overlay',
         undo: { id: result.sequence, form, saved: previous },
@@ -209,6 +226,7 @@ export const useSettingsStore = defineStore('settings', () => {
     saving,
     dirty,
     overlayAtDefaults,
+    canUndoOverlay,
     language,
     load,
     save,

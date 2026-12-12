@@ -202,7 +202,7 @@ async function save() {
   <v-snackbar v-model="restored" location="top end" min-width="0" timeout="6000">
     {{ t('settings.defaultsRestored') }}
     <template #actions>
-      <v-btn v-if="settings.overlayAtDefaults" :disabled="settings.saving" @click="undoRestore">
+      <v-btn v-if="settings.canUndoOverlay" :disabled="settings.saving" @click="undoRestore">
         {{ t('settings.undo') }}
       </v-btn>
     </template>

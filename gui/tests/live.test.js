@@ -221,6 +221,50 @@ test('a drag committed after the save wins even if delivered before the receipt'
   expect(await undo()).toBe(false);
 });
 
+for (const queued of [false, true]) {
+  test('returning to default scale never revives Undo, queued = ' + queued, async () => {
+    const store = freshSettings(customized);
+    const scroll = () => {
+      store.applyLayout({ meter: { scale: 1.1 } }, 3);
+      store.applyLayout({ meter: { scale: 1 } }, 4);
+    };
+    let writes = 0;
+    onSave = (args) => {
+      writes++;
+      if (queued) scroll();
+      return receipt(args, 2);
+    };
+    const undo = await store.restoreOverlayDefaults();
+    if (!queued) {
+      expect(store.canUndoOverlay).toBe(true);
+      scroll();
+    }
+    expect(store.overlayAtDefaults).toBe(true);
+    expect(store.canUndoOverlay).toBe(false);
+    expect(await undo()).toBe(false);
+    expect(writes).toBe(1);
+  });
+}
+
+test('Undo ignores pre-reset and unchanged reports but remembers out-of-order changes', async () => {
+  const store = freshSettings(customized);
+  let writes = 0;
+  onSave = (args) => receipt(args, ++writes * 3);
+  const undo = await store.restoreOverlayDefaults();
+  store.applyLayout({ status: { dock: 1 } }, 2);
+  store.applyLayout({ meter: { scale: 1 } }, 5);
+  expect(store.canUndoOverlay).toBe(true);
+  store.applyLayout({ meter: { scale: 1.1 } }, 4);
+  expect(store.overlayAtDefaults).toBe(true);
+  expect(store.canUndoOverlay).toBe(false);
+  const next = await store.restoreOverlayDefaults();
+  expect(store.canUndoOverlay).toBe(true);
+  expect(await undo()).toBe(false);
+  expect(await next()).toBe(true);
+  expect(store.canUndoOverlay).toBe(false);
+  expect(writes).toBe(3);
+});
+
 test('a refused stale undo leaves the new drag intact when its notification arrives', async () => {
   const store = freshSettings(customized);
   onSave = (args) => receipt(args, 2);
@@ -230,6 +274,7 @@ test('a refused stale undo leaves the new drag intact when its notification arri
     throw { kind: 'overlayChanged' };
   };
   expect(await undo()).toBe(false);
+  expect(store.canUndoOverlay).toBe(false);
   store.applyLayout({ meter: { dock: 2, dockY: 0.4 } }, 3);
   expect(store.saved.overlay.widgets.meter.dock).toBe(2);
   expect(store.dirty).toBe(false);
