@@ -46,28 +46,29 @@ struct OverlaySpace {
         let id: String
         let position: OverlayPosition
         var size: CGSize
-        var compactSize: CGSize? = nil
+        var compactSizes: [Int: CGSize] = [:]
     }
 
-    // Keep the full layout if it fits on either side. A narrow strip is still
-    // usable for a stacked table or a chart with its legend below the plot.
-    func compactWidth(for dock: OverlayDock, natural: CGFloat) -> CGFloat? {
-        guard dock != .inside else { return nil }
-        let left = floor(frame.minX - work.minX - gap)
-        let right = floor(work.maxX - frame.maxX - gap)
-        let widest = max(left, right)
-        guard widest >= 96, widest < natural else { return nil }
-        let preferred = dock == .left ? left : (dock == .right ? right : widest)
-        return preferred >= 96 ? preferred : widest
+    private var widths: [CGFloat] {
+        [floor(frame.minX - work.minX - gap), floor(work.maxX - frame.maxX - gap)]
+    }
+
+    // Each margin can have a different width and therefore a different stacked height.
+    func compactWidths(for dock: OverlayDock, natural: CGFloat) -> [Int: CGFloat] {
+        guard dock != .inside else { return [:] }
+        var compact = [Int: CGFloat]()
+        for (side, width) in widths.enumerated() where width >= 96 && width < natural {
+            compact[side] = width
+        }
+        return compact
     }
 
     func edge(_ x: CGFloat) -> OverlayDock {
         x < frame.minX ? .left : (x >= frame.maxX ? .right : .inside)
     }
 
-    // Prefer the requested side and use the other only while the first cannot fit.
-    private func side(_ item: Item, used: [CGFloat]) -> Int? {
-        let free = [frame.minX - work.minX, work.maxX - frame.maxX]
+    private func fit(_ item: Item, used: [CGFloat]) -> (Int, CGSize)? {
+        let free = widths
         let first: Int
         switch item.position.dock {
         case .inside: return nil
@@ -75,9 +76,14 @@ struct OverlaySpace {
         case .right: first = 1
         case .auto: first = free[1] >= free[0] ? 1 : 0
         }
-        return [first, 1 - first].first {
-            free[$0] >= item.size.width + gap && used[$0] + item.size.height <= work.height
+        // Prefer full size on either side, then try each margin's own compact picture.
+        for compact in [false, true] {
+            for side in [first, 1 - first] {
+                guard let size = compact ? item.compactSizes[side] : item.size else { continue }
+                if size.width <= free[side], used[side] + size.height <= work.height { return (side, size) }
+            }
         }
+        return nil
     }
 
     func targets(_ items: [Item]) -> [String: CGRect] {
@@ -90,21 +96,20 @@ struct OverlaySpace {
                                      width: size.width, height: size.height)
         }
         // Try the widest widgets first, then pack each column in preferred height order.
-        let docked = items.enumerated().compactMap { index, item -> (offset: Int, element: Item)? in
-            guard item.position.dock != .inside else { return nil }
-            var outside = item
-            outside.size = item.compactSize ?? item.size
-            return (index, outside)
-        }.sorted {
+        let widest = max(0, widths.max() ?? 0)
+        let docked = items.enumerated().filter { $0.element.position.dock != .inside }.sorted {
             let a = $0.element, b = $1.element
-            if a.size.width != b.size.width { return a.size.width > b.size.width }
+            let wa = min(a.size.width, widest), wb = min(b.size.width, widest)
+            if wa != wb { return wa > wb }
             return a.position.dock != .auto && b.position.dock == .auto
         }
         guard !docked.isEmpty else { return result }
         var used: [CGFloat] = [0, 0]
         var columns = Array(repeating: [(item: Item, top: CGFloat, order: Int)](), count: 2)
-        for (order, item) in docked {
-            guard let side = side(item, used: used) else { continue }
+        for (order, original) in docked {
+            guard let (side, size) = fit(original, used: used) else { continue }
+            var item = original
+            item.size = size
             let anchor = item.position.dockY < 0 ? item.position.y : item.position.dockY
             let top = min(client.height * anchor, max(0, client.height - item.size.height))
             columns[side].append((item, top, order))
@@ -140,7 +145,7 @@ struct OverlayDrag {
         self.press = press; self.panel = panel; self.baseline = baseline; original = baseline; last = press
     }
 
-    mutating func move(to point: CGPoint, in space: OverlaySpace) -> OverlayPosition? {
+    mutating func move(to point: CGPoint, in space: OverlaySpace, naturalSize: CGSize) -> OverlayPosition? {
         // Ignore repeated release locations after a form update. A quick drop can also be
         // the first event at a new location, so use the actual release point.
         guard point != last else { return nil }
@@ -150,8 +155,10 @@ struct OverlayDrag {
         var position = baseline
         let client = space.client
         let edge = space.edge(point.x)
+        // A quick drop inside can arrive while the taller docked picture is still visible.
+        let size = edge == .inside ? naturalSize : panel.size
         let top = client.maxY - panel.maxY - (point.y - press.y)
-        let y = min(max(0, top), max(0, client.height - panel.height)) / client.height
+        let y = min(max(0, top), max(0, client.height - size.height)) / client.height
         if point == press && original.dock != .inside {
             position.dock = original.dock
             if movedY { position.dockY = original.dockY }
@@ -160,7 +167,7 @@ struct OverlayDrag {
             position.dock = .inside
             if entering || point.x != press.x {
                 let left = panel.minX - client.minX + (point.x - press.x)
-                position.x = min(max(0, left), max(0, client.width - panel.width)) / client.width
+                position.x = min(max(0, left), max(0, client.width - size.width)) / client.width
             } else if movedX { position.x = original.x }
             if entering || point.y != press.y { position.y = y }
             else if movedY { position.y = original.y }

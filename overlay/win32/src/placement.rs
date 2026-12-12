@@ -32,43 +32,76 @@ impl Space {
         Some(Self { frame, work })
     }
 
-    /// Prefer a full-size layout on either side. Below 96 px a compact table is unreadable.
-    pub fn compact_width(self, preference: Dock, natural: i32) -> Option<i32> {
-        let left = self.frame.left - self.work.left - GAP;
-        let right = self.work.right - self.frame.right - GAP;
-        let widest = left.max(right);
-        if widest < 96 || widest >= natural {
-            return None;
+    /// A compact picture belongs to one margin. Its height also depends on
+    /// that margin's width, so reusing it on the other side is incorrect.
+    pub fn compact_widths(self, preference: Dock, natural: i32) -> [Option<i32>; 2] {
+        if preference == Dock::Inside {
+            return [None; 2];
         }
-        match preference {
-            Dock::Inside => None,
-            Dock::Left if left >= 96 => Some(left),
-            Dock::Right if right >= 96 => Some(right),
-            _ => Some(widest),
-        }
+        self.widths()
+            .map(|width| (96..natural).contains(&width).then_some(width))
     }
 
-    fn side(self, preference: Dock, (width, height): Point, used: [i32; 2]) -> Option<usize> {
-        let free = [
-            self.frame.left - self.work.left,
-            self.work.right - self.frame.right,
-        ];
-        let first = match preference {
+    fn widths(self) -> [i32; 2] {
+        [
+            self.frame.left - self.work.left - GAP,
+            self.work.right - self.frame.right - GAP,
+        ]
+    }
+
+    fn fit(self, item: &Item, used: [i32; 2]) -> Option<(usize, Point, Option<usize>)> {
+        let free = self.widths();
+        let first = match item.position.dock {
             Dock::Inside => return None,
             Dock::Left => 0,
             Dock::Right => 1,
             Dock::Auto => usize::from(free[1] >= free[0]),
         };
-        [first, 1 - first].into_iter().find(|&side| {
-            free[side] >= width + GAP && used[side] + height <= self.work.bottom - self.work.top
-        })
+        // Prefer the full picture on either side, then try each fitted picture.
+        for compact in [false, true] {
+            for side in [first, 1 - first] {
+                let size = if compact {
+                    let Some(size) = item.sizes.compact[side] else {
+                        continue;
+                    };
+                    size
+                } else {
+                    item.sizes.natural
+                };
+                if size.0 <= free[side] && used[side] + size.1 <= self.work.bottom - self.work.top {
+                    return Some((side, size, compact.then_some(side)));
+                }
+            }
+        }
+        None
     }
+}
+
+#[derive(Clone, Copy)]
+pub struct Sizes {
+    pub natural: Point,
+    pub compact: [Option<Point>; 2],
+}
+
+impl From<Point> for Sizes {
+    fn from(natural: Point) -> Self {
+        Self {
+            natural,
+            compact: [None; 2],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Target {
+    pub at: Point,
+    pub compact: Option<usize>,
 }
 
 struct Item {
     id: WidgetId,
     position: Position,
-    size: Point,
+    sizes: Sizes,
 }
 
 pub fn inside(client: Rect, position: Position, size: Point) -> Point {
@@ -83,25 +116,38 @@ pub fn inside(client: Rect, position: Position, size: Point) -> Point {
 pub fn targets(
     client: Rect,
     space: Option<Space>,
-    widgets: impl Iterator<Item = (WidgetId, Position, Point)>,
-) -> [Option<Point>; WidgetId::PLACED.len()] {
+    widgets: impl Iterator<Item = (WidgetId, Position, Sizes)>,
+) -> [Option<Target>; WidgetId::PLACED.len()] {
     let mut result = [None; WidgetId::PLACED.len()];
     let mut docked = Vec::new();
-    for (id, position, size) in widgets {
-        result[id as usize] = Some(inside(client, position, size));
+    for (id, position, sizes) in widgets {
+        result[id as usize] = Some(Target {
+            at: inside(client, position, sizes.natural),
+            compact: None,
+        });
         if position.dock != Dock::Inside && space.is_some() {
-            docked.push(Item { id, position, size });
+            docked.push(Item {
+                id,
+                position,
+                sizes,
+            });
         }
     }
     let Some(space) = space else { return result };
-    // Place the widest first so a narrow widget can still use the other side.
-    docked.sort_by_key(|item| (-item.size.0, item.position.dock == Dock::Auto));
+    let widest = space.widths().into_iter().max().unwrap().max(0);
+    docked.sort_by_key(|item| {
+        (
+            -item.sizes.natural.0.min(widest),
+            item.position.dock == Dock::Auto,
+        )
+    });
     let mut columns: [Vec<_>; 2] = [vec![], vec![]];
     let mut used = [0; 2];
-    for Item { id, position, size } in docked {
-        let Some(side) = space.side(position.dock, size, used) else {
+    for item in docked {
+        let Some((side, size, compact)) = space.fit(&item, used) else {
             continue;
         };
+        let Item { id, position, .. } = item;
         let x = if side == 0 {
             space.frame.left - GAP - size.0
         } else {
@@ -113,16 +159,19 @@ pub fn targets(
             position.dock_y
         };
         let top = span(client.top, client.bottom, y, size.1);
-        columns[side].push((id, x, top, size.1));
+        columns[side].push((id, x, top, size.1, compact));
         used[side] += size.1 + GAP;
     }
     for (mut column, mut remaining) in columns.into_iter().zip(used) {
-        column.sort_by_key(|&(id, _, top, _)| (top, id));
+        column.sort_by_key(|&(id, _, top, _, _)| (top, id));
         let mut next = space.work.top;
-        for (id, x, top, height) in column {
+        for (id, x, top, height, compact) in column {
             // Reserve space below for the rest before clamping this widget.
             let y = top.clamp(next, space.work.bottom - (remaining - GAP));
-            result[id as usize] = Some((x, y));
+            result[id as usize] = Some(Target {
+                at: (x, y),
+                compact,
+            });
             next = y + height + GAP;
             remaining -= height + GAP;
         }
@@ -160,7 +209,7 @@ impl Drag {
     pub fn move_to(
         &mut self,
         cursor: Point,
-        size: Point,
+        sizes: impl Into<Sizes>,
         client: Rect,
         frame: Rect,
     ) -> Option<Position> {
@@ -182,6 +231,15 @@ impl Drag {
             }
         };
         let edge = side(cursor.0);
+        // Even a single release event must clamp against the destination
+        // drawing. The window may still be showing the previous side's table.
+        let sizes = sizes.into();
+        let size = match edge {
+            Dock::Left => sizes.compact[0],
+            Dock::Right => sizes.compact[1],
+            _ => None,
+        }
+        .unwrap_or(sizes.natural);
         let y = fraction(cursor.1 - self.offset.1, client.top, client.bottom, size.1);
         if cursor == self.press && self.original.dock != Dock::Inside {
             position.dock = self.original.dock;
@@ -281,20 +339,23 @@ mod tests {
                 bottom: 949,
             },
         };
-        assert_eq!(space.compact_width(Dock::Inside, 363), None);
-        assert_eq!(space.compact_width(Dock::Right, 61), None);
-        assert_eq!(space.compact_width(Dock::Right, 363), Some(171));
-        assert_eq!(space.compact_width(Dock::Left, 449), Some(171));
+        assert_eq!(space.compact_widths(Dock::Inside, 363), [None, None]);
+        assert_eq!(space.compact_widths(Dock::Right, 61), [None, None]);
+        assert_eq!(space.compact_widths(Dock::Right, 363), [None, Some(171)]);
+        assert_eq!(space.compact_widths(Dock::Left, 449), [None, Some(171)]);
         space.frame.left += 61;
         space.frame.right += 61;
-        assert_eq!(space.compact_width(Dock::Auto, 449), Some(110));
+        assert_eq!(
+            space.compact_widths(Dock::Auto, 449),
+            [Some(110), Some(110)]
+        );
         space.frame.left = 101;
         space.frame.right = 1411;
-        assert_eq!(space.compact_width(Dock::Right, 449), None);
+        assert_eq!(space.compact_widths(Dock::Right, 449), [None, None]);
         space.frame.left = 102;
-        assert_eq!(space.compact_width(Dock::Left, 449), Some(96));
+        assert_eq!(space.compact_widths(Dock::Left, 449), [Some(96), None]);
         space.frame.left = 500;
-        assert_eq!(space.compact_width(Dock::Right, 449), None);
+        assert_eq!(space.compact_widths(Dock::Right, 449), [None, None]);
     }
 
     #[test]
@@ -327,12 +388,19 @@ mod tests {
                     (
                         id,
                         config.common(id).position,
-                        serde_json::from_value(item["size"].clone()).unwrap(),
+                        serde_json::from_value::<Point>(item["size"].clone())
+                            .unwrap()
+                            .into(),
                     )
                 });
             let result = targets(CLIENT, space, widgets);
             for (got, item) in result.into_iter().zip(&case.items) {
-                assert_eq!(serde_json::json!(got), item["at"], "{}", case.name);
+                assert_eq!(
+                    serde_json::json!(got.map(|v| v.at)),
+                    item["at"],
+                    "{}",
+                    case.name
+                );
             }
         }
     }
@@ -367,11 +435,11 @@ mod tests {
                     let items = WidgetId::PLACED
                         .into_iter()
                         .zip(sizes)
-                        .map(|(id, size)| (id, position, size));
+                        .map(|(id, size)| (id, position, size.into()));
                     let result = targets(frame, space, items);
                     let mut outside = Vec::new();
                     for (point, (width, height)) in result.into_iter().zip(sizes) {
-                        let (x, y) = point.unwrap();
+                        let (x, y) = point.unwrap().at;
                         if x >= frame.left && x + width <= frame.right {
                             continue;
                         }
@@ -393,6 +461,90 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn auto_uses_a_second_compact_width_before_returning_inside() {
+        let client = Rect {
+            left: 130,
+            top: 60,
+            right: 1154,
+            bottom: 636,
+        };
+        let space = Space {
+            frame: client,
+            work: Rect {
+                left: 0,
+                top: 0,
+                right: 1366,
+                bottom: 728,
+            },
+        };
+        let position = Position {
+            dock: Dock::Auto,
+            ..Position::inside(0.0, 0.0)
+        };
+        let widths = space.compact_widths(position.dock, 300);
+        assert_eq!(widths, [Some(124), Some(206)]);
+        // 12 rows with HPS, a 300px dual-axis chart and the fixed test font.
+        let meter = Sizes {
+            natural: (314, 263),
+            compact: [Some((124, 377)), Some((206, 419))],
+        };
+        let curve = Sizes {
+            natural: (382, 280),
+            compact: [Some((124, 312)), Some((206, 346))],
+        };
+        let items = [
+            (WidgetId::Meter, position, meter),
+            (WidgetId::Curve, position, curve),
+        ];
+        let result = targets(client, Some(space), items.into_iter());
+        let meter = result[WidgetId::Meter as usize].unwrap();
+        let curve = result[WidgetId::Curve as usize].unwrap();
+        assert_eq!((meter.at.0, meter.compact), (1160, Some(1)));
+        assert_eq!((curve.at.0, curve.compact), (0, Some(0)));
+    }
+
+    #[test]
+    fn releasing_a_compact_meter_inside_uses_destination_size_on_the_first_move() {
+        let client = Rect {
+            left: 110,
+            top: 70,
+            right: 1390,
+            bottom: 790,
+        };
+        let position = Position {
+            dock: Dock::Right,
+            ..Position::inside(0.5, 0.2)
+        };
+        let natural = (257, 137);
+        let compact = Sizes {
+            natural,
+            compact: [None, Some((140, 275))],
+        };
+        let drop_at = |intermediate: bool| {
+            let mut drag = Drag::new(WidgetId::Meter, position, (1396, 150), (20, 10));
+            if intermediate {
+                drag.move_to((1330, 620), compact, client, client);
+            }
+            let saved = drag
+                .move_to(
+                    (1250, 650),
+                    if intermediate {
+                        natural.into()
+                    } else {
+                        compact
+                    },
+                    client,
+                    client,
+                )
+                .unwrap();
+            assert_eq!(saved.dock, Dock::Inside);
+            inside(client, saved, natural)
+        };
+        assert_eq!(drop_at(false), drop_at(true));
+        assert_eq!(drop_at(false), (1133, 640));
     }
 
     #[test]

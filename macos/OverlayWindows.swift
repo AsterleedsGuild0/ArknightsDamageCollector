@@ -10,9 +10,10 @@ private final class OverlayWindow {
     let canvas: OverlayCanvas
     var version = -1
     var natural = OverlayPicture(size: .zero)
-    var compact: OverlayPicture?
+    var compact: [CGFloat: OverlayPicture] = [:]
     var shownWidth: CGFloat?
     var drag: OverlayDrag?
+    static let editHeader: CGFloat = 22
 
     init() {
         panel = WidgetPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
@@ -161,7 +162,7 @@ final class NativeOverlay {
             let window = ownedWindow(id)
             if window.version != version {
                 window.natural = picture(widget, in: game, examples: examples)
-                window.compact = nil
+                window.compact.removeAll()
                 window.shownWidth = nil
                 window.canvas.picture = window.natural
                 window.canvas.background = overlayColor(widget.text("background"))
@@ -201,16 +202,20 @@ final class NativeOverlay {
             let widget = configuration.widget(id)
             guard widget.enabled else { return nil }
             let position = OverlayPosition(widget)
-            let header: CGFloat = editing ? 22 : 0
+            let header = editing ? OverlayWindow.editHeader : 0
             var size = window.natural.size
             size.height += header
             var item = OverlaySpace.Item(id: id, position: position, size: size)
-            if let width = game.space.compactWidth(for: position.dock, natural: size.width) {
-                if window.compact?.size.width != width {
-                    window.compact = picture(widget, in: game, examples: editing && lastVisible != true, width: width)
+            let widths = game.space.compactWidths(for: position.dock, natural: size.width)
+            // Keep only the current margins while the game window moves or resizes.
+            window.compact = window.compact.filter { widths.values.contains($0.key) }
+            for (side, width) in widths {
+                if window.compact[width] == nil {
+                    window.compact[width] = picture(widget, in: game, examples: editing && lastVisible != true, width: width)
                 }
-                item.compactSize = window.compact?.size
-                item.compactSize?.height += header
+                if let compact = window.compact[width] {
+                    item.compactSizes[side] = CGSize(width: width, height: compact.size.height + header)
+                }
             }
             return item
         }
@@ -218,9 +223,9 @@ final class NativeOverlay {
         for item in items {
             guard let window = windows[item.id], let frame = targets[item.id] else { continue }
             let outside = frame.maxX <= game.space.frame.minX || frame.minX >= game.space.frame.maxX
-            let shownWidth = outside ? item.compactSize?.width : nil
+            let shownWidth = outside && window.compact[frame.width] != nil ? frame.width : nil
             if shownWidth != window.shownWidth {
-                window.canvas.picture = shownWidth == nil ? window.natural : (window.compact ?? window.natural)
+                window.canvas.picture = shownWidth.flatMap { window.compact[$0] } ?? window.natural
                 window.shownWidth = shownWidth
                 window.canvas.needsDisplay = true
             }
@@ -281,7 +286,9 @@ final class NativeOverlay {
             window.canvas.dragged = { [weak self, weak window] point, finished in
                 guard let self = self, self.editing, let window = window, window.drag != nil,
                       let game = self.game else { return }
-                if let position = window.drag?.move(to: point, in: game.space) {
+                var naturalSize = window.natural.size
+                naturalSize.height += OverlayWindow.editHeader
+                if let position = window.drag?.move(to: point, in: game.space, naturalSize: naturalSize) {
                     self.configuration.move(id, x: position.x, y: position.y, dock: position.dock, dockY: position.dockY)
                     self.place(in: game)
                 }

@@ -409,7 +409,7 @@ impl App {
                 .widgets
                 .iter()
                 .find(|(id, _)| *id == drag.id)
-                .and_then(|(_, window)| window.size());
+                .and_then(|(_, window)| window.sizes());
             if let (Some(client), Some(size)) = (game::client_rect(game.hwnd), size) {
                 let client = Rect::from(client);
                 let frame = game::visible_frame(game.hwnd).unwrap_or(client);
@@ -547,13 +547,20 @@ impl App {
             common.enabled && common.position.dock != config::Dock::Inside
         });
         let space = docked.then(|| game::dock_space(game.hwnd)).flatten();
-        let fit = |id, natural: Option<&Picture>| {
-            space?.compact_width(self.config.common(id).position.dock, natural?.width)
+        let fit = |id, natural: Option<&Picture>| match (space, natural) {
+            (Some(area), Some(picture)) => {
+                area.compact_widths(self.config.common(id).position.dock, picture.width)
+            }
+            _ => [None; 2],
         };
         // A horizontal drag or a game window move may change the available width
         // without changing the board. Repaint only when the layout actually changes.
         let resized = game.widgets.iter().any(|(id, window)| {
-            fit(*id, window.natural.as_ref()) != window.compact.as_ref().map(|p| p.width)
+            fit(*id, window.natural.as_ref())
+                != window
+                    .compact
+                    .each_ref()
+                    .map(|p| p.as_ref().map(|p| p.width))
         });
         if self.rebuild || base != self.base || resized {
             self.rebuild = false;
@@ -588,8 +595,9 @@ impl App {
             };
             for (id, window) in &mut game.widgets {
                 let natural = scene.picture(*id, base, None, &mut self.painter);
-                let compact = fit(*id, natural.as_ref())
-                    .and_then(|width| scene.picture(*id, base, Some(width), &mut self.painter));
+                let compact = fit(*id, natural.as_ref()).map(|limit| {
+                    limit.and_then(|width| scene.picture(*id, base, Some(width), &mut self.painter))
+                });
                 window.set_layout(natural, compact);
             }
             let labels = scene.heads(base, &mut self.painter);
@@ -613,35 +621,18 @@ impl App {
             client.into(),
             space,
             game.widgets.iter().filter_map(|(id, window)| {
-                let picture = window
-                    .compact
-                    .as_ref()
-                    .or(window.natural.as_ref())
-                    .filter(|_| window.is_shown() || may_map)?;
-                Some((
-                    *id,
-                    self.config.common(*id).position,
-                    (picture.width, picture.height),
-                ))
+                let sizes = window.sizes().filter(|_| window.is_shown() || may_map)?;
+                Some((*id, self.config.common(*id).position, sizes))
             }),
         );
         let mut preview = None;
         for (id, window) in &mut game.widgets {
-            let Some(mut target) = targets[*id as usize] else {
+            let Some(target) = targets[*id as usize] else {
                 window.hide();
                 continue;
             };
-            if let (Some(space), Some(compact)) = (space, &window.compact) {
-                let outside =
-                    target.0 + compact.width <= space.frame.left || target.0 >= space.frame.right;
-                window.select_compact(outside);
-                // A full column can send the widget back inside. Use its normal size
-                // for clamping so it never protrudes into the title bar or beyond an edge.
-                if !outside && let Some(size) = window.size() {
-                    target =
-                        placement::inside(client.into(), self.config.common(*id).position, size);
-                }
-            }
+            window.select_compact(target.compact);
+            let target = target.at;
             let held = self.wine && self.drag.as_ref().is_some_and(|drag| drag.id == *id);
             let at = if held {
                 preview = window.content().cloned().map(|picture| (picture, target));
@@ -758,9 +749,10 @@ impl Scene<'_> {
         let widgets = &self.config.widgets;
         let any = self.edit || !self.board.is_empty();
         let mut picture = match id {
-            WidgetId::Meter => {
-                any.then(|| view::meter(self.board, &widgets.meter, scale, width, painter))
-            }
+            WidgetId::Meter => any.then(|| match width {
+                Some(_) => view::fitted_meter(self.board, &widgets.meter, scale, width, painter),
+                None => view::meter(self.board, &widgets.meter, scale, painter),
+            }),
             WidgetId::Status => Some(view::status(
                 self.status,
                 &widgets.status,

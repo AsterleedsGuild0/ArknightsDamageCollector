@@ -183,7 +183,11 @@ struct MeterRow {
 }
 
 /// The operators of the round, supporting DPS-only, HPS-only, and simultaneous DPS + HPS modes.
-pub fn meter(
+pub fn meter(board: &Board, cfg: &Meter, scale: f32, measure: &mut impl Measure) -> Picture {
+    fitted_meter(board, cfg, scale, None, measure)
+}
+
+pub fn fitted_meter(
     board: &Board,
     cfg: &Meter,
     scale: f32,
@@ -1593,7 +1597,7 @@ mod tests {
         widgets.meter.columns.hps = true;
         widgets.curve.dual_axis = true;
         let inside = Position::inside(0.02, 0.45);
-        let normal = meter(&board, &widgets.meter, 0.827, None, &mut Fixed);
+        let normal = meter(&board, &widgets.meter, 0.827, &mut Fixed);
         for width in [96, 110, 171] {
             let frame = rect(55, 88, 1335, 844);
             let client = rect(55, 116, 1335, 844);
@@ -1606,10 +1610,10 @@ mod tests {
                 .move_to((1355, 420), (normal.width, normal.height), client, frame)
                 .unwrap();
             assert_eq!(pos.dock, Dock::Right);
-            let limit = space.compact_width(pos.dock, normal.width);
+            let limit = space.compact_widths(pos.dock, normal.width)[1];
             assert_eq!(limit, Some(width));
             let scale = (width as f32 / 200.0).clamp(0.68, 0.827);
-            let mut table = meter(&board, &widgets.meter, scale, limit, &mut Fixed);
+            let mut table = fitted_meter(&board, &widgets.meter, scale, limit, &mut Fixed);
             let mut chart = curve(&board, &widgets.curve, scale, limit, &mut Fixed);
             let status = status("Live", &widgets.status, scale, None, None, &mut Fixed);
             decorate(
@@ -1650,19 +1654,19 @@ mod tests {
             let items = WidgetId::PLACED
                 .into_iter()
                 .zip(sizes)
-                .map(|(id, size)| (id, pos, size));
+                .map(|(id, size)| (id, pos, size.into()));
             let at = placement::targets(client, Some(space), items);
             let mut bottom = space.work.top;
             for (point, (_, height)) in at.into_iter().zip(sizes) {
-                let (x, y) = point.unwrap();
+                let (x, y) = point.unwrap().at;
                 assert_eq!(x, 1341);
                 assert!(y >= bottom && y + height <= space.work.bottom);
                 bottom = y + height + 6;
             }
-            let mut back = Drag::new(WidgetId::Meter, pos, at[0].unwrap(), (20, 10));
+            let mut back = Drag::new(WidgetId::Meter, pos, at[0].unwrap().at, (20, 10));
             let released = back.move_to((680, 370), sizes[0], client, frame).unwrap();
             assert_eq!(released.dock, Dock::Inside);
-            assert_eq!(space.compact_width(released.dock, normal.width), None);
+            assert_eq!(space.compact_widths(released.dock, normal.width)[1], None);
         }
     }
 
@@ -1677,7 +1681,7 @@ mod tests {
             hps: true,
             share: true,
         };
-        let picture = super::meter(&board, &meter, 1.0, None, &mut Fixed);
+        let picture = super::meter(&board, &meter, 1.0, &mut Fixed);
         let shown = texts(&picture);
         // Title, summary, three headers (Healing, HPS, Share), then name + 3 cells for 2 healers.
         assert_eq!(shown.len(), 2 + 3 + 2 * 4);
@@ -1715,7 +1719,7 @@ mod tests {
                 ..event(n, n, Phase::Capturing)
             };
             observe(&mut board, frame, 1.0, 15.0, now);
-            let meters = meter(&board, &widgets.meter, 1.0, None, &mut Fixed);
+            let meters = meter(&board, &widgets.meter, 1.0, &mut Fixed);
             let chart = curve(&board, &widgets.curve, 1.0, None, &mut Fixed);
             let label = head(&board.rows()[0], &widgets.heads, 1.0, 2, &mut Fixed).unwrap();
             for picture in [&meters, &chart, &label] {
@@ -1772,7 +1776,7 @@ mod tests {
             hps: true,
             share: true,
         };
-        let picture = super::meter(&board, &meter, 1.0, None, &mut Fixed);
+        let picture = super::meter(&board, &meter, 1.0, &mut Fixed);
         let shown = texts(&picture);
         assert!(shown.contains(&text::damage_share()));
         let heal_accents: Vec<i32> = picture
@@ -1793,7 +1797,7 @@ mod tests {
     #[test]
     fn an_empty_meter_shows_only_its_title() {
         let meter = Config::default().widgets.meter;
-        let picture = super::meter(&Board::new(None), &meter, 1.0, None, &mut Fixed);
+        let picture = super::meter(&Board::new(None), &meter, 1.0, &mut Fixed);
         assert_eq!(texts(&picture), [text::damage()]);
         assert_eq!(picture.height, 10 + 23 + 10);
     }
@@ -1802,8 +1806,8 @@ mod tests {
     fn sizes_and_fonts_follow_the_scale() {
         let board = Board::sample();
         let meter = Config::default().widgets.meter;
-        let small = super::meter(&board, &meter, 1.0, None, &mut Fixed);
-        let large = super::meter(&board, &meter, 2.0, None, &mut Fixed);
+        let small = super::meter(&board, &meter, 1.0, &mut Fixed);
+        let large = super::meter(&board, &meter, 2.0, &mut Fixed);
         assert!((large.width - 2 * small.width).abs() <= 6);
         assert!((large.height - 2 * small.height).abs() <= 6);
         let font = |picture: &Picture| match &picture

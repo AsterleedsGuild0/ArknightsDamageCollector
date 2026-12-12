@@ -31,6 +31,42 @@ func checkDocking(resources: URL, expect: (Bool, String) throws -> Void) throws 
         }
     }
 
+    // Both charts cannot stack on the right. Reflow the second at the left margin's width.
+    do {
+        let client = screenRect([130, 60, 1154, 636])
+        let space = OverlaySpace(client: client, frame: client, work: screenRect([0, 0, 1366, 728]))
+        var position = OverlayPosition(config.widget("meter"))
+        position.dock = .auto
+        try expect(space.compactWidths(for: .auto, natural: 300) == [0: 124, 1: 206],
+                   "Each margin supplies its own width")
+        let meter = OverlaySpace.Item(id: "meter", position: position, size: CGSize(width: 314, height: 263),
+            compactSizes: [0: CGSize(width: 124, height: 377), 1: CGSize(width: 206, height: 419)])
+        let curve = OverlaySpace.Item(id: "curve", position: position, size: CGSize(width: 382, height: 280),
+            compactSizes: [0: CGSize(width: 124, height: 312), 1: CGSize(width: 206, height: 346)])
+        let targets = space.targets([meter, curve])
+        try expect(targets["meter"]?.minX == 1160 && targets["curve"]?.minX == 0 &&
+                   targets["curve"]?.size == curve.compactSizes[0],
+                   "The curve fits in the narrower left margin when the right column is full")
+    }
+    do {
+        let client = screenRect([110, 70, 1390, 790])
+        let space = OverlaySpace(client: client, frame: client, work: screenRect([0, 0, 1536, 824]))
+        var position = OverlayPosition(config.widget("meter"))
+        position.dock = .right
+        let natural = CGSize(width: 257, height: 137)
+        for intermediate in [false, true] {
+            var drag = OverlayDrag(press: CGPoint(x: 1416, y: -160), panel: screenRect([1396, 150, 1536, 425]),
+                                   baseline: position)
+            if intermediate {
+                _ = drag.move(to: CGPoint(x: 1330, y: -620), in: space, naturalSize: natural)
+            }
+            let drop = drag.move(to: CGPoint(x: 1250, y: -650), in: space, naturalSize: natural)!
+            try expect(drop.dock == .inside && abs(drop.x * 1280 + 110 - 1133) < 0.001 &&
+                       abs(drop.y * 720 + 70 - 640) < 0.001,
+                       "Dropping a compact panel inside uses the full layout even without a drag event")
+        }
+    }
+
     // Exercise real AppKit panels and mouse event handlers on a virtual, offscreen game frame.
     // Send events only to these views; no global pointer movement or game session is needed.
     var work = CGRect(x: -12000, y: 0, width: 2400, height: 1000)

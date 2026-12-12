@@ -118,8 +118,8 @@ pub struct Window {
     hwnd: HWND,
     /// What the widget shows; `None` keeps it hidden.
     pub natural: Option<Picture>,
-    pub compact: Option<Picture>,
-    use_compact: bool,
+    pub compact: [Option<Picture>; 2],
+    use_compact: Option<usize>,
     /// The selected picture is what the window holds.
     painted: bool,
     at: (i32, i32),
@@ -156,8 +156,8 @@ impl Window {
         Ok(Self {
             hwnd,
             natural: None,
-            compact: None,
-            use_compact: false,
+            compact: [None, None],
+            use_compact: None,
             painted: false,
             at: (0, 0),
             shown: false,
@@ -183,29 +183,38 @@ impl Window {
             .map(|picture| (picture.width, picture.height))
     }
 
+    pub fn sizes(&self) -> Option<crate::placement::Sizes> {
+        let size = |p: &Picture| (p.width, p.height);
+        Some(crate::placement::Sizes {
+            natural: size(self.natural.as_ref()?),
+            compact: self
+                .compact
+                .each_ref()
+                .map(|picture| picture.as_ref().map(size)),
+        })
+    }
+
     pub fn content(&self) -> Option<&Picture> {
-        if self.use_compact {
-            self.compact.as_ref()
-        } else {
-            self.natural.as_ref()
-        }
+        self.use_compact
+            .and_then(|side| self.compact[side].as_ref())
+            .or(self.natural.as_ref())
     }
 
     /// Sets what the widget shows; it is painted when shown, and only if it changed.
     pub fn set(&mut self, content: Option<Picture>) {
-        self.set_layout(content, None);
+        self.set_layout(content, [None, None]);
     }
 
-    pub fn set_layout(&mut self, natural: Option<Picture>, compact: Option<Picture>) {
+    pub fn set_layout(&mut self, natural: Option<Picture>, compact: [Option<Picture>; 2]) {
         if natural != self.natural || compact != self.compact {
             self.natural = natural;
             self.compact = compact;
-            self.use_compact &= self.compact.is_some();
+            self.use_compact = None;
             self.painted = false;
         }
     }
 
-    pub fn select_compact(&mut self, compact: bool) {
+    pub fn select_compact(&mut self, compact: Option<usize>) {
         if compact != self.use_compact {
             self.use_compact = compact;
             self.painted = false;
@@ -234,11 +243,11 @@ impl Window {
         at: (i32, i32),
         covered: &[Rect],
     ) -> io::Result<()> {
-        let Some(picture) = (if self.use_compact {
-            &self.compact
-        } else {
-            &self.natural
-        }) else {
+        let Some(picture) = self
+            .use_compact
+            .and_then(|side| self.compact[side].as_ref())
+            .or(self.natural.as_ref())
+        else {
             self.hide();
             return Ok(());
         };
