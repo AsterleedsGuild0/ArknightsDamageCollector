@@ -229,6 +229,20 @@ printf 'layout {"revision":1,"layout":{"meter":{"x":0.42}}}\n'"#,
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
+    // Both fixtures run a single unconditional exit. Process startup on a busy
+    // builder is unrelated to the interval between exit and diagnostic delivery.
+    fn reported_exit(overlay: &mut Overlay) -> ExitStatus {
+        overlay.child.wait().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(status) = overlay.exit_status().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "exit was not reported");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn bridge_lock_failures_reach_the_localized_live_page_without_stderr() {
         for (code, key) in [(74, "appLockAccess"), (75, "appBusy")] {
@@ -237,11 +251,7 @@ printf 'layout {"revision":1,"layout":{"meter":{"x":0.42}}}\n'"#,
             let (mut overlay, input) =
                 Overlay::start(1, &path, &Settings::default(), None, &feed, |_| {}).unwrap();
             drop(input);
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while overlay.exit_status().unwrap().is_none() {
-                assert!(Instant::now() < deadline, "bridge did not exit");
-                thread::sleep(Duration::from_millis(10));
-            }
+            assert_eq!(reported_exit(&mut overlay).code(), Some(code));
             assert_eq!(feed.diagnostic().as_deref(), Some(key));
             assert!(overlay.last_message().is_none());
             overlay.stop().unwrap();
@@ -259,14 +269,7 @@ exit 1"#,
         let feed = Feed::default();
         let (mut overlay, _input) =
             Overlay::start(2, &path, &Settings::default(), None, &feed, |_| {}).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let status = loop {
-            if let Some(status) = overlay.exit_status().unwrap() {
-                break status;
-            }
-            assert!(Instant::now() < deadline, "bridge did not exit");
-            thread::sleep(Duration::from_millis(10));
-        };
+        let status = reported_exit(&mut overlay);
         assert!(!status.success());
         assert_eq!(
             overlay.last_message().as_deref(),
