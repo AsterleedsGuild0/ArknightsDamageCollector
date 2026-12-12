@@ -265,6 +265,39 @@ test('Undo ignores pre-reset and unchanged reports but remembers out-of-order ch
   expect(writes).toBe(3);
 });
 
+for (const queued of [false, true]) {
+  test('independent layout fields survive reversed delivery, queued = ' + queued, async () => {
+    const store = freshSettings();
+    const notify = () => {
+      store.applyLayout({ meter: { scale: 1.1 }, status: { y: 0.6 } }, 5);
+      store.applyLayout({ meter: { dock: dockModes.right, dockY: 0.4, scale: 1.3 } }, 4);
+      store.applyLayout({ status: { y: 0.1 }, curve: { x: 0.7 } }, 3);
+      store.applyLayout({ meter: { dock: dockModes.left, x: 0.4 } }, 1);
+    };
+    onSave = (args) => {
+      if (queued) notify();
+      return receipt(args, 2);
+    };
+    expect(await store.save()).toBe(true);
+    if (!queued) notify();
+    for (const widgets of [store.saved.overlay.widgets, store.draft.overlay.widgets]) {
+      expect(widgets.meter.dock).toBe(dockModes.right);
+      expect(widgets.meter.dockY).toBe(0.4);
+      expect(widgets.meter.scale).toBe(1.1);
+      expect(widgets.meter.x).toBe(overlayDefaults.widgets.meter.x);
+      expect(widgets.status.y).toBe(0.6);
+      expect(widgets.curve.x).toBe(0.7);
+    }
+    expect(store.dirty).toBe(false);
+    store.draft.overlay.widgets.meter.dockY = 0.85;
+    store.applyLayout({ meter: { scale: 1.2 } }, 7);
+    store.applyLayout({ meter: { dockY: 0.5 } }, 6);
+    expect(store.saved.overlay.widgets.meter.dockY).toBe(0.5);
+    expect(store.draft.overlay.widgets.meter.dockY).toBe(0.85);
+    expect(store.dirty).toBe(true);
+  });
+}
+
 test('a refused stale undo leaves the new drag intact when its notification arrives', async () => {
   const store = freshSettings(customized);
   onSave = (args) => receipt(args, 2);

@@ -64,7 +64,10 @@ export const useSettingsStore = defineStore('settings', () => {
 
   // A save result and drag events use separate IPC routes. The result already
   // covers earlier events. Replay only drags committed after the save.
-  let committed = 0;
+  let savedThrough = 0;
+  // A drag and a zoom are partial updates. A newer scale says nothing about
+  // an earlier change to the dock, even on the same widget.
+  const fieldSequence = new Map<string, number>();
   const pending: LayoutNotice[] = [];
 
   function applyLayout(layout: Layout, sequence: number) {
@@ -76,16 +79,15 @@ export const useSettingsStore = defineStore('settings', () => {
       !matchesFields(layout, overlayDefaults.widgets)
     )
       resetSequence.value = null;
-    if (sequence <= committed) return;
+    if (sequence <= savedThrough) return;
     if (saving.value) {
       pending.push({ layout, sequence });
       return;
     }
-    committed = sequence;
-    mergeLayout(layout);
+    mergeLayout(layout, sequence);
   }
 
-  function mergeLayout(layout: Layout) {
+  function mergeLayout(layout: Layout, sequence?: number) {
     if (!saved.value || !draft.value) return;
     for (const id of positionedIds) {
       const coords = layout[id];
@@ -95,6 +97,11 @@ export const useSettingsStore = defineStore('settings', () => {
       for (const key of layoutKeys) {
         const next = coords[key];
         if (next === undefined) continue;
+        if (sequence !== undefined) {
+          const field = id + '.' + key;
+          if (sequence <= (fieldSequence.get(field) ?? savedThrough)) continue;
+          fieldSequence.set(field, sequence);
+        }
         if (form[key] === current[key]) form[key] = next;
         current[key] = next;
       }
@@ -135,7 +142,8 @@ export const useSettingsStore = defineStore('settings', () => {
       }
       const undo = restore?.scope === 'overlay' ? restore.undo : undefined;
       const result = await saveSettings(sent, base, restore?.scope, undo?.id);
-      committed = result.sequence;
+      savedThrough = result.sequence;
+      fieldSequence.clear();
       const overlay = fillOverlay(result.settings.overlay);
       if (restore?.scope === 'overlay' && draft.value) {
         const form = structuredClone(undo?.form ?? overlay);
