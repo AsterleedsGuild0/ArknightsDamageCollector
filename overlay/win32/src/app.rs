@@ -288,7 +288,10 @@ impl App {
         }
         if now >= self.next_poll {
             self.next_poll = now + POLL;
-            if self.collector.poll(|phase| self.board.follow(phase, now)) {
+            if self
+                .collector
+                .poll(|status| self.board.follow_status(status, now))
+            {
                 // Without the collector there is nothing to show; a launcher (the GUI) shows why
                 // it ended and can start again.
                 fail(self.collector.status());

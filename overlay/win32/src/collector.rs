@@ -1,7 +1,7 @@
 //! The collector child process. The overlay joins a kill-on-close job before starting it, so the
 //! collector belongs to that job from its creation and ends with the overlay even if the overlay
 //! crashes; every capture line is already flushed when that happens.
-use crate::{capture::Phase, text};
+use crate::text;
 use std::{
     io::{self, Read},
     os::windows::{
@@ -74,15 +74,15 @@ impl Collector {
 
     /// Takes in status lines without blocking. Returns true once the collector has exited;
     /// `status` then holds its exit summary.
-    pub fn poll(&mut self, mut on_phase: impl FnMut(Phase)) -> bool {
+    pub fn poll(&mut self, mut on_status: impl FnMut(&str)) -> bool {
         if self.exited {
             return true;
         }
         let exit = self.child.try_wait().ok().flatten();
-        self.read_available(&mut on_phase);
+        self.read_available(&mut on_status);
         if let Some(exit) = exit {
             // The collector is gone: drain the pipe so its last error line is not lost.
-            while self.read_available(&mut on_phase) {}
+            while self.read_available(&mut on_status) {}
             self.exited = true;
             self.status = text::collector_exited(exit.code(), text::collector_line(&self.status));
         }
@@ -90,7 +90,7 @@ impl Collector {
     }
 
     /// Returns whether bytes were read.
-    fn read_available(&mut self, on_phase: &mut impl FnMut(Phase)) -> bool {
+    fn read_available(&mut self, on_status: &mut impl FnMut(&str)) -> bool {
         let Some(stderr) = &mut self.stderr else {
             return false;
         };
@@ -129,9 +129,7 @@ impl Collector {
                 .to_owned();
             self.pending.drain(..=end);
             if !line.is_empty() {
-                if let Some(phase) = Phase::of(&line) {
-                    on_phase(phase);
-                }
+                on_status(&line);
                 self.status = line;
             }
         }

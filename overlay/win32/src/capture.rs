@@ -134,6 +134,8 @@ pub enum Phase {
 }
 
 pub const MULTIPLE_GAMES: &str = "Multiple game clients detected; not selecting one.";
+const PREPARING: &str = "Waiting for the next battle to start.";
+const CAPTURING: &str = "Capturing validated damage frames.";
 const WAITING_COUNTERS: &str = "Battle started; waiting for operator counters.";
 
 impl Phase {
@@ -141,8 +143,8 @@ impl Phase {
     /// both together). Other lines, such as a frame that failed validation, report none.
     pub fn of(line: &str) -> Option<Self> {
         match line {
-            "Waiting for the next battle to start." => Some(Self::Preparation),
-            WAITING_COUNTERS | "Capturing validated damage frames." => Some(Self::Battle),
+            PREPARING => Some(Self::Preparation),
+            WAITING_COUNTERS | CAPTURING => Some(Self::Battle),
             _ => None,
         }
     }
@@ -163,6 +165,10 @@ pub struct Board {
     closed: bool,
     keep: Option<Duration>,
     phase: Option<Phase>,
+    /// Empty ticks hide rates and placement even in an ongoing battle.
+    suspended: bool,
+    /// After Loading, these totals stay historical until a fresh reading.
+    retained: bool,
     /// When the last battle ended, while its damage is still shown.
     ended: Option<Instant>,
     /// Where the operators stood in the round's newest line.
@@ -182,6 +188,8 @@ impl Board {
             closed: false,
             keep,
             phase: None,
+            suspended: false,
+            retained: false,
             ended: None,
             placement: None,
         }
@@ -247,6 +255,9 @@ impl Board {
             healing.insert(key.clone(), c.healing);
             breakdown.insert(key, c);
         }
+        if !self.suspended {
+            self.retained = false;
+        }
         self.latest_breakdown = breakdown;
         self.round_ended = entry.ended;
         self.carried_forward = entry.counters_carried_forward;
@@ -274,9 +285,46 @@ impl Board {
         }
     }
 
+    fn reported_status(raw: &str) -> Option<&'static str> {
+        match raw {
+            "Client or data layout unsupported; waiting for a different process." => Some("error"),
+            "Waiting for the authorized read-only worker." => Some("starting"),
+            "Waiting for the official Windows client." | MULTIPLE_GAMES => Some("waitingGame"),
+            "Waiting for a battle with operator counters." => Some("waitingBattle"),
+            WAITING_COUNTERS => Some("waitingDamage"),
+            "No validated frame at this tick; nothing was written." => Some("syncing"),
+            PREPARING => Some("waitingBattle"),
+            _ => None,
+        }
+    }
+
+    /// Loading alone is not a confirmed round boundary. Keep it even if
+    /// Starting arrives in the same poll and there is no new JSONL line yet.
+    pub fn follow_status(&mut self, raw: &str, now: Instant) {
+        if let Some(phase) = Phase::of(raw) {
+            self.follow(phase, now);
+        }
+        if let Some(status) = Self::reported_status(raw) {
+            self.suspended = true;
+            self.retained |= matches!(
+                status,
+                "waitingGame" | "waitingBattle" | "starting" | "error"
+            );
+        } else if raw == CAPTURING {
+            self.suspended = false;
+        }
+    }
+
+    fn shows_live_figures(&self) -> bool {
+        !self.suspended
+            && !self.retained
+            && !self.round_ended
+            && self.phase != Some(Phase::Preparation)
+    }
+
     /// Follows the collector's phase: a battle starting clears the last battle's damage, and a
     /// battle ending starts the time its damage stays.
-    pub fn follow(&mut self, phase: Phase, now: Instant) {
+    fn follow(&mut self, phase: Phase, now: Instant) {
         match (self.phase.replace(phase), phase) {
             (Some(Phase::Preparation), Phase::Battle) => self.close(),
             (Some(Phase::Battle), Phase::Preparation) => self.ended = Some(now),
@@ -309,23 +357,18 @@ impl Board {
     /// Keep presentation stable without losing battle boundaries on the live board.
     pub fn freeze(&self, phase: &str) -> Self {
         let mut board = self.clone();
-        board.placement = None;
-        if matches!(phase, "waitingGame" | "waitingBattle") {
-            board.phase = None;
-        }
+        board.suspended = true;
+        board.retained |= matches!(phase, "waitingGame" | "waitingBattle");
         board
     }
 
     pub fn live_phase(&self, raw: &str, has_game: bool) -> &'static str {
-        match raw {
-            "Client or data layout unsupported; waiting for a different process." => "error",
-            "Waiting for the authorized read-only worker." => "starting",
-            "Waiting for the official Windows client." | MULTIPLE_GAMES => "waitingGame",
-            "Waiting for a battle with operator counters." => "waitingBattle",
-            WAITING_COUNTERS => "waitingDamage",
-            "No validated frame at this tick; nothing was written." => "syncing",
-            _ if self.phase() == Some(Phase::Battle) => {
-                if self.is_empty() {
+        if let Some(status) = Self::reported_status(raw) {
+            return status;
+        }
+        match self.phase() {
+            Some(Phase::Battle) => {
+                if self.is_empty() || self.retained && !self.is_round_ended() {
                     "waitingDamage"
                 } else if self.is_round_ended() {
                     "ended"
@@ -333,7 +376,7 @@ impl Board {
                     "live"
                 }
             }
-            _ if self.phase() == Some(Phase::Preparation) => "waitingBattle",
+            Some(Phase::Preparation) => "waitingBattle",
             _ if self.is_empty() => {
                 if has_game {
                     "waitingBattle"
@@ -392,9 +435,16 @@ impl Board {
         Some((self.total_damage() / seconds).max(0.0))
     }
 
-    pub fn recent_dps(&self) -> Option<f64> {
+    fn recent_rate(&self, key: Option<&str>, healing: bool) -> Option<f64> {
+        if !self.shows_live_figures() {
+            return None;
+        }
         let at = self.samples.len().checked_sub(1)?;
-        rate_for(&self.samples, at, None, false)
+        rate_for(&self.samples, at, key, healing)
+    }
+
+    pub fn recent_dps(&self) -> Option<f64> {
+        self.recent_rate(None, false)
     }
 
     pub fn average_hps(&self) -> Option<f64> {
@@ -403,15 +453,14 @@ impl Board {
     }
 
     pub fn recent_hps(&self) -> Option<f64> {
-        let at = self.samples.len().checked_sub(1)?;
-        rate_for(&self.samples, at, None, true)
+        self.recent_rate(None, true)
     }
 
     /// Where the operators stand, while a battle runs.
     pub fn placement(&self) -> Option<&Placement> {
         self.placement
             .as_ref()
-            .filter(|_| self.phase == Some(Phase::Battle) && !self.round_ended)
+            .filter(|_| self.phase == Some(Phase::Battle) && self.shows_live_figures())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -432,7 +481,6 @@ impl Board {
         let Some(last) = self.samples.back() else {
             return Vec::new();
         };
-        let at = self.samples.len() - 1;
         let seconds = (last.seconds > 0.0).then_some(last.seconds);
         let sum_damage: f64 = last.damage.values().sum();
         let sum_healing: f64 = last.healing.values().sum();
@@ -458,7 +506,7 @@ impl Board {
                         0.0
                     },
                     average_dps: seconds.map(|s| (damage / s).max(0.0)),
-                    dps: rate_for(&self.samples, at, Some(key), false),
+                    dps: self.recent_rate(Some(key), false),
                     healing,
                     healing_share: if sum_healing > 0.0 {
                         (healing / sum_healing).clamp(0.0, 1.0)
@@ -466,7 +514,7 @@ impl Board {
                         0.0
                     },
                     average_hps: seconds.map(|s| (healing / s).max(0.0)),
-                    hps: rate_for(&self.samples, at, Some(key), true),
+                    hps: self.recent_rate(Some(key), true),
                     physical: parts.physical.max(0.0),
                     arts: parts.arts.max(0.0),
                     true_damage: parts.true_damage.max(0.0),
@@ -567,7 +615,7 @@ fn live_snapshot(
     let clean = |v: f64| if v.is_finite() { v.max(0.0) } else { 0.0 };
     let clean_opt = |v: Option<f64>| v.filter(|x| x.is_finite()).map(|x| x.max(0.0));
     let has_rows = !board.is_empty();
-    let show_rates = phase == "live" && !board.is_round_ended();
+    let show_rates = phase == "live" && board.shows_live_figures();
     let group_state = if !has_rows {
         None
     } else if board.is_round_ended() {
@@ -577,6 +625,7 @@ fn live_snapshot(
             "ended"
         })
     } else if board.phase() == Some(Phase::Battle)
+        && !board.retained
         && !matches!(phase, "waitingGame" | "waitingBattle")
     {
         Some("active")
@@ -1018,8 +1067,8 @@ mod tests {
         board.follow(Phase::Battle, now);
         observe(&mut board, &line(1, 1.0, 100.0));
         let frozen = board.freeze("live");
-        for line in ["Waiting for the next battle to start.", WAITING_COUNTERS] {
-            board.follow(Phase::of(line).unwrap(), now);
+        for line in [PREPARING, WAITING_COUNTERS] {
+            board.follow_status(line, now);
         }
         assert_eq!(frozen.total_damage(), 100.0);
         assert_eq!(
@@ -1030,6 +1079,119 @@ mod tests {
         assert_eq!(board.live_phase(WAITING_COUNTERS, true), "waitingDamage");
         observe(&mut board, &line(2, 1.0, 5.0));
         assert_eq!(board.total_damage(), 5.0);
+    }
+
+    #[test]
+    fn loading_then_starting_without_preparation_keeps_old_totals_inactive() {
+        let now = Instant::now();
+        let mut board = Board::new(None);
+        let loading = "Waiting for a battle with operator counters.";
+        let status = |board: &mut Board, line| {
+            board.follow_status(line, now);
+            board.live_phase(line, true)
+        };
+        status(&mut board, CAPTURING);
+        observe(&mut board, &line(1, 6.0, 600.0));
+        let loading_phase = status(&mut board, loading);
+        let frozen = board.freeze(loading_phase);
+        let waiting_phase = status(&mut board, WAITING_COUNTERS);
+        assert_eq!(waiting_phase, "waitingDamage");
+        for (screen, phase) in [(&frozen, "paused"), (&board, waiting_phase)] {
+            let state = live_snapshot(screen, phase, None, 1, str::to_owned);
+            assert_eq!(state.group_state, Some("lastObserved"));
+            assert_eq!(state.total, Some(600.0));
+            assert_eq!(state.round, Some(1));
+        }
+        assert_eq!(status(&mut board, CAPTURING), "waitingDamage");
+        observe(&mut board, &line(2, 1.0, 9.0));
+        let next = live_snapshot(
+            &board,
+            board.live_phase(CAPTURING, true),
+            None,
+            2,
+            str::to_owned,
+        );
+        assert_eq!(next.group_state, Some("active"));
+        assert_eq!((next.round, next.total), (Some(2), Some(9.0)));
+    }
+
+    #[test]
+    fn native_meter_and_heads_hide_live_data_until_counters_resume() {
+        use crate::{
+            config::{Columns, Config},
+            text,
+            view::{self, Font, Measure, Op, Picture},
+        };
+        struct Fixed;
+        impl Measure for Fixed {
+            fn width(&mut self, text: &str, font: &Font) -> i32 {
+                text.chars().count() as i32 * font.px / 2
+            }
+        }
+        let mut widgets = Config::default().widgets;
+        widgets.meter.columns = Columns {
+            damage: true,
+            dps: true,
+            hps: true,
+            share: false,
+        };
+        widgets.heads.fields = widgets.meter.columns.clone();
+        let check = |picture: Picture, visible: bool| {
+            let shown: Vec<_> = picture
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    Op::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(shown.contains(&"600"), "{shown:?}");
+            for rate in [text::per_second("100"), text::per_second("25")] {
+                assert_eq!(
+                    shown.iter().any(|s| s.contains(&rate)),
+                    visible,
+                    "{shown:?}"
+                );
+            }
+        };
+        let mut board = Board::new(None);
+        board.follow(Phase::Battle, Instant::now());
+        observe(&mut board, &line(1, 1.0, 100.0));
+        observe(&mut board, &line(1, 6.0, 600.0));
+        board.placement = Some(Placement {
+            level: "stage".into(),
+            width: 1,
+            height: 1,
+            units: vec![UnitTile {
+                key: "char_4169_caledo".into(),
+                col: 0,
+                row: 0,
+                height: 0,
+            }],
+        });
+        for visible in [true, false] {
+            if !visible {
+                board.follow_status(WAITING_COUNTERS, Instant::now());
+                assert_eq!(board.live_phase(WAITING_COUNTERS, true), "waitingDamage");
+            }
+            check(
+                view::meter(&board, &widgets.meter, 1.0, &mut Fixed),
+                visible,
+            );
+            check(
+                view::head(&board.rows()[0], &widgets.heads, 1.0, 1, &mut Fixed).unwrap(),
+                visible,
+            );
+            assert_eq!(board.placement().is_some(), visible);
+        }
+        board.follow_status(CAPTURING, Instant::now());
+        observe(&mut board, &line(1, 7.0, 700.0));
+        assert_eq!(board.round_marker(), Some(1));
+        assert_eq!(
+            (board.recent_dps(), board.recent_hps()),
+            (Some(100.0), Some(25.0))
+        );
+        assert!(board.placement().is_none());
     }
 
     #[test]
@@ -1044,9 +1206,11 @@ mod tests {
             height: 1,
             units: vec![],
         });
+        board.follow_status(WAITING_COUNTERS, Instant::now());
         let phase = board.live_phase(WAITING_COUNTERS, true);
         assert_eq!(phase, "waitingDamage");
         let state = live_snapshot(&board, phase, None, 1, str::to_owned);
+        assert_eq!(state.group_state, Some("active"));
         assert_eq!(state.total, Some(600.0));
         assert!(state.recent_dps.is_none() && state.recent_hps.is_none() && state.board.is_none());
         assert!(state.rows[0].recent_dps.is_none() && state.rows[0].recent_hps.is_none());
