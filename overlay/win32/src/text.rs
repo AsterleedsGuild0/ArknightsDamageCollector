@@ -3,7 +3,7 @@
 use crate::{
     config::{Metric, WidgetId},
     names::Names,
-    protocol::Phase,
+    protocol::{Event, Phase},
 };
 use std::{
     borrow::Cow,
@@ -197,18 +197,19 @@ pub fn starting_collector() -> &'static str {
     text!("Starting the collector.", "正在启动采集器。")
 }
 
-pub fn phase(phase: Phase) -> &'static str {
-    phase_in(lang(), phase)
+pub fn phase(event: Event) -> &'static str {
+    phase_in(lang(), event)
 }
 
-fn phase_in(lang: Lang, phase: Phase) -> &'static str {
+fn phase_in(lang: Lang, event: Event) -> &'static str {
     if lang == Lang::English {
-        return phase.message();
+        return event.message();
     }
-    match phase {
+    match event.phase {
         Phase::Preparing => "正在准备下一场战斗。",
         Phase::Starting => "战斗即将开始，正在等待干员统计。",
         Phase::Capturing => "正在记录你的战斗。",
+        Phase::Settling if event.round_marker == 0 => "正在等待结算。",
         Phase::Settling => "你的战斗已结束，正在等待结算。",
         Phase::Spectating => "正在观战，保留你的上场统计。",
         Phase::Uncertain => "无法确认你的战区，正在等待本方视角。",
@@ -451,9 +452,19 @@ mod tests {
                 "正在观战，保留你的上场统计。",
             ),
         ] {
-            assert_eq!(phase_in(Lang::English, phase), en);
-            assert_eq!(phase_in(Lang::SimplifiedChinese, phase), zh);
+            let event = crate::capture::fixture::event(1, 1, phase);
+            assert_eq!(phase_in(Lang::English, event), en);
+            assert_eq!(phase_in(Lang::SimplifiedChinese, event), zh);
         }
+        let spectator = crate::capture::fixture::event(2, 0, Phase::Settling);
+        assert_eq!(
+            phase_in(Lang::English, spectator),
+            "Waiting for settlement."
+        );
+        assert_eq!(
+            phase_in(Lang::SimplifiedChinese, spectator),
+            "正在等待结算。"
+        );
         assert_eq!(estimate_in(Lang::English), "Estimated");
         assert_eq!(estimate_in(Lang::SimplifiedChinese), "估算");
     }

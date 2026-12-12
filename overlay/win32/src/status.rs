@@ -126,10 +126,7 @@ impl Output {
             None => current,
         };
         match event {
-            Some(event) => text::qualify(
-                text::phase(event.phase),
-                event.estimated || board.estimated(),
-            ),
+            Some(event) => text::qualify(text::phase(event), event.estimated || board.estimated()),
             None => text::starting_collector().into(),
         }
     }
@@ -173,7 +170,7 @@ mod tests {
         );
         assert_eq!(board.rows()[0].damage, 42.0);
         assert!(board.placement().is_none());
-        assert_eq!(output.message(&board), text::phase(Phase::Preparing));
+        assert_eq!(output.message(&board), text::phase(preparing));
         // If only the latest line were processed, the old round would incorrectly survive.
         feed(
             &mut output,
@@ -183,7 +180,7 @@ mod tests {
         );
         assert!(board.is_empty());
         assert_eq!(board.latest_event(), Some(spectating));
-        assert_eq!(output.message(&board), text::phase(Phase::Spectating));
+        assert_eq!(output.message(&board), text::phase(spectating));
         feed(&mut output, &mut board, b" full\n", now);
         assert_eq!(output.message(&board), "disk full");
         feed(
@@ -208,22 +205,19 @@ mod tests {
         feed(&mut output, &mut board, wire(estimated).as_bytes(), now);
         assert_eq!(
             output.message(&board),
-            text::qualify(text::phase(Phase::Capturing), true)
+            text::qualify(text::phase(estimated), true)
         );
         observe(&mut board, estimated, 3.0, 23.0, now);
-        feed(
-            &mut output,
-            &mut board,
-            wire(event(2, 0, Phase::Spectating)).as_bytes(),
-            now,
-        );
+        let spectating = event(2, 0, Phase::Spectating);
+        feed(&mut output, &mut board, wire(spectating).as_bytes(), now);
         assert_eq!(
             output.message(&board),
-            text::qualify(text::phase(Phase::Spectating), true)
+            text::qualify(text::phase(spectating), true)
         );
         // Trusted data can beat its status line to the board.
-        observe(&mut board, event(3, 2, Phase::Capturing), 1.0, 14.0, now);
-        assert_eq!(output.message(&board), text::phase(Phase::Capturing));
+        let trusted = event(3, 2, Phase::Capturing);
+        observe(&mut board, trusted, 1.0, 14.0, now);
+        assert_eq!(output.message(&board), text::phase(trusted));
     }
 
     #[test]
@@ -246,7 +240,7 @@ mod tests {
                 feed(&mut output, &mut board, wire(first).as_bytes(), now);
                 observe(&mut board, first, 1.0, 30.0, now);
                 feed(&mut output, &mut board, b"Recording to file.jsonl\n", now);
-                assert_eq!(output.message(&board), text::phase(Phase::Capturing));
+                assert_eq!(output.message(&board), text::phase(first));
                 assert!(board.placement().is_some());
                 if next_file_first {
                     observe(&mut board, next, 1.0, 3.0, now);
@@ -265,7 +259,7 @@ mod tests {
                     assert_eq!(output.message(&board), text::collector_line(notice));
                     observe(&mut board, next, 1.0, 3.0, now);
                 }
-                assert_eq!(output.message(&board), text::phase(Phase::Capturing));
+                assert_eq!(output.message(&board), text::phase(next));
                 assert_eq!(board.rows()[0].damage, 3.0);
                 assert!(board.placement().is_some());
             }

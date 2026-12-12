@@ -170,7 +170,7 @@ impl<M: Memory> Reader<'_, M> {
     /// The logger filters by side, then aggregates by operator key. If two seats share
     /// that side the rows cannot be attributed, even when the view is local.
     fn owns_side(&self, players: u64, seat: u32, kind: Kind, side: u32) -> io::Result<bool> {
-        let list = self.list(players, 16)?;
+        let list = self.pair_list(players, 16)?;
         let mut local = None;
         let mut shared = false;
         for i in 0..list.count as u64 {
@@ -312,7 +312,7 @@ impl<M: Memory> Reader<'_, M> {
         let center = local.id.center;
         let indexer = self.child(center, INDEXER, "AutoChessDataIndexer", DATA)?;
         let cards = self.child(indexer, CARDS, "ListDict`2", "Torappu")?;
-        let list = self.list(cards, MAX_UNITS as usize)?;
+        let list = self.pair_list(cards, MAX_UNITS as usize)?;
         for i in 0..list.count as u64 {
             let offset = ARRAY_DATA + 16 * i;
             let row = self.bytes::<16>(list.items, offset)?;

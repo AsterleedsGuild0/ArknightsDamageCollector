@@ -71,7 +71,7 @@ In ordinary combat the local completion flag can end your battle before other pl
 | `sequence` | Increasing poll number within the stream, shared with overlay status events. Not every poll writes a snapshot |
 | `estimated` | `true` if ownership of the cumulative counters is uncertain; applies to damage, healing and derived rates |
 | `round_marker`, `frame`, `game_seconds`, `ended` | Round grouping, game frame number, in-game time, end flag |
-| `counters_carried_forward` | Whether the end frame reuses earlier valid counters from the same round because the counter table has disappeared |
+| `counters_carried_forward` | `true` when settlement reuses the last valid counters from the same round. Keep these totals, but do not use them to calculate DPS or HPS, even as a baseline for a later correction. |
 | `operators` | Five cumulative counters, keyed by the operator's raw key: the damage `physical`, `arts`, `true_damage` and `elemental`, and `healing` |
 | `board` | During battles: `level` (the game's level path), `width` and `height` of the map in tiles, and `units`, one entry per deployed operator of this player with its `key`, `col` (from the left), `row` (from the top) and tile `height` type (0 ground, 1 high ground). Absent at settlement or when deployment could not be verified consistently |
 

@@ -23,6 +23,7 @@ struct Entry {
     round_marker: u64,
     game_seconds: f64,
     ended: bool,
+    counters_carried_forward: bool,
     estimated: bool,
     operators: BTreeMap<String, Counters>,
     #[serde(default)]
@@ -73,6 +74,7 @@ pub type Totals = BTreeMap<String, f64>;
 pub struct Sample {
     sequence: u64,
     estimated: bool,
+    carried: bool,
     pub seconds: f64,
     pub damage: Totals,
     pub healing: Totals,
@@ -82,6 +84,9 @@ pub struct Sample {
 /// before it, else the oldest; `None` until that spans a second.
 pub fn rate(samples: &VecDeque<Sample>, at: usize, value: impl Fn(&Sample) -> f64) -> Option<f64> {
     let now = &samples[at];
+    if now.carried {
+        return None;
+    }
     let base = samples
         .range(..at)
         .rev()
@@ -172,6 +177,7 @@ impl Board {
             board.push(Sample {
                 sequence: step as u64 + 1,
                 estimated: false,
+                carried: false,
                 seconds,
                 damage,
                 healing,
@@ -219,9 +225,10 @@ impl Board {
             return;
         }
         // A skipped poll may be a duplicate or an interruption whose status is
-        // still in the pipe. Only consecutive snapshots establish a rate baseline.
+        // still in the pipe. A carried total is not a baseline for a correction.
         if self.samples.back().is_some_and(|last| {
-            last.sequence + 1 != entry.sequence
+            last.carried
+                || last.sequence + 1 != entry.sequence
                 || last.estimated != entry.estimated
                 || !(0.0..=MAX_SAMPLE_GAP_SECONDS).contains(&(entry.game_seconds - last.seconds))
         }) {
@@ -244,6 +251,7 @@ impl Board {
         self.push(Sample {
             sequence: entry.sequence,
             estimated: entry.estimated,
+            carried: entry.counters_carried_forward,
             seconds: entry.game_seconds,
             damage,
             healing,
@@ -616,7 +624,7 @@ mod tests {
         );
         assert!(board.is_empty());
         value["schema_version"] = SCHEMA_VERSION.into();
-        for required in ["estimated", "sequence"] {
+        for required in ["estimated", "sequence", "counters_carried_forward"] {
             let mut incomplete = value.clone();
             incomplete.as_object_mut().unwrap().remove(required);
             assert!(serde_json::from_value::<Entry>(incomplete).is_err());
@@ -720,6 +728,30 @@ mod tests {
         observe(&mut board, event(4, 7, Phase::Settling), 4.0, 22.0, now);
         assert!(board.placement().is_none());
         assert_eq!(totals(&board), [22.0]);
+    }
+
+    #[test]
+    fn a_carried_settlement_is_neither_a_rate_observation_nor_a_baseline() {
+        let now = Instant::now();
+        let mut board = Board::new(None);
+        observe(&mut board, live(1, 7), 9.0, 80.0, now);
+        observe(&mut board, live(2, 7), 10.0, 100.0, now);
+        let mut end = frame(event(3, 7, Phase::Settling), 11.0, 100.0);
+        end["counters_carried_forward"] = true.into();
+        board.observe(serde_json::from_value(end).unwrap(), now);
+        let row = &board.rows()[0];
+        assert_eq!((row.damage, row.dps, row.hps), (100.0, None, None));
+        assert!(board.placement().is_none());
+        let samples = board.samples();
+        assert_eq!(rate(samples, 1, |s| s.damage[KEY]), Some(20.0));
+        assert_eq!(rate(samples, 2, |s| s.damage[KEY]), None);
+
+        observe(&mut board, event(4, 7, Phase::Settling), 12.0, 150.0, now);
+        let row = &board.rows()[0];
+        assert_eq!((row.damage, row.dps, row.hps), (150.0, None, None));
+        observe(&mut board, event(5, 7, Phase::Settling), 13.0, 190.0, now);
+        let row = &board.rows()[0];
+        assert_eq!((row.dps, row.hps), (Some(40.0), Some(10.0)));
     }
 
     #[test]

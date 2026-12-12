@@ -463,7 +463,7 @@ impl<M: Memory> Reader<'_, M> {
 
     fn operators(&self, rows: u64) -> io::Result<BTreeMap<String, OperatorDamage>> {
         self.object(rows, "ListDict`2", "Torappu")?;
-        let list = self.list(rows, MAX_ROWS)?;
+        let list = self.pair_list(rows, MAX_ROWS)?;
         let mut entries = [0; MAX_ROWS * ROW_SIZE];
         let entries = &mut entries[..list.count * ROW_SIZE];
         if !entries.is_empty() {
@@ -678,6 +678,14 @@ impl<M: Memory> Reader<'_, M> {
         Ok(damage)
     }
 
+    fn pair_list(&self, object: u64, max: usize) -> io::Result<List> {
+        let list = self.list(object, max)?;
+        if list.items != 0 {
+            self.object(list.items, "KeyValuePair`2[]", "System.Collections.Generic")?;
+        }
+        Ok(list)
+    }
+
     fn list(&self, object: u64, max: usize) -> io::Result<List> {
         let head = self.bytes::<16>(object, LIST_HEAD)?;
         let items = word64(&head);
@@ -859,6 +867,12 @@ mod tests {
                 (LOG, 0x21_000, "BattleLogger", "Torappu.Battle"),
                 (0x16_000, 0x22_000, "BattleStats", ""),
                 (0x17_000, 0x23_000, "ListDict`2", "Torappu"),
+                (
+                    0x19_000,
+                    0x2a_000,
+                    "KeyValuePair`2[]",
+                    "System.Collections.Generic",
+                ),
                 (0x1c_000, 0x24_000, "CharAdvancedStats", ""),
                 (0x1d_000, 0x25_000, "List`1", "System.Collections.Generic"),
                 (0x29_000, 0x27_000, "AutoChessGameMode", ""),
@@ -915,12 +929,14 @@ mod tests {
                 (OBSERVER, "AutoChessObModel", auto),
                 (0x7a_000, "AutoChessMapAreaManager", auto),
                 (AREAS, "ListDict`2", "Torappu"),
+                (0x7c_000, "KeyValuePair`2[]", "System.Collections.Generic"),
                 (0x7d_000, "AutoChessBattleStatusDataModel", auto),
                 (0x7e_000, "Dictionary`2", "System.Collections.Generic"),
                 (0x7f_000, "Entry[]", ""),
                 (0x80_000, "SelfBattleRoundStatus", ""),
                 (0x81_000, "AutoChessDataIndexer", data),
                 (0x82_000, "ListDict`2", "Torappu"),
+                (0x83_000, "KeyValuePair`2[]", "System.Collections.Generic"),
                 (CARD, "ChessInst", auto),
                 (0x85_000, "ChessInst", auto),
             ] {
@@ -1109,6 +1125,31 @@ mod tests {
             panic!("expected a verified local frame");
         };
         frame
+    }
+
+    #[test]
+    fn wrong_pair_arrays_reject_ownership_or_counters_but_only_hide_optional_tiles() {
+        for (name, namespace) in [
+            ("Entry[]", "System.Collections.Generic"),
+            ("KeyValuePair`2[]", "Torappu"),
+        ] {
+            for array in [0x7c_000, 0x19_000, 0x83_000] {
+                let mut scene = Scene::new();
+                scene.class(0xb0_000, name, namespace);
+                scene.u64(array, 0xb0_000);
+                let mut decoder = Decoder::default();
+                if array == 0x83_000 {
+                    let frame = live(&mut decoder, &scene);
+                    assert_eq!(frame.operators["char_example"].physical, 15.5);
+                    assert!(frame.board.is_none());
+                } else {
+                    assert!(matches!(
+                        decoder.sample(&scene, IMAGE),
+                        Err(error) if error.kind() == io::ErrorKind::InvalidData
+                    ));
+                }
+            }
+        }
     }
 
     #[test]

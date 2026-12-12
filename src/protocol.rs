@@ -23,24 +23,6 @@ pub enum Phase {
     Rechecking,
 }
 
-impl Phase {
-    pub fn message(self) -> &'static str {
-        match self {
-            Self::Preparing => "Preparing for the next battle.",
-            Self::Starting => "Battle starting; waiting for operator counters.",
-            Self::Capturing => "Recording your battle.",
-            Self::Settling => "Your battle has ended; waiting for settlement.",
-            Self::Spectating => "Spectating; keeping your last totals.",
-            Self::Uncertain => "Cannot identify your battle area; waiting for a local view.",
-            Self::Paused => "Battle paused.",
-            Self::Waiting => "Waiting for the next phase.",
-            Self::Restarting => "Restarting the battle.",
-            Self::Loading => "Waiting for a battle with operator counters.",
-            Self::Rechecking => "No validated frame at this tick; nothing was written.",
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
     pub stream_id: u64,
@@ -50,4 +32,23 @@ pub struct Event {
     pub round_marker: u64,
     pub phase: Phase,
     pub estimated: bool,
+}
+
+impl Event {
+    pub fn message(self) -> &'static str {
+        match self.phase {
+            Phase::Preparing => "Preparing for the next battle.",
+            Phase::Starting => "Battle starting; waiting for operator counters.",
+            Phase::Capturing => "Recording your battle.",
+            Phase::Settling if self.round_marker == 0 => "Waiting for settlement.",
+            Phase::Settling => "Your battle has ended; waiting for settlement.",
+            Phase::Spectating => "Spectating; keeping your last totals.",
+            Phase::Uncertain => "Cannot identify your battle area; waiting for a local view.",
+            Phase::Paused => "Battle paused.",
+            Phase::Waiting => "Waiting for the next phase.",
+            Phase::Restarting => "Restarting the battle.",
+            Phase::Loading => "Waiting for a battle with operator counters.",
+            Phase::Rechecking => "No validated frame at this tick; nothing was written.",
+        }
+    }
 }

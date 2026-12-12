@@ -69,7 +69,7 @@ bun run tauri build --no-bundle -- --locked
 | `sequence` | 流内递增的采样序号，和覆盖层状态事件共用。并非每次采样都写入快照 |
 | `estimated` | `true` 表示累计计数的归属不确定，适用于伤害、治疗及据此计算的速率 |
 | `round_marker`、`frame`、`game_seconds`、`ended` | 回合分组、游戏帧号、游戏内时间、结束标记 |
-| `counters_carried_forward` | 结束帧是否因计数表已消失而沿用之前同轮的有效计数 |
+| `counters_carried_forward` | `true` 表示结算时沿用同轮上次的有效计数。保留累计值，但不用于计算 DPS 或 HPS，也不作为后续修正帧的计算起点。 |
 | `operators` | 按干员原始键索引的五项累计计数：伤害 `physical`、`arts`、`true_damage`、`elemental`，以及治疗 `healing` |
 | `board` | 仅战斗中出现：`level`（游戏的关卡路径）、地图的格数 `width` 和 `height`，以及 `units`：己方每名已部署干员一项，含 `key`、`col`（从左数）、`row`（从上数）和格子高度类型 `height`（0 为地面，1 为高台）。结算时或无法一致确认干员归属和位置时省略 |
 

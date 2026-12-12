@@ -269,7 +269,7 @@ fn write_event(mut out: impl Write, overlay: bool, event: Event) -> io::Result<(
         } else {
             ""
         };
-        writeln!(out, "{}{quality}", event.phase.message())
+        writeln!(out, "{}{quality}", event.message())
     }
 }
 
@@ -299,6 +299,15 @@ impl Stream {
             sequence: 0,
             last: None,
             history: RoundHistory::default(),
+        }
+    }
+
+    /// The connecting notice retires the last stream on the pipe. An earlier attach
+    /// attempt may already have announced this one with a Loading event.
+    fn connect_worker(&mut self, last_id: &mut u64) {
+        if self.sequence != 0 {
+            *last_id += 1;
+            *self = Self::new(*last_id);
         }
     }
 
@@ -467,7 +476,7 @@ impl Monitor {
                         "{}; asking Windows for consent to start the read-only worker once.",
                         stage(failure.stage, failure.error)
                     );
-                    let session = uac::Session::launch(pid).map_err(|error| {
+                    let worker = uac::Session::launch(pid).map_err(|error| {
                         if error.raw_os_error() == Some(1223) {
                             // The overlay rewords this message by its text
                             // (`overlay/win32/src/text.rs`).
@@ -479,8 +488,9 @@ impl Monitor {
                             stage("uac_launch", error)
                         }
                     })?;
+                    session.stream.connect_worker(&mut self.stream_id);
                     reporter.notice(Notice::ElevatedConnecting);
-                    Source::Elevated(session)
+                    Source::Elevated(worker)
                 }
             };
         }
@@ -552,6 +562,41 @@ mod tests {
             operators,
             board: None,
         })
+    }
+
+    #[test]
+    fn a_worker_after_an_attach_retry_never_reuses_the_retired_loading_stream() -> io::Result<()> {
+        let mut last_id = 1;
+        let mut stream = Stream::new(last_id);
+        let mut events = Vec::new();
+        let mut emit = |event: Event| {
+            events.push((event.stream_id, event.sequence, event.phase));
+            Ok(())
+        };
+        let _ = stream.dispatch([Ok(Message::Waiting)], &mut emit, |_, _, _| unreachable!())?;
+        stream.connect_worker(&mut last_id);
+        let mut rows = Vec::new();
+        let _ = stream.dispatch(
+            [
+                Ok(Message::Waiting),
+                Ok(local_frame(1, false, false, false)),
+            ],
+            emit,
+            |id, seq, _| {
+                rows.push((id, seq));
+                Ok(())
+            },
+        )?;
+        assert_eq!(
+            events,
+            [
+                (1, 1, Phase::Loading),
+                (2, 1, Phase::Loading),
+                (2, 2, Phase::Capturing)
+            ]
+        );
+        assert_eq!(rows, [(last_id, 2)]);
+        Ok(())
     }
 
     #[test]
@@ -697,8 +742,20 @@ mod tests {
         write_event(&mut line, false, event)?;
         assert_eq!(
             line,
-            format!("{} Totals are estimated.\n", event.phase.message()).as_bytes()
+            format!("{} Totals are estimated.\n", event.message()).as_bytes()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_spectator_settlement_does_not_announce_a_local_finish() -> io::Result<()> {
+        let mut line = Vec::new();
+        let _ = Stream::new(1).dispatch(
+            [Ok(Message::State(Phase::Settling))],
+            |event| write_event(&mut line, false, event),
+            |_, _, _| unreachable!(),
+        )?;
+        assert_eq!(line, b"Waiting for settlement.\n");
         Ok(())
     }
 

@@ -90,7 +90,7 @@ ShellRoot {
         const nextGroup = `${f.capture_id}/${f.stream_id}/${f.round_marker}`;
         if (nextGroup === group && f.sequence <= sequence) return;
         if (nextGroup !== group || f.sequence !== sequence + 1 || f.estimated !== estimated
-                || f.game_seconds - seconds > 3)
+                || f.game_seconds - seconds > 3 || f.counters_carried_forward)
             samples = [];
         group = nextGroup;
         sequence = f.sequence;
@@ -98,10 +98,11 @@ ShellRoot {
         const totals = {};
         for (const [name, d] of Object.entries(f.operators))
             totals[name] = d.physical + d.arts + d.true_damage + d.elemental;
-        samples.push({ t: f.game_seconds, totals: totals });
+        if (!f.counters_carried_forward)
+            samples.push({ t: f.game_seconds, totals: totals });
         while (samples.length > 1 && f.game_seconds - samples[0].t > 5) samples.shift();
         const base = samples[0];
-        const span = f.game_seconds - base.t;
+        const span = base ? f.game_seconds - base.t : 0;
         operators = Object.entries(totals).map(([name, total]) => ({
             name: name.replace(/^char_\d+_/, ""),
             total: total,
