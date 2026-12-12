@@ -56,6 +56,13 @@ func runLiveTests() throws {
                clearing.display?.last.operators?["char_example"]?.total == 95, "Lower authoritative totals correct the carried round")
     clearing.observe(sample(14, 1.4, 10))
     try expect(clearing.current == nil && clearing.completed.count == 1, "A lower stale active row cannot reopen settlement")
+    let missingStats = DamageHistory()
+    missingStats.observe(sample(10, 1, 100))
+    missingStats.observe(Sample(status: "waiting", reason: "no_character_stats", observed_epoch: 11))
+    try expect(missingStats.observe(sample(12, 1.2, -1, ended: 1)) && missingStats.completed.count == 1 &&
+               missingStats.display?.countersCarriedForward == true &&
+               missingStats.display?.last.operators?["char_example"]?.total == 100,
+               "Missing stats keep the same battle eligible for an empty settlement")
     let resetAfterGap = DamageHistory()
     resetAfterGap.observe(sample(10, 1, 100))
     resetAfterGap.observe(sample(11, 1.1, -1))
@@ -76,6 +83,24 @@ func runLiveTests() throws {
                "The old positive table cannot become a new round after empty preparation")
     active.frame = 1; active.game_seconds = 0.5
     try expect(transition.observe(active) && transition.current?.number == 2, "Clock reset releases the pending transition")
+    let stale = DamageHistory()
+    active.frame = 100; active.game_seconds = 20
+    stale.observe(active); stale.observe(prep)
+    var empty = sample(102, 20.2, -1); empty.battle_active = true
+    stale.observe(empty)
+    active.frame = 103; active.game_seconds = 20.3
+    try expect(!stale.observe(active) && stale.current == nil && stale.completed.count == 1,
+               "Empty active ticks must not release the preparation guard")
+    active.frame = 102; active.game_seconds = 20.1
+    try expect(stale.observe(active) && stale.current?.number == 2, "A clock rewind after an empty active tick starts a group")
+    for marker in ["a", "b"] {
+        let rewind = DamageHistory()
+        rewind.observe(sample(100, 20, 150))
+        var next = sample(1, 0.1, -1, marker); next.battle_active = false
+        rewind.observe(next)
+        try expect(!rewind.observe(sample(110, 21, -1, ended: 1)) && rewind.completed.last?.last.ended == 0,
+                   "A preparation reset rules out carry-forward even after the clock catches up")
+    }
     let gap = DamageHistory()
     gap.observe(sample(1, 1, 100)); gap.observe(sample(100, 20, 1000))
     try expect(gap.recentDPS(for: "char_example") == nil, "Long sampling gaps do not pretend to be five-second DPS")
@@ -94,7 +119,7 @@ func runLiveTests() throws {
     try expect(attributes[.posixPermissions] as? Int == 0o600, "Capture is private to the current user")
     let firstLock = try InstanceLock(path: temporary.appendingPathComponent("instance.lock"))
     var duplicateLockRejected = false
-    do { _ = try InstanceLock(path: temporary.appendingPathComponent("instance.lock")) } catch { duplicateLockRejected = true }
+    do { _ = try InstanceLock(path: temporary.appendingPathComponent("instance.lock")) } catch LiveDiagnostic.appBusy { duplicateLockRejected = true }
     try expect(duplicateLockRejected, "Concurrent preparation or GUI instances are rejected")
     withExtendedLifetime(firstLock) {}
     try expect(operatorName("char_4166_varkis") == "摆渡人" && operatorName("char_367_swllow") == "灰喉", "Bundled operator names")

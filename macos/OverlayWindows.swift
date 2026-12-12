@@ -28,9 +28,11 @@ struct OverlayGameWindow {
     let pid: pid_t
     let frame: NSRect
 
-    static func find() -> OverlayGameWindow? {
+    static func find(runtime: ExistingRuntime?) -> OverlayGameWindow? {
+        guard let runtime = runtime else { return nil }
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: clientIdentifier)
         guard apps.count == 1, let app = apps.first, !app.isHidden,
+              let url = app.bundleURL, runtime.matches(url),
               let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
               let mainScreen = NSScreen.screens.first else { return nil }
         let candidates = windows.compactMap { info -> NSRect? in
@@ -64,11 +66,14 @@ final class NativeOverlay {
     private var game: OverlayGameWindow?
     private var lastVisible: Bool?
     private let parentPID = getppid()
+    private let locateGame: () -> OverlayGameWindow?
     private let onLayout: (UInt64, String, [String: Double]) -> Void
 
-    init(resources: URL, language: String, onLayout: @escaping (UInt64, String, [String: Double]) -> Void) throws {
+    init(resources: URL, language: String, locateGame: @escaping () -> OverlayGameWindow?,
+         onLayout: @escaping (UInt64, String, [String: Double]) -> Void) throws {
         configuration = try OverlayConfiguration(data: Data(contentsOf: resources.appendingPathComponent("overlay-defaults.json")))
         chinese = language == "zh-CN"; self.onLayout = onLayout
+        self.locateGame = locateGame
         makePreview()
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.refresh() }
     }
@@ -128,7 +133,7 @@ final class NativeOverlay {
     }
 
     private func refresh() {
-        guard configured, let game = OverlayGameWindow.find() else { hideAll(); return }
+        guard configured, let game = locateGame() else { hideAll(); return }
         if self.game?.frame != game.frame { version += 1 }
         self.game = game
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier

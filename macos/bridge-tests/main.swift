@@ -5,6 +5,10 @@ do {
     func expect(_ value: Bool, _ reason: String) throws { count += 1; try checked(value, reason) }
     let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
     let names = LiveNames(resources: directory, tableURL: nil, language: "zh-CN")
+    let runtime = ExistingRuntime(gameURL: directory.appendingPathComponent("fixture.app"),
+                                  collectorURL: directory.appendingPathComponent("reader"))
+    try expect(runtime.matches(runtime.gameURL) && !runtime.matches(directory.appendingPathComponent("other/fixture.app")),
+               "The overlay and collection must both require the verified game path")
     var now = 1.0
     var states: [LivePresentation] = []
     let session = LiveSession(resources: directory, captureDirectory: directory.appendingPathComponent("unused"),
@@ -114,6 +118,12 @@ do {
     try sendCounters(1, 100); try sendCounters(2, 200)
     let observed = gapState.observedAt
     try expect(gapState.recentDps == 100 && gapState.recentHps == 200, "Both rates have a live baseline")
+    let missingTable = Sample(status: "waiting", reason: "no_character_stats", observed_epoch: 3)
+    try gapSession.accept(missingTable)
+    try expect(gapState.phase == "waitingDamage" && gapState.groupState == "active" && gapState.round == 1 &&
+               gapState.total == 200 && gapState.totalHealing == 400 && gapState.recentDps == nil &&
+               gapState.recentHps == nil && gapState.board == nil && gapSession.history.completed.isEmpty,
+               "Missing stats suspend rates and placement without ending the current group")
     try sendCounters(3, nil)
     try expect(gapState.round == 1 && gapState.groupState == "active" && gapState.phase == "live" &&
                gapState.observedAt == observed && gapState.gameSeconds == 2 &&
@@ -221,6 +231,8 @@ do {
     disambiguated.language = "en"
     try expect(disambiguated.name("char_002_amiya") == "Amiya (Caster)" && disambiguated.name("char_1001_amiya2") == "Amiya (Guard)" && disambiguated.name("char_143_ghost") == "Specter",
                "Shared English names include class labels to match Windows")
+    try expect(disambiguated.name("char_4166_varkis") == "varkis" && disambiguated.name("char_123_x_y") == "x_y"
+               && names.name("char_4166_varkis") == "摆渡人", "A selected table owns lookups even when it lacks a particular key")
     let oversized = String(repeating: "中", count: 342)
     let nearLimit = String(repeating: "a", count: 1022)
     try JSONSerialization.data(withJSONObject: ["chars": [

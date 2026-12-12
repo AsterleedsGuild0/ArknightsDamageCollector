@@ -91,6 +91,12 @@ final class DamageHistory {
 
     @discardableResult func observe(_ sample: Sample) -> Bool {
         if sample.status == "waiting" {
+            if sample.reason == "no_character_stats" {
+                // The table can disappear for a tick without a change of battle.
+                suspendRecent()
+                current?.last.board = nil
+                return false
+            }
             disconnect()
             waitingForBattle = true
             return false
@@ -98,20 +104,25 @@ final class DamageHistory {
         guard sample.isValid else { return false }
         let hasCounters = sample.positive
         if sample.battle_active == false && sample.ended != 1 {
-            if let number = current?.number { pendingNumber = number }
+            if let old = previous, reset(sample, since: old) {
+                pendingNumber = nil
+            } else if let number = current?.number { pendingNumber = number }
             finish()
+            previous = sample
             preparation = sample
             waitingForBattle = true
             return false
         }
         if sample.battle_active == true && sample.ended != 1 && waitingForBattle {
             // The active flag can change before the clock and counters reset.
-            if let prep = preparation, hasCounters, !reset(sample, since: prep) {
+            if let prep = preparation, !reset(sample, since: previous ?? prep) {
+                previous = sample
+                guard hasCounters else { return false }
                 // An empty preparation table can also be followed by the prior
                 // round's last positive snapshot before the clock restarts.
                 let prior = completed.last?.last
                 if prep.operators == sample.operators { return false }
-                if let prior = prior, !reset(sample, since: prior),
+                if pendingNumber != nil, let prior = prior, !reset(sample, since: prior),
                    prior.operators == sample.operators { return false }
             }
             finish()
@@ -124,7 +135,8 @@ final class DamageHistory {
                 finish()
                 pendingNumber = nil
             } else if old.frame == sample.frame && old.game_seconds == sample.game_seconds &&
-                        old.operators == sample.operators && old.ended == sample.ended {
+                        old.operators == sample.operators && old.ended == sample.ended &&
+                        old.battle_active == sample.battle_active {
                 // Placement is optional and can disappear independently of the counters.
                 current?.last.board = sample.board
                 return false
@@ -243,4 +255,8 @@ private let operatorNames: [String: String] = {
           let names = try? JSONDecoder().decode([String: String].self, from: data) else { return [:] }
     return names
 }()
+func operatorCodename(_ id: String) -> String {
+    let parts = id.split(separator: "_", maxSplits: 2, omittingEmptySubsequences: false)
+    return parts.count == 3 && !parts[2].isEmpty ? String(parts[2]) : id
+}
 func operatorName(_ id: String) -> String { operatorNames[id] ?? id }

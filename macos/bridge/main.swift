@@ -23,10 +23,14 @@ do {
     let application = NSApplication.shared
     application.setActivationPolicy(.accessory)
     let writer = LiveWriter()
-    let overlay = try NativeOverlay(resources: resources, language: names.language, onLayout: writer.layout)
+    weak var observedSession: LiveSession?
+    let overlay = try NativeOverlay(resources: resources, language: names.language, locateGame: {
+        OverlayGameWindow.find(runtime: observedSession?.runtime)
+    }, onLayout: writer.layout)
     let session = LiveSession(resources: resources, captureDirectory: captures, names: names) { value in
         writer.send(value); overlay.accept(value)
     }
+    observedSession = session
     session.onClosed = {
         overlay.close()
         writer.finish(timeout: 0.5)
@@ -78,6 +82,11 @@ do {
     }
     session.start()
     withExtendedLifetime((instance, session, writer, overlay, term, interrupt)) { application.run() }
+} catch LiveDiagnostic.appBusy {
+    // The GUI translates these startup failures even before LiveSession exists.
+    exit(75)
+} catch LiveDiagnostic.appLockAccess {
+    exit(74)
 } catch {
     fputs("\(error.localizedDescription)\n", stderr); exit(1)
 }

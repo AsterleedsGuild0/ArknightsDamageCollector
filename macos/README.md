@@ -62,7 +62,7 @@ Output: `target/release/bundle/macos/Arknights Damage Collector.app`. The build 
 
 `tauri.macos.conf.json` adds the native bridge and metrics reader only to macOS bundles. Windows and Linux retain their packaging configuration and the GUI passes `--live` to the overlay. In development, first run `bash macos/prepare-tauri.sh --native-only`, then `cd gui && bun run tauri dev`.
 
-The prior AppKit app remains buildable with `bash macos/build.sh`; its model and UI checks remain available via `ArknightsDPS --self-test` and `bash macos/ui-tests/run.sh`.
+The prior AppKit app remains buildable with `bash macos/build.sh`; its model and UI checks remain available via `ArknightsDPS --self-test` and `bash macos/ui-tests/run.sh`. The AppKit build follows the system language (Chinese or English) and uses the same current reader build and manifest checks as Tauri. A standalone binary supplied via `DPS_EXISTING_COLLECTOR` is rejected. Use `DPS_EXISTING_RESOURCES` for a verified runtime directory.
 
 The commands above check the bridge, corrected settlements, sampling gaps, native widgets and shutdown. Run `cd gui && bun test tests` for startup, history, sorting, retention and diagnostic regressions. Automated checks use synthetic inputs or test-owned processes.
 

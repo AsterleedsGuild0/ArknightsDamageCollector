@@ -250,8 +250,10 @@ final class LiveSession {
             if !refreshHealth() { emit() }
             return changed ? history.display : nil
         }
-        if sample.status == "waiting" { history.observe(sample); lastAdvance = nil; lastSample = nil }
-        else { history.suspendRecent() }
+        if sample.status == "waiting" {
+            history.observe(sample); lastAdvance = nil; lastSample = nil
+            if sample.reason == "no_character_stats" && history.current != nil { sourceStatus = "waitingDamage" }
+        } else { history.suspendRecent() }
         if !refreshHealth() { emit() }
         return nil
     }
@@ -260,6 +262,7 @@ final class LiveSession {
         guard monitoring, connected, blockedPID == nil, let received = lastReceived else { return false }
         if clock() - received > 3 { history.suspendRecent(); return setPhase("delayed") }
         else if sourceStatus == "waiting" { return setPhase("waitingBattle") }
+        else if sourceStatus == "waitingDamage" { return setPhase("waitingDamage") }
         else if sourceStatus != "live" { return setPhase("syncing") }
         else if history.current == nil { return setPhase(history.display?.last.ended == 1 ? "ended" : "waitingDamage") }
         else if let advance = lastAdvance, clock() - advance > 3 { history.suspendRecent(); return setPhase("stalled") }

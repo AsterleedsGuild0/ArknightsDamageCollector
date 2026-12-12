@@ -62,7 +62,7 @@ bash macos/overlay-tests/run.sh
 
 `tauri.macos.conf.json` 只为 macOS 包加入原生桥接和统计采集器。Windows/Linux 使用现有打包方式，启动时由 GUI 传入 `--live`。开发调试时先运行 `bash macos/prepare-tauri.sh --native-only`，再执行 `cd gui && bun run tauri dev`。
 
-旧 AppKit 应用仍可通过 `bash macos/build.sh` 编译，原模型和界面检查仍可使用 `ArknightsDPS --self-test` 与 `bash macos/ui-tests/run.sh`。
+旧 AppKit 应用仍可通过 `bash macos/build.sh` 编译，原模型和界面检查仍可使用 `ArknightsDPS --self-test` 与 `bash macos/ui-tests/run.sh`。 AppKit 界面跟随系统语言显示中文或英文，与 Tauri 共用当前版本的只读采集器构建和清单校验。构建时拒绝通过 `DPS_EXISTING_COLLECTOR` 指定独立二进制文件。请使用 `DPS_EXISTING_RESOURCES` 指定已校验的运行时目录。
 
 使用上述命令验证桥接、结算修正、采样间隔、原生浮窗和退出流程。运行 `cd gui && bun test tests` 可检查平台启动策略、历史状态、排序、保留设置和诊断文案。所有自动化测试使用模拟数据或测试进程。
 

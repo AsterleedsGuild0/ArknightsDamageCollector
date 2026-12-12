@@ -22,7 +22,7 @@ do {
     NSApp.setActivationPolicy(.prohibited)
     let game = try sleeper()
     defer { stop(game) }
-    let app = DPSApp()
+    let app = DPSApp(chinese: true)
     app.gameProcess = game
     app.monitoring = false
     app.pauseButton.title = "继续采集"
@@ -72,6 +72,13 @@ do {
     let sample = Sample(status: "live", reason: nil, layout: "macos-copy-ios-2.8.01", battle_token: "test",
                         frame: 10, game_seconds: 2, ended: 0,
                         operators: ["char_example": Damage(physical: 200, arts: 0, true_damage: 0, elemental: 0)], observed_epoch: 1)
+    let english = DPSApp(chinese: false)
+    try checked(english.startButton.title == "Launch game" && english.status.stringValue == "Ready", "English launch labels")
+    try english.accept(sample)
+    try checked(english.totals.stringValue.contains("Group 1") && english.totals.stringValue.contains("Avg. DPS"),
+                "The AppKit summary uses the selected language")
+    english.toggleMonitoring()
+    try checked(english.pauseButton.title == "Resume" && english.status.stringValue == "Collection paused", "English pause labels")
     var prep = sample; prep.battle_active = false
     let ignored = try app.accept(prep)
     try checked(ignored == nil && app.history.current == nil && app.sourceStatus == "waiting",

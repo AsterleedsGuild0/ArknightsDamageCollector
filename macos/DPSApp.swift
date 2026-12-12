@@ -3,13 +3,28 @@ import Foundation
 import Darwin
 
 final class DPSApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate {
+    let chinese: Bool
+
+    init(chinese: Bool = Locale.preferredLanguages.first?.hasPrefix("zh") == true) {
+        self.chinese = chinese
+        super.init()
+    }
+
+    private func label(_ zh: String, _ en: String) -> String { chinese ? zh : en }
+
+    private func message(_ error: Error) -> String {
+        if let diagnostic = error as? LiveDiagnostic { return diagnostic.message(chinese: chinese) }
+        if error is DecodingError { return LiveDiagnostic.invalidFrame.message(chinese: chinese) }
+        return error.localizedDescription
+    }
+
     var window: NSWindow!
-    let status = NSTextField(labelWithString: "准备就绪")
-    let totals = NSTextField(labelWithString: "等待战斗数据")
-    let detail = NSTextField(labelWithString: "支持卫戍协议 · 平均 DPS 按游戏内战斗时间计算")
+    private(set) lazy var status = NSTextField(labelWithString: self.label("准备就绪", "Ready"))
+    private(set) lazy var totals = NSTextField(labelWithString: self.label("等待战斗数据", "Waiting for battle data"))
+    private(set) lazy var detail = NSTextField(labelWithString: self.label("支持卫戍协议 · 平均 DPS 按游戏内战斗时间计算", "Garrison Protocol · Average DPS uses in-game battle time"))
     let table = NSTableView()
-    let startButton = NSButton(title: "启动游戏", target: nil, action: nil)
-    let pauseButton = NSButton(title: "暂停采集", target: nil, action: nil)
+    private(set) lazy var startButton = NSButton(title: self.label("启动游戏", "Launch game"), target: nil, action: nil)
+    private(set) lazy var pauseButton = NSButton(title: self.label("暂停采集", "Pause"), target: nil, action: nil)
     let history = DamageHistory()
     var sortedIDs: [String] = []
     var gameURL: URL?
@@ -34,16 +49,16 @@ final class DPSApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTa
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         let menu = NSMenu(), application = NSMenuItem(), actions = NSMenu()
-        actions.addItem(withTitle: "退出 DPS 统计", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        actions.addItem(withTitle: self.label("退出 DPS 统计", "Quit Arknights DPS"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         application.submenu = actions; menu.addItem(application); NSApp.mainMenu = menu
         window = NSWindow(contentRect: NSRect(x: 70, y: 100, width: 1060, height: 600), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = "明日方舟 DPS"; window.minSize = NSSize(width: 860, height: 420)
+        window.title = self.label("明日方舟 DPS", "Arknights DPS"); window.minSize = NSSize(width: 860, height: 420)
         let root = NSStackView(); root.orientation = .vertical; root.alignment = .leading; root.spacing = 16
         root.edgeInsets = NSEdgeInsets(top: 24, left: 24, bottom: 20, right: 24)
         root.translatesAutoresizingMaskIntoConstraints = false
         window.contentView!.addSubview(root)
         NSLayoutConstraint.activate([root.topAnchor.constraint(equalTo: window.contentView!.topAnchor), root.bottomAnchor.constraint(equalTo: window.contentView!.bottomAnchor), root.leadingAnchor.constraint(equalTo: window.contentView!.leadingAnchor), root.trailingAnchor.constraint(equalTo: window.contentView!.trailingAnchor)])
-        let title = NSTextField(labelWithString: "战斗伤害统计"); title.font = .systemFont(ofSize: 26, weight: .semibold)
+        let title = NSTextField(labelWithString: self.label("战斗伤害统计", "Battle damage")); title.font = .systemFont(ofSize: 26, weight: .semibold)
         status.font = .systemFont(ofSize: 14, weight: .medium); status.textColor = .secondaryLabelColor
         totals.font = .monospacedDigitSystemFont(ofSize: 20, weight: .medium)
         detail.textColor = .secondaryLabelColor
@@ -52,10 +67,18 @@ final class DPSApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTa
         startButton.target = self; startButton.action = #selector(start)
         pauseButton.target = self; pauseButton.action = #selector(toggleMonitoring)
         for button in [startButton, pauseButton] { button.bezelStyle = .rounded; controls.addArrangedSubview(button) }
-        let files = NSButton(title: "打开记录", target: self, action: #selector(openRecords)); files.bezelStyle = .rounded
+        let files = NSButton(title: self.label("打开记录", "Open recordings"), target: self, action: #selector(openRecords)); files.bezelStyle = .rounded
         controls.addArrangedSubview(files); root.addArrangedSubview(controls)
         table.columnAutoresizingStyle = .noColumnAutoresizing
-        let columns: [(String, String, CGFloat)] = [("name", "干员", 150), ("total", "总伤害", 110), ("dps", "平均 DPS", 100), ("recent", "近 5 秒 DPS", 115), ("physical", "物理", 100), ("arts", "法术", 100), ("true", "真实", 90), ("elemental", "元素", 90)]
+        let columns: [(String, String, CGFloat)] = [
+            ("name", self.label("干员", "Operator"), 150),
+            ("total", self.label("总伤害", "Damage"), 110),
+            ("dps", self.label("平均 DPS", "Avg. DPS"), 100),
+            ("recent", self.label("近 5 秒 DPS", "5s DPS"), 115),
+            ("physical", self.label("物理", "Physical"), 100),
+            ("arts", self.label("法术", "Arts"), 100),
+            ("true", self.label("真实", "True"), 90),
+            ("elemental", self.label("元素", "Elemental"), 90)]
         for (id, title, width) in columns {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(id)); column.title = title; column.width = width
             table.addTableColumn(column)
@@ -82,7 +105,7 @@ final class DPSApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTa
             showExistingGame(); return
         }
         guard let runtime = runtime else {
-            preparing = true; startButton.isEnabled = false; status.stringValue = "校验现有副本和采集器…"
+            preparing = true; startButton.isEnabled = false; status.stringValue = self.label("校验现有副本和采集器…", "Verifying the existing game copy and collector…")
             let resources = Bundle.main.resourceURL!
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
@@ -92,7 +115,7 @@ final class DPSApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTa
                     }
                 } catch {
                     DispatchQueue.main.async {
-                        self.preparing = false; self.startButton.isEnabled = true; self.status.stringValue = error.localizedDescription
+                        self.preparing = false; self.startButton.isEnabled = true; self.status.stringValue = self.message(error)
                     }
                 }
             }
@@ -100,18 +123,18 @@ final class DPSApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTa
         }
         let existing = NSRunningApplication.runningApplications(withBundleIdentifier: clientIdentifier)
         if existing.count == 1, let url = existing[0].bundleURL {
-            guard runtime.matches(url) else { status.stringValue = "运行中的客户端路径不匹配，已停止连接。"; return }
+            guard runtime.matches(url) else { status.stringValue = self.label("运行中的客户端路径不匹配，已停止连接。", "Unexpected game path. Collection stopped."); return }
             gameURL = url; existing[0].activate(options: [.activateAllWindows]); showExistingGame(); return
         }
-        if existing.count > 1 { status.stringValue = "检测到多个隔离客户端，请保留一个。"; return }
+        if existing.count > 1 { status.stringValue = self.label("检测到多个隔离客户端，请保留一个。", "Multiple game copies are running. Keep one open."); return }
         blockedPID = nil; failures = 0
         launchError = nil
         launch(runtime.gameURL)
     }
     private func showExistingGame() {
-        startButton.title = "显示游戏"
+        startButton.title = self.label("显示游戏", "Show game")
         // Activating a window must not resume collection or reset its failure state.
-        if !monitoring { status.stringValue = "已暂停采集" }
+        if !monitoring { status.stringValue = self.label("已暂停采集", "Collection paused") }
     }
     func launch(_ url: URL) {
         gameURL = url
@@ -126,22 +149,29 @@ final class DPSApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTa
                 guard let self = self, self.gameProcess === completed else { return }
                 self.gameProcess = nil
                 if completed.terminationStatus != 0 {
-                    let reasons: [Int32: String] = [64: "客户端标识不匹配", 65: "Unity 加载失败", 66: "Unity 入口不兼容",
-                        67: "Unity 入口不兼容", 68: "共享资源读取或只读保护校验失败", 69: "原游戏数据校验失败", 75: "已有隔离客户端正在启动"]
-                    let reason = reasons[completed.terminationStatus] ?? "客户端异常退出（\(completed.terminationStatus)）"
+                    let reasons: [Int32: String] = [
+                        64: self.label("客户端标识不匹配", "Unexpected client identifier"),
+                        65: self.label("Unity 加载失败", "Unity failed to load"),
+                        66: self.label("Unity 入口不兼容", "Incompatible Unity entry point"),
+                        67: self.label("Unity 入口不兼容", "Incompatible Unity entry point"),
+                        68: self.label("共享资源读取或只读保护校验失败", "Could not read shared resources or verify read-only protection"),
+                        69: self.label("原游戏数据校验失败", "Game data verification failed"),
+                        75: self.label("已有隔离客户端正在启动", "A game copy is already starting"),
+                    ]
+                    let reason = reasons[completed.terminationStatus] ?? self.label("客户端异常退出（\(completed.terminationStatus)）", "Game exited with code \(completed.terminationStatus)")
                     self.launchError = reason; self.status.stringValue = reason
                 }
             }
         }
         do {
-            try process.run(); gameProcess = process; status.stringValue = "游戏启动中…"; startButton.title = "显示游戏"
+            try process.run(); gameProcess = process; status.stringValue = self.label("游戏启动中…", "Launching game…"); startButton.title = self.label("显示游戏", "Show game")
             DispatchQueue.main.asyncAfter(deadline: .now()+2) { NSRunningApplication(processIdentifier: process.processIdentifier)?.activate(options: [.activateAllWindows]) }
-        } catch { status.stringValue = "启动失败：\(error.localizedDescription)" }
+        } catch { status.stringValue = self.label("启动失败：\(error.localizedDescription)", "Game launch failed. \(error.localizedDescription)") }
     }
     @objc func toggleMonitoring() {
-        monitoring.toggle(); pauseButton.title = monitoring ? "暂停采集" : "继续采集"
+        monitoring.toggle(); pauseButton.title = monitoring ? self.label("暂停采集", "Pause") : self.label("继续采集", "Resume")
         if monitoring { blockedPID = nil; failures = 0; retryAfter = .distantPast; pollGame() }
-        else { stopReader(); history.suspendRecent(); status.stringValue = "已暂停采集"; redraw() }
+        else { stopReader(); history.suspendRecent(); status.stringValue = self.label("已暂停采集", "Collection paused"); redraw() }
     }
     @objc func openRecords() {
         let folder = supportRoot.appendingPathComponent("Captures")
@@ -154,18 +184,18 @@ final class DPSApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTa
         guard apps.count == 1, let url = apps[0].bundleURL else {
             if apps.count > 1 {
                 stopReader(); history.disconnect(); redraw()
-                status.stringValue = "检测到多个隔离客户端，已暂停连接。"
+                status.stringValue = self.label("检测到多个隔离客户端，已暂停连接。", "Multiple game copies detected. Connection paused.")
             }
             else if gameProcess?.isRunning != true {
                 stopReader()
-                startButton.title = "启动游戏"
-                status.stringValue = launchError ?? "等待隔离客户端启动"; history.disconnect(); redraw(); activePID = nil; blockedPID = nil
+                startButton.title = self.label("启动游戏", "Launch game")
+                status.stringValue = launchError ?? self.label("等待隔离客户端启动", "Waiting for the game copy to launch"); history.disconnect(); redraw(); activePID = nil; blockedPID = nil
             }
             return
         }
         let pid = apps[0].processIdentifier
         guard runtime.matches(url) else {
-            stopReader(); status.stringValue = "运行中的客户端路径不匹配，已停止连接。"; return
+            stopReader(); status.stringValue = self.label("运行中的客户端路径不匹配，已停止连接。", "Unexpected game path. Collection stopped."); return
         }
         if reader != nil {
             if activePID != pid { stopReader(); history.disconnect(); redraw() }
@@ -192,7 +222,7 @@ final class DPSApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTa
             let recorder = CaptureRecorder(directory: captures)
             try process.run()
             reader = process; lastReceived = nil; lastAdvance = nil; lastSample = nil
-            status.stringValue = "正在连接战斗数据…"
+            status.stringValue = self.label("正在连接战斗数据…", "Connecting to battle data…")
             DispatchQueue.global(qos: .utility).async {
                 defer { try? pipe.fileHandleForReading.close() }
                 var pending = Data()
@@ -223,7 +253,7 @@ final class DPSApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTa
                     }
                     try checked(pending.isEmpty, .truncated)
                 } catch {
-                    failure = error.localizedDescription
+                    failure = self.message(error)
                     if process.isRunning { process.terminate() }
                 }
                 process.waitUntilExit()
@@ -234,20 +264,20 @@ final class DPSApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTa
                     self.history.suspendRecent(); self.redraw()
                     self.failures += 1; self.retryAfter = Date().addingTimeInterval(3)
                     if let failure = failure {
-                        self.blockedPID = pid; self.status.stringValue = "采集已停止：\(failure)"
+                        self.blockedPID = pid; self.status.stringValue = self.label("采集已停止：\(failure)", "Collection stopped. \(failure)")
                     } else if let diagnostic = LiveDiagnostic.readerExit(code) {
                         self.blockedPID = pid
-                        self.status.stringValue = diagnostic.message(chinese: true)
+                        self.status.stringValue = diagnostic.message(chinese: self.chinese)
                     } else if code == 67 {
-                        self.status.stringValue = "游戏启动中；若出现系统资源访问提示，请完成确认。"
+                        self.status.stringValue = self.label("游戏启动中；若出现系统资源访问提示，请完成确认。", "Game starting. Respond to any system resource access prompts.")
                     } else if code != 0 && self.failures >= 3 {
-                        self.blockedPID = pid; self.status.stringValue = "采集连接异常；暂停后继续可重试"
+                        self.blockedPID = pid; self.status.stringValue = self.label("采集连接异常；暂停后继续可重试", "Connection failed. Pause and resume to retry.")
                     } else {
-                        self.status.stringValue = "采集器已断开，稍后重新连接…"
+                        self.status.stringValue = self.label("采集器已断开，稍后重新连接…", "Collector disconnected. Reconnecting soon…")
                     }
                 }
             }
-        } catch { status.stringValue = error.localizedDescription; retryAfter = Date().addingTimeInterval(5) }
+        } catch { status.stringValue = self.message(error); retryAfter = Date().addingTimeInterval(5) }
     }
     @discardableResult func accept(_ sample: Sample) throws -> DamageRound? {
         let now = ProcessInfo.processInfo.systemUptime
@@ -267,29 +297,33 @@ final class DPSApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTa
             refreshHealth(); redraw()
             return changed ? history.display : nil
         }
-        if sample.status == "waiting" { history.observe(sample); lastSample = nil; lastAdvance = nil }
-        else { history.suspendRecent() }
+        if sample.status == "waiting" {
+            history.observe(sample); lastSample = nil; lastAdvance = nil
+            if sample.reason == "no_character_stats" && history.current != nil { sourceStatus = "syncing" }
+        } else { history.suspendRecent() }
         refreshHealth(); redraw(); return nil
     }
     func refreshHealth() {
         guard monitoring, reader?.isRunning == true, blockedPID == nil, let received = lastReceived else { return }
         let now = ProcessInfo.processInfo.systemUptime
         if now - received > 3 {
-            status.stringValue = "数据已延迟 · 保留最后读数"; history.suspendRecent(); table.reloadData()
+            status.stringValue = self.label("数据已延迟 · 保留最后读数", "Data delayed · Showing the last reading"); history.suspendRecent(); table.reloadData()
         } else if sourceStatus == "waiting" {
-            status.stringValue = "等待卫戍协议战斗 · 每 0.5 秒采集"
+            status.stringValue = self.label("等待卫戍协议战斗 · 每 0.5 秒采集", "Waiting for a Garrison Protocol battle · Every 0.5 s")
         } else if sourceStatus != "live" {
-            status.stringValue = "同步战斗数据 · 保留最后读数"
+            status.stringValue = self.label("同步战斗数据 · 保留最后读数", "Syncing battle data · Showing the last reading")
         } else if history.current == nil {
-            status.stringValue = history.display?.last.ended == 1 ? "本回合已结束 · 等待下一回合" : "等待有效伤害 · 保留最后读数"
+            status.stringValue = history.display?.last.ended == 1
+                ? self.label("本回合已结束 · 等待下一回合", "Round ended · Waiting for the next round")
+                : self.label("等待有效伤害 · 保留最后读数", "Waiting for damage · Showing the last reading")
         } else if let advance = lastAdvance, now - advance > 3 {
-            status.stringValue = "采集连接正常 · 游戏战斗计时未推进"
-        } else { status.stringValue = "实时采集中 · 每 0.5 秒采集" }
+            status.stringValue = self.label("采集连接正常 · 游戏战斗计时未推进", "Connected · Battle clock stopped")
+        } else { status.stringValue = self.label("实时采集中 · 每 0.5 秒采集", "Live · Every 0.5 s") }
     }
     func redraw() {
         let snapshot = history.display?.last
         guard snapshot != nil else {
-            totals.stringValue = "等待战斗数据"; sortedIDs = []; table.reloadData(); return
+            totals.stringValue = self.label("等待战斗数据", "Waiting for battle data"); sortedIDs = []; table.reloadData(); return
         }
         sortedIDs = (snapshot?.operators ?? [:]).keys.sorted {
             let a = snapshot!.operators![$0]!.total, b = snapshot!.operators![$1]!.total
@@ -298,10 +332,25 @@ final class DPSApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTa
         let total = snapshot?.operators?.values.reduce(0) { $0+$1.total } ?? 0
         let seconds = snapshot?.game_seconds ?? 0
         let round = history.display!
-        let state = round.last.ended == 1 ? (round.countersCarriedForward ? "结束时最后读数" : "已结束") : (history.current == nil ? "上次观测" : "本回合")
-        let label = "第 \(round.number) 组 · \(state)"
-        totals.stringValue = "\(label)  总伤害 \(number(total))    平均 DPS \(number(seconds > 0 ? total/seconds : 0))    战斗 \(String(format: "%.1f", seconds)) 秒"
-        detail.stringValue = "卫戍协议 · 平均 DPS = 累计伤害 ÷ 游戏战斗时间 · 重复干员按角色合计 · 回合切换保留最后读数"
+        let state: String
+        if round.last.ended == 1 {
+            state = round.countersCarriedForward
+                ? self.label("结束时最后读数", "Last reading at settlement")
+                : self.label("已结束", "Ended")
+        } else {
+            state = history.current == nil
+                ? self.label("上次观测", "Last observed")
+                : self.label("本回合", "Current round")
+        }
+        let label = self.label("第 \(round.number) 组 · \(state)", "Group \(round.number) · \(state)")
+        let duration = String(format: "%.1f", seconds)
+        let damage = number(total)
+        let average = number(seconds > 0 ? total / seconds : 0)
+        totals.stringValue = self.label("\(label)  总伤害 \(damage)    平均 DPS \(average)    战斗 \(duration) 秒",
+                                        "\(label)  Damage \(damage)    Avg. DPS \(average)    Time \(duration) s")
+        detail.stringValue = self.label(
+            "卫戍协议 · 平均 DPS = 累计伤害 ÷ 游戏战斗时间 · 重复干员按角色合计 · 回合切换保留最后读数",
+            "Garrison Protocol · DPS uses battle time · Duplicate operators are grouped · Last reading retained between rounds")
         table.reloadData()
     }
     func number(_ value: Double) -> String { String(format: "%.2f", value) }
@@ -311,7 +360,7 @@ final class DPSApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTa
               let damage = history.display?.last.operators?[sortedIDs[row]] else { return nil }
         let key = sortedIDs[row], text: String
         switch id {
-        case "name": text = operatorName(key)
+        case "name": text = chinese ? operatorName(key) : operatorCodename(key)
         case "total": text = number(damage.total)
         case "dps": text = number(history.averageDPS(for: key))
         case "recent": text = monitoring && reader?.isRunning == true && sourceStatus == "live" ? history.recentDPS(for: key).map(number) ?? "—" : "—"

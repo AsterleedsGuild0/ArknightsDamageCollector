@@ -78,10 +78,11 @@ final class LiveNames {
     }
 
     func name(_ id: String) -> String {
-        let name = resolved[id].map { language == "en" ? $0.en : $0.zh } ?? fallback[id] ?? id
+        let name = resolved[id].map { language == "en" ? $0.en : $0.zh }
+            ?? (resolved.isEmpty ? fallback[id] : nil) ?? operatorCodename(id)
         // Bound the final label (including profession) and JSON escaping overhead.
         guard !name.isEmpty, name.utf8.count <= 1024,
-              !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return id }
+              !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return operatorCodename(id) }
         return name
     }
 }

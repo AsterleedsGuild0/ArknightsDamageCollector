@@ -103,6 +103,16 @@ int main(void) {
         race_address = values+32; race_clock = clock+20;
         expect(rejected(), "A clock change during counter reads is rejected"); race_clock = 0;
         qword(controller+224, 0); expect([get_snapshot()[@"status"] isEqual:@"waiting"], "Missing logger is waiting, not zero damage"); qword(controller+224, logger);
+        uint64_t native = ptr(controller+16);
+        qword(controller+16, 1); qword(controller+224, 0);
+        expect(rejected(), "A missing logger cannot mask an invalid controller");
+        qword(controller+16, 0); qword(controller+224, stats);
+        expect(rejected(), "A missing controller cannot mask an invalid logger");
+        qword(controller+16, native); qword(controller+224, logger);
+        NSString *token = get_snapshot()[@"battle_token"];
+        qword(controller+376, object("AutoChessGameMode", "", 24));
+        expect(token && ![token isEqual:get_snapshot()[@"battle_token"]], "Changing the mode starts a new group");
+        qword(controller+376, mode);
         root = 0x20015091; expect([get_snapshot()[@"reason"] isEqual:@"battle_type_not_initialized"], "Lazy IL2CPP token is waiting"); root = klass;
         uint64_t originalModeClass = ptr(mode); qword(mode, type("OtherGameMode", ""));
         expect([get_snapshot()[@"reason"] isEqual:@"not_supported_autochess_mode"], "Other modes are not misinterpreted"); qword(mode, originalModeClass);

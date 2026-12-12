@@ -3,10 +3,13 @@ import Foundation
 enum LiveDiagnostic: String, Codable, LocalizedError {
     case missingClient, clientPath, clientIdentifier, clientVersion, clientChanged, collectorChanged, signature
     case multipleClients, clientExited, clientInvalid, readUnavailable, lockAccess, collectorBusy
+    case appBusy, appLockAccess
     case disconnected, frameSize, truncated, invalidFrame
 
     func message(chinese: Bool) -> String {
         switch self {
+        case .appBusy: return chinese ? "另一个统计程序正在运行，请先关闭后再试。" : "Another statistics app is running. Close it and try again."
+        case .appLockAccess: return chinese ? "无法访问统计程序的锁文件。" : "Cannot access the statistics app lock."
         case .missingClient: return chinese ? "未找到已验证的游戏副本。此版本不会创建或修改客户端。" : "The verified game copy is missing. This version cannot create or modify it."
         case .clientPath: return chinese ? "游戏路径与已验证的副本不一致。" : "The game path does not match the verified copy."
         case .clientIdentifier: return chinese ? "游戏副本标识不匹配。" : "The identifier of the game copy does not match."

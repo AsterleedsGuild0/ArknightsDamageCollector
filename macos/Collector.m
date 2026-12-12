@@ -200,10 +200,13 @@ static NSDictionary *snapshot(void) {
     require(pointer(mode), @"invalid game mode");
     if (!class_is(ptr(mode), "AutoChessGameMode", "")) return waiting(@"not_supported_autochess_mode");
     uint64_t native = ptr(controller + 16), logger = ptr(controller + 224);
+    // An absent peer does not make an invalid, non-null reference valid.
+    if (native) require(pointer(native), @"invalid native controller");
+    if (logger) {
+        check_object(logger, "BattleLogger", "Torappu.Battle");
+        require(ptr(logger + 24) == controller, @"logger has another owner");
+    }
     if (!native || !logger) return waiting(@"no_live_battle_logger");
-    require(pointer(native), @"invalid native controller");
-    check_object(logger, "BattleLogger", "Torappu.Battle");
-    require(ptr(logger + 24) == controller, @"logger has another owner");
     uint64_t stats = ptr(logger + 48);
     if (!stats) return waiting(@"no_stats");
     check_object(stats, "BattleStats", "");
@@ -276,7 +279,7 @@ static NSDictionary *snapshot(void) {
         }
         @catch (NSException *error) { (void)error; /* Placement remains unavailable; damage stays valid. */ }
     }
-    NSString *identity = [NSString stringWithFormat:@"%llx-%llx-%llx-%llx-%llx", controller, native, logger, stats, level];
+    NSString *identity = [NSString stringWithFormat:@"%llx-%llx-%llx-%llx-%llx-%llx", controller, native, logger, stats, level, mode];
     NSMutableDictionary *result = [@{@"status": @"live", @"layout": @"macos-copy-ios-2.8.01", @"battle_token": identity, @"frame": @(frame),
              @"game_seconds": @(fixed_time / 4294967296.0), @"ended": @(state == 3),
              @"operators": operators, @"battle_active": [NSNumber numberWithBool:side == 1], @"source": @"read_only_process_memory"} mutableCopy];
