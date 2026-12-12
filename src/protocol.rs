@@ -1,5 +1,5 @@
-//! Ordered status events from the collector to its overlay. Both transports use the
-//! same per-stream sequence: an event and a snapshot from one poll have the same key.
+//! Ordered status events from the collector to its overlay. A snapshot and its event
+//! share a sequence number. A subsequent interruption can occur within the same poll.
 use serde::{Deserialize, Serialize};
 
 pub const SCHEMA_VERSION: u32 = 3;

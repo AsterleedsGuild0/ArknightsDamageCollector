@@ -66,7 +66,7 @@ bun run tauri build --no-bundle -- --locked
 | `schema_version` | 当前为 `3`；版本 2 没有 `sequence` 和 `estimated`，版本 1 还没有 `healing` 和 `board` |
 | `source_layout` | 采集端使用的布局标识；不是可移植的进程地址 |
 | `capture_id`、`stream_id` | 此次采集及此项客户端连接的编号 |
-| `sequence` | 流内递增的采样序号，和覆盖层状态事件共用。并非每次采样都写入快照 |
+| `sequence` | 流内递增的观测序号，与覆盖层状态事件共用。读取计数后发现的视角变化单独占用一个序号。不要跨越序号缺口计算速率。 |
 | `estimated` | `true` 表示累计计数的归属不确定，适用于伤害、治疗及据此计算的速率 |
 | `round_marker`、`frame`、`game_seconds`、`ended` | 回合分组、游戏帧号、游戏内时间、结束标记 |
 | `counters_carried_forward` | `true` 表示结算时沿用同轮上次的有效计数。保留累计值，但不用于计算 DPS 或 HPS，也不作为后续修正帧的计算起点。 |

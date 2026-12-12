@@ -48,43 +48,57 @@ pub(crate) fn serve(
             Err(error) => return send(&Message::failure("discover_process", error)),
         }
 
-        let message = match &game {
-            Some(game) => match sample(game, &mut decoder) {
-                Ok(message) => message,
+        if let Some(game) = &game {
+            let messages = match sample(game, &mut decoder) {
+                Ok(messages) => messages,
                 Err(error) => return send(&Message::failure("sample_frame", error)),
-            },
-            None => {
-                game = match Game::attach(game_pid) {
-                    Ok(game) => game,
-                    Err(failure) => return send(&Message::failure(failure.stage, failure.error)),
-                };
-                Message::Waiting
+            };
+            for message in messages {
+                send(&message)?;
             }
-        };
-        send(&message)?;
+        } else {
+            game = match Game::attach(game_pid) {
+                Ok(game) => game,
+                Err(failure) => return send(&Message::failure(failure.stage, failure.error)),
+            };
+            send(&Message::Waiting)?;
+        }
         thread::sleep(POLL_INTERVAL);
     }
 }
 
-pub(crate) fn sample(game: &Game, decoder: &mut Decoder) -> io::Result<Message> {
+pub(crate) fn sample(
+    game: &Game,
+    decoder: &mut Decoder,
+) -> io::Result<impl Iterator<Item = Message> + use<>> {
     classify(decoder.sample(game, game.image()))
 }
 
-fn classify(snapshot: io::Result<Snapshot>) -> io::Result<Message> {
-    match snapshot {
-        Ok(Snapshot::Waiting) => Ok(Message::Waiting),
-        Ok(Snapshot::State(phase)) => Ok(Message::State(phase)),
-        Ok(Snapshot::Live(frame)) => Ok(Message::Frame(frame)),
+/// A failed placement recheck follows the validated counters in observation order.
+/// Both transports must deliver the gap even if the next frame is already estimated.
+pub(crate) fn classify(
+    snapshot: io::Result<Snapshot>,
+) -> io::Result<impl Iterator<Item = Message>> {
+    let mut after = None;
+    let first = match snapshot {
+        Ok(Snapshot::Waiting) => Message::Waiting,
+        Ok(Snapshot::State(phase)) => Message::State(phase),
+        Ok(Snapshot::Live(frame)) => Message::Frame(frame),
+        Ok(Snapshot::Interrupted(frame)) => {
+            after = Some(Phase::Uncertain);
+            Message::Frame(frame)
+        }
         Err(error)
             if matches!(
                 error.kind(),
                 io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
             ) || matches!(error.raw_os_error(), Some(299 | 487 | 998)) =>
         {
-            Ok(Message::InvalidFrame)
+            Message::InvalidFrame
         }
-        Err(error) => Err(error),
-    }
+        Err(error) => return Err(error),
+    };
+    Ok(std::iter::once(first).chain(after.map(Message::State)))
 }
 
 #[cfg(test)]
@@ -94,8 +108,8 @@ mod tests {
     #[test]
     fn decoder_waiting_is_distinct_from_unstable_reads() {
         assert!(matches!(
-            classify(Ok(Snapshot::Waiting)),
-            Ok(Message::Waiting)
+            classify(Ok(Snapshot::Waiting)).unwrap().next(),
+            Some(Message::Waiting)
         ));
         for phase in [
             Phase::Preparing,
@@ -108,8 +122,8 @@ mod tests {
             Phase::Settling,
         ] {
             assert!(matches!(
-                classify(Ok(Snapshot::State(phase))),
-                Ok(Message::State(state)) if state == phase
+                classify(Ok(Snapshot::State(phase))).unwrap().next(),
+                Some(Message::State(state)) if state == phase
             ));
         }
         for error in [
@@ -119,13 +133,18 @@ mod tests {
             io::Error::from_raw_os_error(487),
             io::Error::from_raw_os_error(998),
         ] {
-            assert!(matches!(classify(Err(error)), Ok(Message::InvalidFrame)));
+            assert!(matches!(
+                classify(Err(error)).unwrap().next(),
+                Some(Message::InvalidFrame)
+            ));
         }
     }
 
     #[test]
     fn fatal_read_error_keeps_its_status() {
-        let error = classify(Err(io::Error::from_raw_os_error(5))).unwrap_err();
+        let error = classify(Err(io::Error::from_raw_os_error(5)))
+            .err()
+            .unwrap();
         assert!(matches!(
             Message::failure("sample", error),
             Message::Failure { stage, os_error: Some(5), .. } if stage == "sample"
@@ -134,7 +153,8 @@ mod tests {
             io::ErrorKind::Unsupported,
             "unsupported layout",
         )))
-        .unwrap_err();
+        .err()
+        .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
     }
 }

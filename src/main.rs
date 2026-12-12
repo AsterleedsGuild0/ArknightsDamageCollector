@@ -501,15 +501,15 @@ impl Monitor {
                 .stream
                 .dispatch([Ok(Message::Waiting)], emit, append)?,
             Source::Local(game, decoder) => {
-                let message = match worker::sample(game, decoder) {
-                    Ok(message) => message,
+                let messages = match worker::sample(game, decoder) {
+                    Ok(messages) => messages,
                     Err(error) if error.kind() == io::ErrorKind::Unsupported => {
                         self.reject(pid, stage("sample_frame", error), reporter);
                         return Ok(());
                     }
                     Err(error) => return Err(stage("sample_frame", error)),
                 };
-                session.stream.dispatch([Ok(message)], emit, append)?
+                session.stream.dispatch(messages.map(Ok), emit, append)?
             }
             Source::Elevated(pipe) => {
                 let messages = std::iter::from_fn(|| {

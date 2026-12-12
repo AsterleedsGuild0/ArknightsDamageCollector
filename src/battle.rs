@@ -71,6 +71,8 @@ pub(crate) enum Snapshot {
     Waiting,
     State(Phase),
     Live(Frame),
+    /// Counters were valid, but the local view was lost during the later placement read.
+    Interrupted(Frame),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -176,10 +178,11 @@ impl Decoder {
             return Ok(Snapshot::Waiting);
         };
         let view = reader.phase(&battle)?;
-        let recheck_view = || -> io::Result<()> {
+        let same_tick = || {
             require(reader.phase(&battle)? == view, "garrison view changed")?;
-            reader.same_battle(&battle)
+            reader.same_tick(&battle)
         };
+        let recheck_view = || require(same_tick()?, "battle clock advanced");
         let (id, ended) = match &view {
             View::State(phase) => {
                 recheck_view()?;
@@ -224,14 +227,14 @@ impl Decoder {
             View::Local(_) => reader.counter_source(battle.identity.controller)?,
             _ => None,
         };
-        let recheck = || -> io::Result<()> {
+        let recheck = || {
             if matches!(view, View::Local(_)) {
                 require(
                     reader.counter_source(battle.identity.controller)? == source,
                     "counter source changed",
                 )?;
             }
-            recheck_view()
+            same_tick()
         };
         let table = source.filter(|s| s.rows != 0);
         let operators = match table {
@@ -240,7 +243,7 @@ impl Decoder {
             }
             _ => BTreeMap::new(),
         };
-        recheck()?;
+        require(recheck()?, "battle clock advanced")?;
         if ended && operators.is_empty() {
             // Carry the original quality, but a later correction spans the lost side.
             if matches!(view, View::Finished(_)) {
@@ -315,23 +318,25 @@ impl Decoder {
             estimated,
             counters,
         });
-        // A switch during optional placement invalidates that board, not counters
-        // already verified in the local view. Do not trust the following interval.
+        // The counters already passed a strict recheck. A later tick only makes the
+        // tiles stale; losing ownership also breaks the interval after this frame.
         let board = if let View::Local(local) = &view
             && !ended
             && !operators.is_empty()
+            && let Ok(Some(board)) = reader.board(&battle, local)
         {
-            let board = reader.board(&battle, local).ok().flatten();
-            if board.is_some() && recheck().is_err() {
-                self.interrupted = true;
-                None
-            } else {
-                board
+            match recheck() {
+                Ok(true) => Some(board),
+                Ok(false) => None,
+                Err(_) => {
+                    self.interrupted = true;
+                    None
+                }
             }
         } else {
             None
         };
-        Ok(Snapshot::Live(Frame {
+        let frame = Frame {
             round_marker: self.round,
             frame,
             game_seconds: time as f64 / SECOND as f64,
@@ -339,7 +344,12 @@ impl Decoder {
             estimated,
             operators,
             board,
-        }))
+        };
+        Ok(if self.interrupted {
+            Snapshot::Interrupted(frame)
+        } else {
+            Snapshot::Live(frame)
+        })
     }
 }
 
@@ -490,8 +500,9 @@ impl<M: Memory> Reader<'_, M> {
         Ok(operators)
     }
 
-    /// Rejects the frame if anything it was read from moved while it was read.
-    fn same_battle(&self, battle: &Battle) -> io::Result<()> {
+    /// Only a forward clock change can return `Ok(false)`; a rewind or a different
+    /// controller, state or side is a discontinuity even during optional placement.
+    fn same_tick(&self, battle: &Battle) -> io::Result<bool> {
         let Identity {
             controller,
             native,
@@ -509,10 +520,20 @@ impl<M: Memory> Reader<'_, M> {
                 && self.ptr(controller, LEVEL)? == level
                 && self.ptr(battle.class, STATIC_FIELDS)? == battle.statics
                 && word32(&self.bytes::<4>(controller, STATE)?) == battle.state
-                && word32(&self.bytes::<4>(controller, PLAYER_SIDE)?) == battle.side
-                && self.bytes::<12>(battle.statics, CLOCK)? == battle.tick,
+                && word32(&self.bytes::<4>(controller, PLAYER_SIDE)?) == battle.side,
             "battle changed while reading",
-        )
+        )?;
+        let tick = self.bytes::<12>(battle.statics, CLOCK)?;
+        if tick == battle.tick {
+            return Ok(true);
+        }
+        let time = word64(&tick[4..]) as i64;
+        require(
+            word32(&tick) >= battle.frame()
+                && (battle.time()..MAX_SECONDS * SECOND).contains(&time),
+            "invalid battle clock progression",
+        )?;
+        Ok(false)
     }
 
     /// The tiles this player's deployed operators stand on. Units of the other player, traps,
@@ -1871,20 +1892,38 @@ mod tests {
                     self.placing.set(true);
                 }
                 if address == CLOCK_AT && self.placing.get() {
-                    bytes[1] ^= 1;
+                    bytes[..4].copy_from_slice(&61u32.to_le_bytes());
                 }
                 Ok(())
             }
         }
-        let scene = Scene::new();
-        let mut decoder = Decoder::default();
-        assert!(live(&mut decoder, &scene).board.is_some());
-        let ticking = Ticking {
-            scene: &scene,
-            placing: Cell::new(false),
-        };
-        let frame = live(&mut decoder, &ticking);
-        assert_eq!((frame.board, frame.operators.len()), (None, 1));
+        for advance in [false, true] {
+            let mut scene = Scene::new();
+            let mut decoder = Decoder::default();
+            scene.u32(0x17_000 + LIST_HEAD + 8, 0);
+            live(&mut decoder, &scene);
+            scene.u32(0x17_000 + LIST_HEAD + 8, 2);
+            for (number, damage) in [(60, 100f32), (75, 110.), (90, 120.)] {
+                scene.clock(number, i64::from(number) * SECOND / 24);
+                scene.u32(VALUES + 4, damage.to_bits());
+                let ticking = advance && number == 60;
+                let frame = if ticking {
+                    live(
+                        &mut decoder,
+                        &Ticking {
+                            scene: &scene,
+                            placing: Cell::new(false),
+                        },
+                    )
+                } else {
+                    live(&mut decoder, &scene)
+                };
+                assert_eq!(frame.frame, number);
+                assert_eq!(frame.board.is_none(), ticking);
+                assert_eq!(frame.operators["char_example"].physical, f64::from(damage));
+                assert!(!frame.estimated);
+            }
+        }
     }
 
     #[test]
@@ -1905,15 +1944,57 @@ mod tests {
                 Ok(())
             }
         }
-        let switch = Switch {
-            scene: Scene::new(),
-            placing: Cell::new(false),
-        };
-        let mut decoder = Decoder::default();
-        let frame = live(&mut decoder, &switch);
-        assert!(frame.board.is_none());
-        assert_eq!(frame.operators["char_example"].physical, 15.5);
-        assert!(live(&mut decoder, &switch.scene).estimated);
+        for confirmed in [false, true] {
+            let mut switch = Switch {
+                scene: Scene::new(),
+                placing: Cell::new(false),
+            };
+            let mut decoder = Decoder::default();
+            switch.scene.clock(240, 10 * SECOND);
+            if confirmed {
+                switch.scene.u32(0x17_000 + LIST_HEAD + 8, 0);
+                live(&mut decoder, &switch.scene);
+                switch.scene.u32(0x17_000 + LIST_HEAD + 8, 2);
+            }
+            switch.scene.u32(VALUES + 4, 100f32.to_bits());
+            let first = decoder.sample(&switch, IMAGE);
+            switch.scene.clock(264, 11 * SECOND);
+            switch.scene.u32(VALUES + 4, 300f32.to_bits());
+            let resumed = decoder.sample(&switch.scene, IMAGE);
+            let messages = crate::worker::classify(first)
+                .unwrap()
+                .chain(crate::worker::classify(resumed).unwrap());
+            let mut events = Vec::new();
+            let mut rows = Vec::new();
+            let _ = crate::Stream::new(1)
+                .dispatch(
+                    messages.map(Ok),
+                    |e| {
+                        events.push((e.sequence, e.phase));
+                        Ok(())
+                    },
+                    |_, sequence, observation| {
+                        let frame = &observation.frame;
+                        rows.push((
+                            sequence,
+                            frame.operators["char_example"].physical,
+                            frame.estimated,
+                            frame.board.is_some(),
+                        ));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                events,
+                [
+                    (1, Phase::Capturing),
+                    (2, Phase::Uncertain),
+                    (3, Phase::Capturing)
+                ]
+            );
+            assert_eq!(rows, [(1, 100., !confirmed, false), (3, 300., true, true)]);
+        }
     }
 
     #[test]

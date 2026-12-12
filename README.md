@@ -68,7 +68,7 @@ In ordinary combat the local completion flag can end your battle before other pl
 | `schema_version` | `3`; v2 lacked `sequence` and `estimated`, v1 also lacked `healing` and `board` |
 | `source_layout` | Layout identifier used by the collector; not a portable process address |
 | `capture_id`, `stream_id` | ID of this capture session and of this client connection |
-| `sequence` | Increasing poll number within the stream, shared with overlay status events. Not every poll writes a snapshot |
+| `sequence` | Increasing observation number within the stream, shared with overlay status events. A view switch detected after reading counters gets its own number. Do not calculate rates across gaps. |
 | `estimated` | `true` if ownership of the cumulative counters is uncertain; applies to damage, healing and derived rates |
 | `round_marker`, `frame`, `game_seconds`, `ended` | Round grouping, game frame number, in-game time, end flag |
 | `counters_carried_forward` | `true` when settlement reuses the last valid counters from the same round. Keep these totals, but do not use them to calculate DPS or HPS, even as a baseline for a later correction. |
