@@ -169,7 +169,9 @@ pub struct Board {
     suspended: bool,
     /// After Loading, these totals stay historical until a fresh reading.
     retained: bool,
-    /// Preparation only closes or expires the group that was on screen when it began.
+    /// Capturing arrived on an empty board before Tail read the group's first row.
+    awaiting_group: bool,
+    /// Retention belongs to the group present (or already flushed) at preparation.
     preparation_started: Option<Instant>,
     /// Where the operators stood in the round's newest line.
     placement: Option<Placement>,
@@ -190,6 +192,7 @@ impl Board {
             phase: None,
             suspended: false,
             retained: false,
+            awaiting_group: false,
             preparation_started: None,
             placement: None,
         }
@@ -242,15 +245,19 @@ impl Board {
             self.display_round = entry.round_marker.max(self.display_round.saturating_add(1));
             self.round = Some(round);
             self.samples.clear();
-            // A new group's first row can precede its Capturing status.
-            // Keep live figures suspended until that status arrives, but
-            // never carry the previous group's retention or deadline over.
-            self.closed = false;
-            self.preparation_started = None;
-        } else if self.closed {
+            // A confirmed but unread group owns any queued preparation or close.
+            // Otherwise this row starts a different group, possibly before Capturing.
+            if !std::mem::take(&mut self.awaiting_group) {
+                self.closed = false;
+                self.preparation_started = None;
+                self.retained = false;
+            }
+        }
+        if self.closed || self.awaiting_group {
+            // Ignore late corrections, including while waiting for a distinct group.
             return;
         }
-        if new_group || !self.suspended {
+        if !self.suspended {
             self.retained = false;
         }
         let (mut damage, mut healing) = (Totals::new(), Totals::new());
@@ -316,6 +323,11 @@ impl Board {
                 "waitingGame" | "waitingBattle" | "starting" | "error"
             );
         } else if raw == CAPTURING {
+            // The recorder flushes before Capturing. Starting alone promises no row.
+            if self.is_empty() && !self.awaiting_group {
+                self.awaiting_group = true;
+                self.closed = false;
+            }
             self.suspended = false;
         }
     }
@@ -334,7 +346,9 @@ impl Board {
             return;
         }
         match phase {
-            Phase::Preparation if !self.is_empty() => self.preparation_started = Some(now),
+            Phase::Preparation if !self.is_empty() || self.awaiting_group => {
+                self.preparation_started = Some(now);
+            }
             Phase::Battle if self.preparation_started.is_some() => self.close(),
             _ => {}
         }
@@ -1185,6 +1199,92 @@ mod tests {
         for row_first in [false, true] {
             check_first_row(&[PREPARING], row_first);
         }
+    }
+
+    #[test]
+    fn queued_preparation_expires_the_first_unread_group_before_starting() {
+        let dir = scratch("queued-preparation");
+        let path = dir.join("1-7.jsonl");
+        fs::write(
+            &path,
+            format!("{}\n{}\n", line(1, 1.0, 100.0), line(1, 6.0, 600.0)),
+        )
+        .unwrap();
+        let mut tail = Tail::open(&path).unwrap();
+        let now = Instant::now();
+        let keep = Duration::from_secs(1);
+        let mut board = Board::new(Some(keep));
+
+        // One poll drains both statuses before opening the already flushed rows.
+        board.follow_status(CAPTURING, now);
+        board.follow_status(PREPARING, now);
+        tail.poll(&mut board).unwrap();
+        let state = live_snapshot(&board, "waitingBattle", None, 1, str::to_owned);
+        assert_eq!(
+            (state.group_state, state.round, state.total),
+            (Some("lastObserved"), Some(1), Some(600.0))
+        );
+        assert!(!board.expire(now + keep - Duration::from_millis(1)));
+        assert!(board.expire(now + keep));
+        board.follow_status(WAITING_COUNTERS, now + keep);
+        tail.poll(&mut board).unwrap();
+        let state = live_snapshot(
+            &board,
+            board.live_phase(WAITING_COUNTERS, true),
+            None,
+            2,
+            str::to_owned,
+        );
+        assert_eq!(state.phase, "waitingDamage");
+        assert_eq!(
+            (state.group_state, state.round, state.total),
+            (None, None, None)
+        );
+        drop(tail);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn starting_before_the_first_read_closes_only_the_confirmed_group() {
+        let now = Instant::now();
+        let mut board = Board::new(None);
+        for status in [CAPTURING, PREPARING, WAITING_COUNTERS] {
+            board.follow_status(status, now);
+        }
+        observe(&mut board, &line(1, 6.0, 600.0));
+        assert!(board.is_empty());
+        observe(&mut board, &line(2, 1.0, 9.0));
+        board.follow_status(CAPTURING, now);
+        assert_eq!((board.round_marker(), board.total_damage()), (Some(2), 9.0));
+    }
+
+    #[test]
+    fn late_correction_cannot_claim_the_next_unread_groups_deadline() {
+        let now = Instant::now();
+        let mut board = Board::new(Some(Duration::ZERO));
+        board.follow_status(CAPTURING, now);
+        observe(&mut board, &line(1, 6.0, 600.0));
+        board.follow_status(PREPARING, now);
+        assert!(board.expire(now));
+        board.follow_status(CAPTURING, now);
+        board.follow_status(PREPARING, now);
+        observe(&mut board, &line(1, 6.0, 601.0));
+        assert!(board.is_empty());
+        observe(&mut board, &line(2, 1.0, 9.0));
+        assert_eq!(board.total_damage(), 9.0);
+        assert!(board.expire(now));
+    }
+
+    #[test]
+    fn preparation_without_a_capture_cannot_claim_the_next_first_row() {
+        let now = Instant::now();
+        let mut board = Board::new(Some(Duration::ZERO));
+        board.follow_status(WAITING_COUNTERS, now);
+        board.follow_status(PREPARING, now);
+        observe(&mut board, &line(1, 1.0, 9.0));
+        assert!(!board.expire(now));
+        board.follow_status(CAPTURING, now);
+        assert_eq!((board.round_marker(), board.total_damage()), (Some(1), 9.0));
     }
 
     #[test]
