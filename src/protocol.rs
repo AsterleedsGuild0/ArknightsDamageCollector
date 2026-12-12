@@ -1,0 +1,53 @@
+//! Ordered status events from the collector to its overlay. Both transports use the
+//! same per-stream sequence: an event and a snapshot from one poll have the same key.
+use serde::{Deserialize, Serialize};
+
+pub const SCHEMA_VERSION: u32 = 3;
+/// Game time, not wall time: tolerate accelerated play but not long unobserved intervals.
+pub const MAX_SAMPLE_GAP_SECONDS: f64 = 3.0;
+pub const EVENT_PREFIX: &str = "adc-state ";
+pub const OVERLAY_ENV: &str = "ARKNIGHTS_DAMAGE_OVERLAY_EVENTS";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Phase {
+    Preparing,
+    Starting,
+    Capturing,
+    Settling,
+    Spectating,
+    Uncertain,
+    Paused,
+    Waiting,
+    Restarting,
+    Loading,
+    Rechecking,
+}
+
+impl Phase {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Preparing => "Preparing for the next battle.",
+            Self::Starting => "Battle starting; waiting for operator counters.",
+            Self::Capturing => "Recording your battle.",
+            Self::Settling => "Your battle has ended; waiting for settlement.",
+            Self::Spectating => "Spectating; keeping your last totals.",
+            Self::Uncertain => "Cannot identify your battle area; waiting for a local view.",
+            Self::Paused => "Battle paused.",
+            Self::Waiting => "Waiting for the next phase.",
+            Self::Restarting => "Restarting the battle.",
+            Self::Loading => "Waiting for a battle with operator counters.",
+            Self::Rechecking => "No validated frame at this tick; nothing was written.",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Event {
+    pub stream_id: u64,
+    pub sequence: u64,
+    /// Nonzero for a local frame, including its initial empty table and settlement.
+    /// Zero for a phase without a frame, including PRELOAD and BEGIN.
+    pub round_marker: u64,
+    pub phase: Phase,
+    pub estimated: bool,
+}

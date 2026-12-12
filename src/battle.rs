@@ -1,6 +1,10 @@
-use serde::{Deserialize, Serialize};
+mod garrison;
+
+use crate::protocol::{MAX_SAMPLE_GAP_SECONDS, Phase};
+use garrison::{Engagement, Local, View};
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::io::{self, ErrorKind};
+use std::time::{Duration, Instant};
 
 use crate::record::{Board, Frame, OperatorDamage, UnitTile};
 
@@ -11,8 +15,7 @@ const ADDRESS_LIMIT: u64 = 0x7fff_ffff_ffff;
 const CLASS_PARENT: u64 = 88;
 const STATIC_FIELDS: u64 = 184;
 const NATIVE: u64 = 16;
-/// `BattleController.<playerSide>k__BackingField`: 1 while a garrison protocol battle runs, 0
-/// during preparation and events. The clock restarts for both, so it is what tells them apart.
+/// The logger selects a map side, not necessarily the local player's.
 const PLAYER_SIDE: u64 = 24;
 const LOGGER: u64 = 224;
 const LEVEL: u64 = 352;
@@ -66,34 +69,93 @@ pub(crate) struct Image {
 
 pub(crate) enum Snapshot {
     Waiting,
-    Live(Frame, Phase),
-}
-
-/// Garrison protocol alternates battles with preparation, which includes events between them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum Phase {
-    Preparation,
-    Battle,
+    State(Phase),
+    Live(Frame),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Identity {
     controller: u64,
     native: u64,
-    logger: u64,
-    stats: u64,
     level: u64,
     mode: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CounterSource {
+    logger: u64,
+    stats: u64,
+    rows: u64,
+}
+
+struct Tracking {
+    id: Engagement,
+    identity: Identity,
+    side: u32,
+    source: Option<CounterSource>,
+    frame: u32,
+    time: i64,
+    sampled: Instant,
+    ended: bool,
+    estimated: bool,
+    counters: BTreeMap<String, OperatorDamage>,
+}
+
+impl Tracking {
+    // A list can be cleared in place. Growth elsewhere can mask a reset of one
+    // counter or even the replacement of a row without a change in table size.
+    fn continues(&self, operators: &BTreeMap<String, OperatorDamage>) -> bool {
+        self.counters.iter().all(|(key, old)| {
+            operators.get(key).is_some_and(|new| {
+                new.physical >= old.physical
+                    && new.arts >= old.arts
+                    && new.true_damage >= old.true_damage
+                    && new.elemental >= old.elemental
+                    && new.healing >= old.healing
+            })
+        })
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Decoder {
-    last: Option<(Identity, u32, i64)>,
+    tracking: Option<Tracking>,
     round: u64,
+    interrupted: bool,
 }
 
 impl Decoder {
     pub(crate) fn sample<M: Memory>(&mut self, memory: &M, image: Image) -> io::Result<Snapshot> {
+        let result = self.read(memory, image);
+        if result.is_err() {
+            self.interrupted = true;
+        }
+        result
+    }
+
+    /// SETTLE/END may arrive after the battle clock has already been reset. Close
+    /// only the existing group, at its last observed tick, without reading a new table.
+    fn settle(&mut self, battle: &Battle, id: Option<Engagement>) -> Snapshot {
+        let Some(last) = self
+            .tracking
+            .as_mut()
+            .filter(|last| last.identity == battle.identity && id.is_none_or(|id| id == last.id))
+        else {
+            return Snapshot::State(Phase::Settling);
+        };
+        last.ended = true;
+        Snapshot::Live(Frame {
+            round_marker: self.round,
+            frame: last.frame,
+            game_seconds: last.time as f64 / SECOND as f64,
+            ended: true,
+            estimated: last.estimated,
+            operators: BTreeMap::new(),
+            board: None,
+        })
+    }
+
+    fn read<M: Memory>(&mut self, memory: &M, image: Image) -> io::Result<Snapshot> {
         require(
             pointer(image.base)
                 && image.size >= ROOT_RVA + 8
@@ -102,50 +164,167 @@ impl Decoder {
         )?;
         let reader = Reader(memory);
         let Some(battle) = reader.battle(image.base + ROOT_RVA)? else {
-            self.last = None;
+            self.tracking = None;
             return Ok(Snapshot::Waiting);
         };
-        let operators = reader.operators(&battle)?;
-        // The counters stand once nothing they were read from has moved.
-        reader.same_battle(&battle)?;
-        // Units stand on the map only during a battle; preparation has none to place. Their
-        // places are an extra: a board that cannot be read, or that the game moved on from
-        // while it was read, leaves the damage frame without one rather than losing the frame.
-        let board = if battle.side == 1 {
-            reader
-                .board(&battle)
-                .ok()
-                .flatten()
-                .filter(|_| reader.same_battle(&battle).is_ok())
-        } else {
-            None
+        let view = reader.phase(&battle)?;
+        let recheck_view = || -> io::Result<()> {
+            require(reader.phase(&battle)? == view, "garrison view changed")?;
+            reader.same_battle(&battle)
         };
-        let (identity, frame, time) = (battle.identity, battle.frame(), battle.time());
-        if self.last.is_none_or(|(previous, last_frame, last_time)| {
-            identity != previous || frame < last_frame || time < last_time
-        }) {
+        let (id, ended) = match &view {
+            View::State(phase) => {
+                recheck_view()?;
+                match phase {
+                    Phase::Settling => return Ok(self.settle(&battle, None)),
+                    Phase::Paused => {}
+                    Phase::Spectating | Phase::Uncertain | Phase::Waiting => {
+                        self.interrupted = true
+                    }
+                    _ => self.tracking = None,
+                }
+                return Ok(Snapshot::State(*phase));
+            }
+            View::Finished(id) => (*id, true),
+            View::Local(local) => (local.id, local.ended),
+        };
+        let frame = battle.frame();
+        let time = battle.time();
+        let previous = self.tracking.as_ref().filter(|last| {
+            last.id == id
+                && last.identity == battle.identity
+                && (last.side == battle.side || matches!(view, View::Finished(_)))
+                && frame >= last.frame
+                && time >= last.time
+        });
+        // Completion cannot seed a group from a stale table, nor reopen a finished one.
+        if ended && previous.is_none() {
+            recheck_view()?;
+            return Ok(self.settle(&battle, Some(id)));
+        }
+        if !ended && previous.is_some_and(|last| last.ended) {
+            recheck_view()?;
+            return Ok(Snapshot::State(Phase::Settling));
+        }
+
+        // A vanished side at END is evidence for carry-forward only. Do not follow
+        // a logger which may already be filtering for a different player.
+        let source = match view {
+            View::Local(_) => reader.counter_source(battle.identity.controller)?,
+            _ => None,
+        };
+        let recheck = || -> io::Result<()> {
+            if matches!(view, View::Local(_)) {
+                require(
+                    reader.counter_source(battle.identity.controller)? == source,
+                    "counter source changed",
+                )?;
+            }
+            recheck_view()
+        };
+        let table = source.filter(|s| s.rows != 0);
+        let operators = match table {
+            Some(s) if !ended || previous.is_some_and(|last| last.source == Some(s)) => {
+                reader.operators(s.rows)?
+            }
+            _ => BTreeMap::new(),
+        };
+        recheck()?;
+        if ended && operators.is_empty() {
+            let last = self
+                .tracking
+                .as_mut()
+                .expect("settlement requires a known battle");
+            last.ended = true;
+            return Ok(Snapshot::Live(Frame {
+                round_marker: self.round,
+                frame,
+                game_seconds: time as f64 / SECOND as f64,
+                ended: true,
+                estimated: last.estimated,
+                operators,
+                board: None,
+            }));
+        }
+        if table.is_none() && previous.is_some() {
+            self.interrupted = true;
+            return Ok(Snapshot::Waiting);
+        }
+
+        let previous = previous.filter(|last| {
+            ended || (last.source.is_none_or(|s| Some(s) == table) && last.continues(&operators))
+        });
+        let continuing = previous.is_some();
+        if !continuing {
             self.round = self
                 .round
                 .checked_add(1)
                 .ok_or_else(|| invalid("round marker overflow"))?;
         }
-        self.last = Some((identity, frame, time));
-        let phase = if battle.side == 1 {
-            Phase::Battle
+
+        // Only an observed empty local table proves a clean baseline. A missing
+        // pointer is not an empty table. Sampling is best effort, not an event log.
+        let sampled = Instant::now();
+        let estimated = table.is_none()
+            || (!operators.is_empty()
+                && previous.is_none_or(|last| {
+                    last.estimated
+                        || self.interrupted
+                        || time - last.time > (MAX_SAMPLE_GAP_SECONDS * SECOND as f64) as i64
+                        || sampled.duration_since(last.sampled) > Duration::from_secs(2)
+                }));
+        self.interrupted = false;
+        // The frame moves to the recorder. Reuse the decoder's keys between polls.
+        let mut counters = BTreeMap::new();
+        if !ended {
+            if continuing && let Some(last) = self.tracking.take() {
+                counters = last.counters;
+            }
+            for (key, value) in &operators {
+                if let Some(old) = counters.get_mut(key) {
+                    old.clone_from(value);
+                } else {
+                    counters.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        self.tracking = Some(Tracking {
+            id,
+            identity: battle.identity,
+            side: battle.side,
+            source: table,
+            frame,
+            time,
+            sampled,
+            ended,
+            estimated,
+            counters,
+        });
+        // A switch during optional placement invalidates that board, not counters
+        // already verified in the local view. Do not trust the following interval.
+        let board = if let View::Local(local) = &view
+            && !ended
+            && !operators.is_empty()
+        {
+            let board = reader.board(&battle, local).ok().flatten();
+            if board.is_some() && recheck().is_err() {
+                self.interrupted = true;
+                None
+            } else {
+                board
+            }
         } else {
-            Phase::Preparation
+            None
         };
-        Ok(Snapshot::Live(
-            Frame {
-                round_marker: self.round,
-                frame,
-                game_seconds: time as f64 / SECOND as f64,
-                ended: battle.state == 3,
-                operators,
-                board,
-            },
-            phase,
-        ))
+        Ok(Snapshot::Live(Frame {
+            round_marker: self.round,
+            frame,
+            game_seconds: time as f64 / SECOND as f64,
+            ended,
+            estimated,
+            operators,
+            board,
+        }))
     }
 }
 
@@ -155,7 +334,6 @@ struct Battle {
     parent: u64,
     singleton: u64,
     identity: Identity,
-    rows: u64,
     statics: u64,
     tick: [u8; 12],
     state: u32,
@@ -213,28 +391,10 @@ impl<M: Memory> Reader<'_, M> {
             return Ok(None);
         }
         let native = self.ptr(controller, NATIVE)?;
-        let logger = self.ptr(controller, LOGGER)?;
-        require(native == 0 || pointer(native), "invalid native controller")?;
-        if logger != 0 {
-            self.object(logger, "BattleLogger", "Torappu.Battle")?;
-            require(
-                self.ptr(logger, OWNER)? == controller,
-                "battle logger has a different owner",
-            )?;
-        }
-        if native == 0 || logger == 0 {
+        if native == 0 {
             return Ok(None);
         }
-        let stats = self.ptr(logger, STATS)?;
-        if stats == 0 {
-            return Ok(None);
-        }
-        self.object(stats, "BattleStats", "")?;
-        let rows = self.ptr(stats, ROWS)?;
-        if rows == 0 {
-            return Ok(None);
-        }
-        self.object(rows, "ListDict`2", "Torappu")?;
+        require(pointer(native), "invalid native controller")?;
         let level = self.ptr(controller, LEVEL)?;
         require(level == 0 || pointer(level), "invalid level pointer")?;
         let statics = self.ptr(class, STATIC_FIELDS)?;
@@ -247,12 +407,9 @@ impl<M: Memory> Reader<'_, M> {
             identity: Identity {
                 controller,
                 native,
-                logger,
-                stats,
                 level,
                 mode,
             },
-            rows,
             statics,
             tick: self.bytes(statics, CLOCK)?,
             state: word32(&self.bytes::<4>(controller, STATE)?),
@@ -260,15 +417,38 @@ impl<M: Memory> Reader<'_, M> {
         };
         require(
             battle.state <= 3
-                && battle.side <= 1
+                && battle.side <= 4
                 && (0..MAX_SECONDS * SECOND).contains(&battle.time()),
             "invalid battle clock, state or side",
         )?;
         Ok(Some(battle))
     }
 
-    fn operators(&self, battle: &Battle) -> io::Result<BTreeMap<String, OperatorDamage>> {
-        let list = self.list(battle.rows, MAX_ROWS)?;
+    fn counter_source(&self, controller: u64) -> io::Result<Option<CounterSource>> {
+        let logger = self.ptr(controller, LOGGER)?;
+        if logger == 0 {
+            return Ok(None);
+        }
+        self.object(logger, "BattleLogger", "Torappu.Battle")?;
+        require(
+            self.ptr(logger, OWNER)? == controller,
+            "battle logger has a different owner",
+        )?;
+        let stats = self.ptr(logger, STATS)?;
+        if stats == 0 {
+            return Ok(None);
+        }
+        self.object(stats, "BattleStats", "")?;
+        Ok(Some(CounterSource {
+            logger,
+            stats,
+            rows: self.ptr(stats, ROWS)?,
+        }))
+    }
+
+    fn operators(&self, rows: u64) -> io::Result<BTreeMap<String, OperatorDamage>> {
+        self.object(rows, "ListDict`2", "Torappu")?;
+        let list = self.list(rows, MAX_ROWS)?;
         let mut entries = [0; MAX_ROWS * ROW_SIZE];
         let entries = &mut entries[..list.count * ROW_SIZE];
         if !entries.is_empty() {
@@ -291,7 +471,7 @@ impl<M: Memory> Reader<'_, M> {
             self.read(list.items, ARRAY_DATA, current)?;
             require(current == entries, "operator rows changed while reading")?;
         }
-        self.same_list(battle.rows, &list)?;
+        self.same_list(rows, &list)?;
         Ok(operators)
     }
 
@@ -300,8 +480,6 @@ impl<M: Memory> Reader<'_, M> {
         let Identity {
             controller,
             native,
-            logger,
-            stats,
             level,
             mode,
         } = battle.identity;
@@ -313,11 +491,7 @@ impl<M: Memory> Reader<'_, M> {
                 && self.ptr(controller, 0)? == battle.class
                 && self.ptr(controller, GAME_MODE)? == mode
                 && self.ptr(controller, NATIVE)? == native
-                && self.ptr(controller, LOGGER)? == logger
-                && self.ptr(logger, OWNER)? == controller
-                && self.ptr(logger, STATS)? == stats
                 && self.ptr(controller, LEVEL)? == level
-                && self.ptr(stats, ROWS)? == battle.rows
                 && self.ptr(battle.class, STATIC_FIELDS)? == battle.statics
                 && word32(&self.bytes::<4>(controller, STATE)?) == battle.state
                 && word32(&self.bytes::<4>(controller, PLAYER_SIDE)?) == battle.side
@@ -329,7 +503,7 @@ impl<M: Memory> Reader<'_, M> {
     /// The tiles this player's deployed operators stand on. Units of the other player, traps,
     /// and operators not standing on a tile of the map are left out; `None` before the level
     /// is named.
-    fn board(&self, battle: &Battle) -> io::Result<Option<Board>> {
+    fn board(&self, battle: &Battle, local: &Local) -> io::Result<Option<Board>> {
         let controller = battle.identity.controller;
         let level = self.ptr(controller, LEVEL_ID)?;
         if level == 0 {
@@ -376,20 +550,13 @@ impl<M: Memory> Reader<'_, M> {
         let mut slots = vec![0; (8 * count) as usize];
         self.read(items, ARRAY_DATA, &mut slots)?;
         let mut units = Vec::new();
-        for slot in slots.chunks_exact(8) {
-            let unit = word64(slot);
-            require(pointer(unit), "invalid unit")?;
-            if !self.class_matches(self.ptr(unit, 0)?, "Character", "Torappu.Battle")?
-                || word32(&self.bytes::<4>(unit, UNIT_SIDE)?) != battle.side
-            {
-                continue;
-            }
+        self.local_units(local, battle.side, &slots, |unit| {
             let Some(key) = self.operator_key(self.ptr(unit, UNIT_ID)?)? else {
-                continue;
+                return Ok(());
             };
             let tile = self.ptr(unit, ROOT_TILE)?;
             if tile == 0 {
-                continue;
+                return Ok(());
             }
             self.object(tile, "Tile", "Torappu.Battle")?;
             let data = self.ptr(tile, TILE_DATA)?;
@@ -415,7 +582,11 @@ impl<M: Memory> Reader<'_, M> {
                     height,
                 });
             }
-        }
+            require(
+                self.ptr(unit, ROOT_TILE)? == tile && self.ptr(tile, TILE_DATA)? == data,
+                "tile changed",
+            )
+        })?;
         let mut again = vec![0; slots.len()];
         self.read(items, ARRAY_DATA, &mut again)?;
         require(
@@ -539,7 +710,7 @@ impl<M: Memory> Reader<'_, M> {
         require(pointer(class), "invalid managed class")?;
         let names = self.bytes::<16>(class, 16)?;
         for (address, expected) in [(word64(&names), name), (word64(&names[8..]), namespace)] {
-            let mut text = [0; 32];
+            let mut text = [0; 64];
             let text = &mut text[..expected.len() + 1];
             self.read(address, 0, text)?;
             if !text.starts_with(expected.as_bytes()) || text[expected.len()] != 0 {
@@ -622,6 +793,15 @@ mod tests {
     const ITEMS: u64 = 0x5d_000;
     const LOCAL: u64 = 0x61_000;
     const OTHER: u64 = 0x62_000;
+    const MACHINE: u64 = 0x76_000;
+    const ACTIVE: u64 = 0x77_000;
+    const CENTER: u64 = 0x78_000;
+    const OBSERVER: u64 = 0x79_000;
+    const AREAS: u64 = 0x7b_000;
+    const AREA: u64 = 0x7c_000 + ARRAY_DATA + 4;
+    const FINISHED: u64 = 0x80_000 + 0x14;
+    const CARD: u64 = 0x84_000;
+    const SEAT: u32 = 3;
 
     #[derive(Default)]
     struct Scene {
@@ -688,10 +868,109 @@ mod tests {
                 s.u32(VALUES + 4 * i as u64, value.to_bits());
             }
             s.clock(60, 2 * SECOND + SECOND / 2);
-            s.u32(CTRL + STATE, 1);
-            s.u32(CTRL + PLAYER_SIDE, 1);
+            s.u32(CTRL + STATE, 2);
+            s.garrison();
             s.board();
             s
+        }
+
+        fn dictionary(&mut self, dict: u64, array: u64, key: u32, value: u64) {
+            self.put(dict + 0x18, &[0; 24]);
+            self.u64(dict + 0x18, array);
+            self.u32(dict + 0x20, 1);
+            self.u64(array + ARRAY_LENGTH, 1);
+            self.put(array + ARRAY_DATA, &[0; 24]);
+            self.u32(array + ARRAY_DATA + 8, key);
+            self.u64(array + ARRAY_DATA + 16, value);
+        }
+
+        fn garrison(&mut self) {
+            let auto = "Torappu.Battle.AutoChess";
+            let data = "Torappu.Battle.DataCenter";
+            for (object, name, ns) in [
+                (0x70_000, "SingletonHost", ""),
+                (0x71_000, "Dictionary`2", "System.Collections.Generic"),
+                (0x72_000, "Entry[]", ""),
+                (0x73_000, "AutoChessGameManager", auto),
+                (0x74_000, "AutoChessGameStatus", auto),
+                (0x75_000, "AutoChessGameStateModel", ""),
+                (MACHINE, "AutoChessGameStateMachine", ""),
+                (ACTIVE, "AutoChessGameState", ""),
+                (CENTER, "AutoChessDataCenter", data),
+                (OBSERVER, "AutoChessObModel", auto),
+                (0x7a_000, "AutoChessMapAreaManager", auto),
+                (AREAS, "ListDict`2", "Torappu"),
+                (0x7d_000, "AutoChessBattleStatusDataModel", auto),
+                (0x7e_000, "Dictionary`2", "System.Collections.Generic"),
+                (0x7f_000, "Entry[]", ""),
+                (0x80_000, "SelfBattleRoundStatus", ""),
+                (0x81_000, "AutoChessDataIndexer", data),
+                (0x82_000, "ListDict`2", "Torappu"),
+                (CARD, "ChessInst", auto),
+                (0x85_000, "ChessInst", auto),
+            ] {
+                let class = object + 0x20_000;
+                self.class(class, name, ns);
+                self.u64(object, class);
+            }
+            for (at, value) in [
+                (CTRL + 0x2e8, 0x70_000),
+                (0x70_010, 0x71_000),
+                (0x73_038, 0x74_000),
+                (0x74_010, 0x75_000),
+                (0x75_018, MACHINE),
+                (MACHINE + 0x60, ACTIVE),
+                (0x73_040, CENTER),
+                (CENTER + 0x118, OBSERVER),
+                (0x73_070, 0x7a_000),
+                (0x7a_068, AREAS),
+                (CENTER + 0xf0, 0x7d_000),
+                (0x7d_020, 0x7e_000),
+                (CENTER + 0x128, 0x81_000),
+                (0x81_0c0, 0x82_000),
+            ] {
+                self.u64(at, value);
+            }
+            self.dictionary(0x71_000, 0x72_000, 0, 0x73_000);
+            self.dictionary(0x7e_000, 0x7f_000, SEAT, 0x80_000);
+            self.put(FINISHED, &[0]);
+            self.put(ACTIVE + 0x10, &[0]);
+            self.u32(CENTER + 0x38, SEAT);
+            self.u32(CENTER + 0x3c, 11);
+            self.u32(OBSERVER + 0x18, SEAT);
+            self.u32(OBSERVER + 0x1c, SEAT);
+            self.u32(OBSERVER + 0x20, 0);
+            self.u32(OBSERVER + 0x24, SEAT);
+            self.list(AREAS, 0x7c_000, 1);
+            self.u32(AREA - 4, SEAT);
+            self.list(0x82_000, 0x83_000, 2);
+            for (i, chess, seat, unit) in [(0, CARD, SEAT, LOCAL), (1, 0x85_000, 2, OTHER)] {
+                let row = 0x83_000 + ARRAY_DATA + 16 * i;
+                let uid = 40 + i as u32;
+                self.u64(row, u64::from(uid));
+                self.u64(row + 8, chess);
+                self.u32(chess + 0x30, seat);
+                self.u32(chess + 0x40, 1);
+                self.u32(chess + 0x44, uid);
+                self.u64(chess + 0x50, unit);
+                self.u32(unit + 0x548, uid);
+            }
+            // A seat number need not equal its assigned side.
+            self.combat(4, 25, 1);
+        }
+
+        fn phase(&mut self, state: u32, sub: u32) {
+            self.u32(MACHINE + 0x5c, state);
+            self.u32(ACTIVE + 0x14, state);
+            self.u32(ACTIVE + 0x18, sub);
+        }
+
+        fn combat(&mut self, state: u32, area: u32, side: u32) {
+            self.phase(state, 3);
+            self.u32(AREA, area);
+            self.u32(CTRL + PLAYER_SIDE, side);
+            self.u32(CARD + 0x40, side);
+            self.u32(LOCAL + UNIT_SIDE, side);
         }
 
         /// A 2×3 map whose cells hold tile indices 0 to 5, and three units: a trap, this
@@ -751,8 +1030,10 @@ mod tests {
             }
             self.u32(0x57_400 + HEIGHT_TYPE, 1);
             self.u32(CHARS + UNIT_COUNT, 3);
-            self.u32(LOCAL + UNIT_SIDE, 1);
-            self.u32(OTHER + UNIT_SIDE, 2);
+            // Even a teammate with the same side, operator and tile is not our unit.
+            self.u32(OTHER + UNIT_SIDE, 1);
+            self.u64(OTHER + UNIT_ID, 0x1a_000);
+            self.u64(OTHER + ROOT_TILE, 0x66_000);
         }
 
         fn put(&mut self, address: u64, bytes: &[u8]) {
@@ -808,15 +1089,11 @@ mod tests {
         }
     }
 
-    fn sample(decoder: &mut Decoder, memory: &impl Memory) -> (Frame, Phase) {
-        match decoder.sample(memory, IMAGE).unwrap() {
-            Snapshot::Live(frame, phase) => (frame, phase),
-            Snapshot::Waiting => panic!("expected live battle"),
-        }
-    }
-
     fn live(decoder: &mut Decoder, memory: &impl Memory) -> Frame {
-        sample(decoder, memory).0
+        let Snapshot::Live(frame) = decoder.sample(memory, IMAGE).unwrap() else {
+            panic!("expected a verified local frame");
+        };
+        frame
     }
 
     #[test]
@@ -866,7 +1143,7 @@ mod tests {
         assert!(terminal.ended);
         assert_eq!(terminal.round_marker, initial.round_marker);
         assert_eq!(terminal.operators, initial.operators);
-        scene.u32(CTRL + STATE, 1);
+        scene.u32(CTRL + STATE, 2);
         scene.clock(62, 2 * SECOND);
         assert_eq!(
             live(&mut decoder, &scene).round_marker,
@@ -895,19 +1172,491 @@ mod tests {
     }
 
     #[test]
-    fn tells_battle_from_preparation_by_player_side() {
+    fn ignores_stale_rows_in_events_preparation_and_battle_transitions() {
         let mut scene = Scene::new();
         let mut decoder = Decoder::default();
-        let (battle, phase) = sample(&mut decoder, &scene);
-        assert_eq!(phase, Phase::Battle);
+        let first = live(&mut decoder, &scene);
+        // A table may still contain the previous battle's rows. Do not even decode it.
+        scene.u32(VALUES + 4, f32::NAN.to_bits());
+        for (states, expected) in [
+            (&[0, 1][..], Phase::Loading),
+            (&[2, 3], Phase::Preparing),
+            (&[7, 8], Phase::Settling),
+            (&[100, 101], Phase::Waiting),
+            (&[102, 103, 104], Phase::Restarting),
+        ] {
+            for &state in states {
+                scene.phase(state, 3);
+                assert!(
+                    matches!(decoder.sample(&scene, IMAGE), Ok(Snapshot::State(p)) if p == expected)
+                );
+            }
+        }
+        scene.combat(5, 30, 2);
+        for sub in [0, 1, 2] {
+            scene.phase(5, sub);
+            assert!(matches!(
+                decoder.sample(&scene, IMAGE),
+                Ok(Snapshot::State(Phase::Starting))
+            ));
+        }
+        scene.phase(5, 4);
+        assert!(matches!(
+            decoder.sample(&scene, IMAGE),
+            Ok(Snapshot::State(Phase::Settling))
+        ));
+        scene.u32(VALUES + 4, 33.0f32.to_bits());
+        scene.combat(5, 30, 2);
+        let joint = live(&mut decoder, &scene);
+        assert_eq!(joint.round_marker, first.round_marker + 1);
+        assert_eq!(joint.operators["char_example"].physical, 33.0);
+    }
+
+    #[test]
+    fn a_new_type_or_hud_round_splits_even_when_the_clock_does_not_restart() {
+        let mut scene = Scene::new();
+        let mut decoder = Decoder::default();
+        let normal = live(&mut decoder, &scene);
+        scene.phase(9, 0);
+        assert!(matches!(
+            decoder.sample(&scene, IMAGE),
+            Ok(Snapshot::State(Phase::Paused))
+        ));
+        scene.combat(4, 25, 1);
+        assert_eq!(live(&mut decoder, &scene).round_marker, normal.round_marker);
+        scene.combat(5, 29, 1);
+        assert_eq!(
+            live(&mut decoder, &scene).round_marker,
+            normal.round_marker + 1
+        );
+        scene.combat(6, 34, 4);
+        assert_eq!(
+            live(&mut decoder, &scene).round_marker,
+            normal.round_marker + 2
+        );
+        scene.u32(CENTER + 0x3c, 12);
+        assert_eq!(
+            live(&mut decoder, &scene).round_marker,
+            normal.round_marker + 3
+        );
+    }
+
+    #[test]
+    fn accepts_all_mapped_sides_and_places_only_verified_local_cards() {
+        for (kind, area, side) in [
+            (4, 25, 1),
+            (4, 26, 2),
+            (4, 27, 3),
+            (4, 28, 4),
+            (5, 29, 1),
+            (5, 30, 2),
+            (6, 31, 1),
+            (6, 32, 2),
+            (6, 33, 3),
+            (6, 34, 4),
+        ] {
+            let mut scene = Scene::new();
+            scene.combat(kind, area, side);
+            let frame = live(&mut Decoder::default(), &scene);
+            assert_eq!(frame.board.unwrap().units.len(), 1);
+            assert_eq!(frame.operators["char_example"].healing, 1234.0);
+        }
+    }
+
+    #[test]
+    fn spectating_never_reads_counters_and_resuming_with_mixed_rows_is_estimated() {
+        let mut scene = Scene::new();
+        let mut decoder = Decoder::default();
+        scene.u32(0x17_000 + LIST_HEAD + 8, 0);
+        assert!(live(&mut decoder, &scene).operators.is_empty());
+        scene.u32(0x17_000 + LIST_HEAD + 8, 2);
+        let first = live(&mut decoder, &scene);
+        assert!(!first.estimated);
+        scene.u32(OBSERVER + 0x1c, 2);
+        scene.u32(VALUES + 4, f32::NAN.to_bits());
+        assert!(matches!(
+            decoder.sample(&scene, IMAGE),
+            Ok(Snapshot::State(Phase::Spectating))
+        ));
+        scene.u32(OBSERVER + 0x1c, SEAT);
+        scene.u32(VALUES + 4, 999.0f32.to_bits());
+        let resumed = live(&mut decoder, &scene);
+        assert_eq!(resumed.round_marker, first.round_marker);
+        assert!(resumed.estimated);
+        assert_eq!(resumed.operators["char_example"].physical, 999.0);
+        assert_eq!(resumed.board.unwrap().units.len(), 1);
+        scene.combat(5, 30, 2);
+        scene.u32(OBSERVER + 0x1c, 2);
+        scene.u32(AREAS + LIST_HEAD + 8, 0);
+        assert!(matches!(
+            decoder.sample(&scene, IMAGE),
+            Ok(Snapshot::State(Phase::Spectating))
+        ));
+        scene.u32(CENTER + 0x3c, 12);
+        scene.u32(OBSERVER + 0x1c, SEAT);
+        scene.u32(AREAS + LIST_HEAD + 8, 1);
+        scene.combat(4, 27, 3);
+        scene.u32(VALUES + 4, 5.0f32.to_bits());
+        let next = live(&mut decoder, &scene);
+        assert_eq!(next.round_marker, first.round_marker + 1);
+        assert_eq!(next.operators["char_example"].physical, 5.0);
+    }
+
+    #[test]
+    fn rising_team_totals_cannot_hide_a_reset_or_a_replaced_operator() {
+        let mut scene = Scene::new();
+        let mut decoder = Decoder::default();
+        let count = 0x17_000 + LIST_HEAD + 8;
+        scene.u32(count, 0);
+        let baseline = live(&mut decoder, &scene);
+        scene.u32(count, 2);
+        let second = 0x89_000 + ARRAY_DATA;
+        scene.u64(ENTRIES + 24, 0x87_000);
+        scene.u64(0x87_000, 0x24_000);
+        scene.u64(0x87_000 + DAMAGE, 0x88_000);
+        scene.u64(0x88_000, 0x25_000);
+        scene.list(0x88_000, 0x89_000, 6);
+        scene.put(second, &[0; 24]);
+        scene.u32(0x1b_000 + 16, 6);
+        for (index, unit) in "char_b".encode_utf16().enumerate() {
+            scene.put(0x1b_000 + 20 + 2 * index as u64, &unit.to_le_bytes());
+        }
+        scene.u32(VALUES + 4, 100f32.to_bits());
+        scene.u32(second + 4, 1f32.to_bits());
+        let first = live(&mut decoder, &scene);
+        assert_eq!(first.round_marker, baseline.round_marker);
+        assert!(!first.estimated);
+
+        scene.clock(90, 3 * SECOND);
+        scene.u32(VALUES + 4, 10f32.to_bits());
+        scene.u32(second + 4, 110f32.to_bits());
+        let reset = live(&mut decoder, &scene);
+        assert_eq!(reset.round_marker, first.round_marker + 1);
+        assert!(reset.estimated);
+        assert_eq!(reset.operators["char_b"].physical, 110.0);
+
+        scene.u32(VALUES + 16, 10f32.to_bits());
+        scene.u32(second + 16, 1500f32.to_bits());
+        let healing = live(&mut decoder, &scene);
+        assert_eq!(healing.round_marker, reset.round_marker + 1);
+        scene.put(0x1b_000 + 30, &u16::from(b'c').to_le_bytes());
+        let replaced = live(&mut decoder, &scene);
+        assert_eq!(replaced.round_marker, healing.round_marker + 1);
+        assert!(replaced.operators.contains_key("char_c"));
+
+        scene.put(FINISHED, &[1]);
+        scene.u32(second + 4, 5f32.to_bits());
+        let correction = live(&mut decoder, &scene);
+        assert!(correction.ended);
+        assert_eq!(correction.round_marker, replaced.round_marker);
+        assert_eq!(correction.operators["char_c"].physical, 5.0);
+    }
+
+    #[test]
+    fn mid_battle_attach_gaps_and_a_reused_table_need_a_clean_baseline() {
+        let mut scene = Scene::new();
+        let mut decoder = Decoder::default();
+        let joined = live(&mut decoder, &scene);
+        assert!(joined.estimated);
+        assert!(live(&mut Decoder::default(), &scene).estimated);
+        scene.u32(0x17_000 + LIST_HEAD + 8, 0);
+        let reset = live(&mut decoder, &scene);
+        assert_eq!(reset.round_marker, joined.round_marker + 1);
+        assert!(reset.operators.is_empty() && !reset.estimated);
+        scene.u32(0x17_000 + LIST_HEAD + 8, 2);
+        let clean = live(&mut decoder, &scene);
+        assert_eq!(clean.round_marker, reset.round_marker);
+        assert!(!clean.estimated);
+        scene.clock(202, 7 * SECOND);
+        let gap = live(&mut decoder, &scene);
+        assert!(gap.estimated);
+        assert_eq!(gap.round_marker, clean.round_marker);
+        scene.u32(VALUES + 4, 1.0f32.to_bits());
+        let lower = live(&mut decoder, &scene);
+        assert_eq!(lower.round_marker, gap.round_marker + 1);
+        assert!(lower.estimated);
+        scene.phase(104, 0);
+        assert!(matches!(
+            decoder.sample(&scene, IMAGE),
+            Ok(Snapshot::State(Phase::Restarting))
+        ));
+        scene.combat(4, 25, 1);
+        let restarted = live(&mut decoder, &scene);
+        assert_eq!(restarted.round_marker, lower.round_marker + 1);
+        assert!(restarted.estimated);
+    }
+
+    #[test]
+    fn missing_rows_are_not_a_clean_baseline_and_failed_reads_break_continuity() {
+        let mut scene = Scene::new();
+        let mut decoder = Decoder::default();
+        scene.u64(0x16_000 + ROWS, 0);
+        let missing = live(&mut decoder, &scene);
+        assert!(missing.operators.is_empty() && missing.estimated);
+        scene.u64(0x16_000 + ROWS, 0x17_000);
+        assert!(live(&mut decoder, &scene).estimated);
+        scene.u32(0x17_000 + LIST_HEAD + 8, 0);
+        let clean = live(&mut decoder, &scene);
+        assert!(!clean.estimated);
+        scene.u32(0x17_000 + LIST_HEAD + 8, 2);
+        scene.u32(VALUES + 4, f32::NAN.to_bits());
+        assert_eq!(
+            decoder.sample(&scene, IMAGE).err().unwrap().kind(),
+            ErrorKind::InvalidData
+        );
+        scene.u32(VALUES + 4, 8.0f32.to_bits());
+        let resumed = live(&mut decoder, &scene);
+        assert!(resumed.estimated);
+        assert_eq!(resumed.round_marker, clean.round_marker);
+    }
+
+    #[test]
+    fn local_help_and_boss_settle_on_their_own_state_and_can_correct_a_lost_side() {
+        for (kind, area, side) in [(5, 30, 2), (6, 34, 4)] {
+            let mut scene = Scene::new();
+            let mut decoder = Decoder::default();
+            let mut history = crate::record::RoundHistory::default();
+            scene.put(FINISHED, &[1]); // The ordinary round has already finished.
+            scene.combat(kind, area, side);
+            scene.phase(kind, 2);
+            assert!(matches!(
+                decoder.sample(&scene, IMAGE),
+                Ok(Snapshot::State(Phase::Starting))
+            ));
+            scene.phase(kind, 3);
+            let first = live(&mut decoder, &scene);
+            assert!(!first.ended);
+            let marker = first.round_marker;
+            history.observe(first).unwrap();
+            scene.put(ACTIVE + 0x10, &[1]);
+            scene.u32(CTRL + PLAYER_SIDE, 0);
+            scene.u32(VALUES + 4, f32::NAN.to_bits());
+            let end = history.observe(live(&mut decoder, &scene)).unwrap();
+            assert!(end.frame.ended && end.counters_carried_forward && end.frame.board.is_none());
+            assert_eq!(end.frame.round_marker, marker);
+            assert_eq!(end.frame.operators["char_example"].physical, 15.5);
+            scene.phase(kind, 4);
+            scene.u32(CTRL + PLAYER_SIDE, side);
+            scene.u32(VALUES + 4, 21.0f32.to_bits());
+            let final_row = history.observe(live(&mut decoder, &scene)).unwrap();
+            assert!(!final_row.counters_carried_forward);
+            assert_eq!(final_row.frame.round_marker, marker);
+            assert_eq!(final_row.frame.operators["char_example"].physical, 21.0);
+            assert!(matches!(
+                Decoder::default().sample(&scene, IMAGE),
+                Ok(Snapshot::State(Phase::Settling))
+            ));
+        }
+    }
+
+    #[test]
+    fn explicit_settlement_after_clock_teardown_closes_only_the_known_group() {
+        for (state, sub) in [(4, 4), (7, 3), (8, 3)] {
+            let mut scene = Scene::new();
+            let mut decoder = Decoder::default();
+            let mut history = crate::record::RoundHistory::default();
+            let first = live(&mut decoder, &scene);
+            history.observe(first.clone()).unwrap();
+            scene.phase(state, sub);
+            scene.clock(0, 0);
+            scene.u32(VALUES + 4, f32::NAN.to_bits());
+            let saved = history.observe(live(&mut decoder, &scene)).unwrap();
+            assert!(saved.frame.ended && saved.counters_carried_forward);
+            assert_eq!(saved.frame.operators, first.operators);
+            assert_eq!(saved.frame.game_seconds, first.game_seconds);
+            assert_eq!(saved.frame.round_marker, first.round_marker);
+            assert_eq!(saved.frame.estimated, first.estimated);
+            assert!(saved.frame.board.is_none());
+            assert!(history.observe(live(&mut decoder, &scene)).is_none());
+            assert!(matches!(
+                Decoder::default().sample(&scene, IMAGE),
+                Ok(Snapshot::State(Phase::Settling))
+            ));
+            scene.u64(CTRL + NATIVE, 0x40_000);
+            assert!(matches!(
+                decoder.sample(&scene, IMAGE),
+                Ok(Snapshot::State(Phase::Settling))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_known_end_can_lose_the_entire_logger_and_still_recover() {
+        for (at, original) in [(CTRL + LOGGER, LOG), (LOG + STATS, 0x16_000)] {
+            let mut scene = Scene::new();
+            let mut decoder = Decoder::default();
+            let mut history = crate::record::RoundHistory::default();
+            let first = live(&mut decoder, &scene);
+            history.observe(first).unwrap();
+            scene.u64(at, 0);
+            scene.put(FINISHED, &[1]);
+            let end = history.observe(live(&mut decoder, &scene)).unwrap();
+            assert!(end.counters_carried_forward && end.frame.estimated);
+            scene.u64(at, original);
+            scene.u32(VALUES + 4, 12.0f32.to_bits());
+            let corrected = history.observe(live(&mut decoder, &scene)).unwrap();
+            assert_eq!(corrected.frame.operators["char_example"].physical, 12.0);
+            assert!(!corrected.counters_carried_forward);
+        }
+    }
+
+    #[test]
+    fn missing_counters_cannot_hide_a_switch_to_another_player() {
+        for (at, original) in [
+            (CTRL + LOGGER, LOG),
+            (LOG + STATS, 0x16_000),
+            (0x16_000 + ROWS, 0x17_000),
+        ] {
+            let mut scene = Scene::new();
+            let mut decoder = Decoder::default();
+            let first = live(&mut decoder, &scene);
+            scene.u64(at, 0);
+            scene.u32(OBSERVER + 0x1c, 2);
+            assert!(matches!(
+                decoder.sample(&scene, IMAGE),
+                Ok(Snapshot::State(Phase::Spectating))
+            ));
+            scene.u64(at, original);
+            scene.u32(OBSERVER + 0x1c, SEAT);
+            scene.u32(VALUES + 4, 999.0f32.to_bits());
+            let resumed = live(&mut decoder, &scene);
+            assert!(resumed.estimated);
+            assert_eq!(resumed.round_marker, first.round_marker);
+            scene.u32(CENTER + 0x3c, 12);
+            scene.u32(VALUES + 4, 3.0f32.to_bits());
+            let next = live(&mut decoder, &scene);
+            assert_eq!(next.round_marker, first.round_marker + 1);
+            assert_eq!(next.operators["char_example"].physical, 3.0);
+        }
+    }
+
+    #[test]
+    fn a_missing_table_preserves_the_round_through_settlement_and_correction() {
+        let mut scene = Scene::new();
+        let mut decoder = Decoder::default();
+        let mut history = crate::record::RoundHistory::default();
+        let first = live(&mut decoder, &scene);
+        let marker = first.round_marker;
+        history.observe(first).unwrap();
+        scene.u64(0x16_000 + ROWS, 0);
+        assert!(matches!(
+            decoder.sample(&scene, IMAGE),
+            Ok(Snapshot::Waiting)
+        ));
+        scene.put(FINISHED, &[1]);
+        let end = history.observe(live(&mut decoder, &scene)).unwrap();
+        assert!(end.frame.ended && end.counters_carried_forward);
+        assert_eq!(end.frame.round_marker, marker);
+        assert_eq!(end.frame.operators["char_example"].physical, 15.5);
+        scene.u64(0x16_000 + ROWS, 0x17_000);
+        scene.u32(VALUES + 4, 28.0f32.to_bits());
+        let corrected = history.observe(live(&mut decoder, &scene)).unwrap();
+        assert!(!corrected.counters_carried_forward);
+        assert_eq!(corrected.frame.round_marker, marker);
+        assert_eq!(corrected.frame.operators["char_example"].physical, 28.0);
+    }
+
+    #[test]
+    fn rejects_elimination_missing_participation_and_ambiguous_side() {
+        for (at, value, expected) in [
+            (OBSERVER + 0x20, 2, Phase::Spectating),
+            (OBSERVER + 0x24, 2, Phase::Uncertain),
+            (AREA - 4, 2, Phase::Uncertain),
+            (0x7f_000 + ARRAY_DATA + 8, 2, Phase::Uncertain),
+            (CTRL + PLAYER_SIDE, 2, Phase::Uncertain),
+            (CTRL + PLAYER_SIDE, 0, Phase::Uncertain),
+        ] {
+            let mut scene = Scene::new();
+            scene.u32(at, value);
+            scene.u32(VALUES + 4, f32::NAN.to_bits());
+            assert!(matches!(
+                Decoder::default().sample(&scene, IMAGE),
+                Ok(Snapshot::State(phase)) if phase == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn joint_defense_requires_exclusive_ownership_of_the_logged_side() {
+        let mut scene = Scene::new();
+        scene.combat(5, 30, 2);
+        scene.list(AREAS, 0x7c_000, 2);
+        scene.u32(AREA + 4, 1);
+        scene.u32(AREA + 8, 30);
+        scene.u32(VALUES + 4, f32::NAN.to_bits());
+        assert!(matches!(
+            Decoder::default().sample(&scene, IMAGE),
+            Ok(Snapshot::State(Phase::Uncertain))
+        ));
+        scene.u32(AREA + 8, 29);
+        scene.u32(VALUES + 4, 10.0f32.to_bits());
+        assert_eq!(
+            live(&mut Decoder::default(), &scene).operators["char_example"].physical,
+            10.0
+        );
+    }
+
+    #[test]
+    fn ends_only_the_known_local_battle_and_preserves_settlement_corrections() {
+        let mut scene = Scene::new();
+        let mut decoder = Decoder::default();
+        let mut history = crate::record::RoundHistory::default();
+        let first = live(&mut decoder, &scene);
+        let marker = first.round_marker;
+        history.observe(first).unwrap();
+        scene.put(FINISHED, &[1]);
+        scene.u32(0x17_000 + LIST_HEAD + 8, 0);
+        let end = live(&mut decoder, &scene);
+        assert!(end.ended && end.board.is_none());
+        let saved = history.observe(end).unwrap();
+        assert!(saved.counters_carried_forward);
+        assert_eq!(saved.frame.operators["char_example"].physical, 15.5);
+        scene.phase(4, 4);
+        scene.u32(0x17_000 + LIST_HEAD + 8, 2);
+        scene.u32(VALUES + 4, 22.0f32.to_bits());
+        let corrected = history.observe(live(&mut decoder, &scene)).unwrap();
+        assert_eq!(corrected.frame.round_marker, marker);
+        assert_eq!(corrected.frame.operators["char_example"].physical, 22.0);
+        assert!(!corrected.counters_carried_forward);
         scene.u32(CTRL + PLAYER_SIDE, 0);
-        scene.clock(3, SECOND / 10);
-        let (preparation, phase) = sample(&mut decoder, &scene);
-        assert_eq!(phase, Phase::Preparation);
-        assert_eq!(preparation.round_marker, battle.round_marker + 1);
-        scene.u32(CTRL + PLAYER_SIDE, 2);
+        scene.u32(VALUES + 4, f32::NAN.to_bits());
+        assert!(history.observe(live(&mut decoder, &scene)).is_none());
+        scene.u32(CTRL + PLAYER_SIDE, 1);
+        scene.u32(CENTER + 0x3c, 12);
+        assert!(matches!(
+            decoder.sample(&scene, IMAGE),
+            Ok(Snapshot::State(Phase::Settling))
+        ));
+    }
+
+    #[test]
+    fn invalid_garrison_objects_indices_and_states_are_not_preparation() {
+        for (at, value) in [
+            (CTRL + PLAYER_SIDE, 5),
+            (CTRL + PLAYER_SIDE, u32::MAX),
+            (MACHINE + 0x5c, 42),
+            (ACTIVE + 0x18, 5),
+            (ACTIVE + 0x10, 2),
+            (ACTIVE + 0x14, 5),
+            (OBSERVER + 0x18, 2),
+            (CENTER + 0x38, 0),
+            (OBSERVER + 0x1c, 0),
+            (AREA, 34),
+            (0x71_020, 97),
+            (0x7e_020, 17),
+            (AREAS + LIST_HEAD + 8, 17),
+        ] {
+            let mut scene = Scene::new();
+            scene.u32(at, value);
+            assert!(
+                matches!(Decoder::default().sample(&scene, IMAGE), Err(e) if e.kind()==ErrorKind::InvalidData),
+                "{at:x}"
+            );
+        }
+        let mut scene = Scene::new();
+        scene.u64(OBSERVER, 0x65_000);
         assert!(
-            matches!(decoder.sample(&scene, IMAGE), Err(error) if error.kind() == ErrorKind::InvalidData && error.to_string().contains("side"))
+            matches!(Decoder::default().sample(&scene, IMAGE), Err(e) if e.kind()==ErrorKind::InvalidData)
         );
     }
 
@@ -933,9 +1682,15 @@ mod tests {
         scene.u32(CHARS + UNIT_COUNT, 1);
         assert_eq!(live(&mut decoder, &scene).board.unwrap().units, []);
         scene.u32(CHARS + UNIT_COUNT, 3);
-        scene.u32(CTRL + PLAYER_SIDE, 0);
-        scene.clock(3, SECOND / 10);
-        assert_eq!(live(&mut decoder, &scene).board, None);
+        scene.u32(LOCAL + 0x548, 41);
+        assert!(live(&mut decoder, &scene).board.unwrap().units.is_empty());
+        scene.u32(LOCAL + 0x548, 40);
+        scene.u32(CARD + 0x30, 2);
+        assert!(live(&mut decoder, &scene).board.unwrap().units.is_empty());
+        scene.u64(CENTER + 0x128, 0);
+        let sample = live(&mut decoder, &scene);
+        assert!(sample.board.is_none());
+        assert_eq!(sample.operators.len(), 1);
     }
 
     #[test]
@@ -999,6 +1754,35 @@ mod tests {
     }
 
     #[test]
+    fn switching_view_during_placement_keeps_only_the_already_validated_counters() {
+        struct Switch {
+            scene: Scene,
+            placing: Cell<bool>,
+        }
+        impl Memory for Switch {
+            fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
+                self.scene.read(address, bytes)?;
+                if address == ITEMS + ARRAY_DATA {
+                    self.placing.set(true);
+                }
+                if address == OBSERVER + 0x18 && self.placing.get() {
+                    bytes[4] = 2;
+                }
+                Ok(())
+            }
+        }
+        let switch = Switch {
+            scene: Scene::new(),
+            placing: Cell::new(false),
+        };
+        let mut decoder = Decoder::default();
+        let frame = live(&mut decoder, &switch);
+        assert!(frame.board.is_none());
+        assert_eq!(frame.operators["char_example"].physical, 15.5);
+        assert!(live(&mut decoder, &switch.scene).estimated);
+    }
+
+    #[test]
     fn rejects_duplicates_wrong_owner_and_bad_damage() {
         let mut scene = Scene::new();
         let mut decoder = Decoder::default();
@@ -1035,7 +1819,11 @@ mod tests {
                     self.after_damage.set(true);
                 }
                 if address == self.change && self.after_damage.get() {
-                    bytes[1] ^= 1;
+                    if address == OBSERVER + 0x18 {
+                        bytes[4] = 2;
+                    } else {
+                        bytes[0] ^= 1;
+                    }
                 }
                 Ok(())
             }
@@ -1046,8 +1834,17 @@ mod tests {
         for change in [
             CLOCK_AT,
             CTRL + LOGGER,
+            LOG + STATS,
+            0x16_000 + ROWS,
             CTRL + GAME_MODE,
             CTRL + PLAYER_SIDE,
+            CENTER + 0x3c,
+            MACHINE + 0x60,
+            ACTIVE + 0x10,
+            ACTIVE + 0x18,
+            OBSERVER + 0x18,
+            AREA - 4,
+            FINISHED,
         ] {
             let racing = Racing {
                 scene: &scene,
@@ -1055,8 +1852,9 @@ mod tests {
                 after_damage: Cell::new(false),
             };
             assert!(
-                matches!(decoder.sample(&racing, IMAGE), Err(error) if error.kind() == ErrorKind::InvalidData && error.to_string().contains("battle changed"))
+                matches!(decoder.sample(&racing, IMAGE), Err(error) if error.kind() == ErrorKind::InvalidData)
             );
+            assert!(live(&mut decoder, &scene).estimated);
             assert_eq!(live(&mut decoder, &scene).round_marker, initial);
         }
     }

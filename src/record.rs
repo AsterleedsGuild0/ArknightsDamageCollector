@@ -24,6 +24,8 @@ pub(crate) struct Frame {
     pub frame: u32,
     pub game_seconds: f64,
     pub ended: bool,
+    /// The current view is local, but the cumulative table may include another view.
+    pub estimated: bool,
     pub operators: BTreeMap<String, OperatorDamage>,
     /// Where this player's operators stand; only during battles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,17 +60,29 @@ pub(crate) struct Observation {
 #[derive(Default)]
 pub(crate) struct RoundHistory {
     last: Option<Observation>,
+    resumed: bool,
 }
 
 impl RoundHistory {
+    /// A fresh snapshot restores an expired overlay even if the clock stood still.
+    pub fn resume(&mut self) {
+        self.resumed = true;
+    }
+
     pub fn observe(&mut self, mut frame: Frame) -> Option<&Observation> {
         let counters_carried_forward = frame.operators.is_empty();
+        let resumed = std::mem::take(&mut self.resumed) && !frame.ended;
         let previous = self
             .last
             .as_ref()
             .filter(|last| last.frame.round_marker == frame.round_marker);
         if let Some(last) = previous {
-            if last.frame.ended && (!frame.ended || counters_carried_forward) {
+            // The clock can keep running after local completion while other players finish.
+            if last.frame.ended
+                && (!frame.ended
+                    || counters_carried_forward
+                    || (!last.counters_carried_forward && last.frame.operators == frame.operators))
+            {
                 return None;
             }
             if counters_carried_forward {
@@ -76,8 +90,12 @@ impl RoundHistory {
                     return None;
                 }
                 frame.operators.clone_from(&last.frame.operators);
+                frame.estimated = last.frame.estimated;
             }
-            if last.frame == frame && last.counters_carried_forward == counters_carried_forward {
+            if !resumed
+                && last.frame == frame
+                && last.counters_carried_forward == counters_carried_forward
+            {
                 return None;
             }
         } else if counters_carried_forward {
@@ -96,6 +114,7 @@ struct Entry<'a> {
     source_layout: &'static str,
     capture_id: &'a str,
     stream_id: u64,
+    sequence: u64,
     counters_carried_forward: bool,
     #[serde(flatten)]
     frame: &'a Frame,
@@ -122,7 +141,12 @@ impl Recorder {
         })
     }
 
-    pub fn append(&mut self, stream_id: u64, observation: &Observation) -> io::Result<()> {
+    pub fn append(
+        &mut self,
+        stream_id: u64,
+        sequence: u64,
+        observation: &Observation,
+    ) -> io::Result<()> {
         let sink = match &mut self.file {
             Some(sink) => sink,
             slot @ None => {
@@ -144,10 +168,11 @@ impl Recorder {
         serde_json::to_writer(
             &mut *sink,
             &Entry {
-                schema_version: 2,
+                schema_version: crate::protocol::SCHEMA_VERSION,
                 source_layout: LAYOUT,
                 capture_id: &self.id,
                 stream_id,
+                sequence,
                 counters_carried_forward: observation.counters_carried_forward,
                 frame: &observation.frame,
             },
@@ -167,6 +192,7 @@ mod tests {
             frame: 57,
             game_seconds: 2.5,
             ended: false,
+            estimated: false,
             operators: [(
                 "char_test".into(),
                 OperatorDamage {
@@ -219,6 +245,24 @@ mod tests {
     }
 
     #[test]
+    fn resume_republishes_a_frozen_clock_once_and_carry_preserves_quality() {
+        let mut history = RoundHistory::default();
+        let mut current = frame(1, 11.0);
+        current.estimated = true;
+        history.observe(current.clone()).unwrap();
+        history.resume();
+        assert_eq!(history.observe(current.clone()).unwrap().frame, current);
+        assert!(history.observe(current.clone()).is_none());
+        current.ended = true;
+        current.estimated = false;
+        current.operators.clear();
+        let end = history.observe(current.clone()).unwrap();
+        assert!(end.counters_carried_forward && end.frame.estimated);
+        history.resume();
+        assert!(history.observe(current).is_none());
+    }
+
+    #[test]
     fn a_real_settlement_correction_survives_and_no_damage_crosses_rounds() {
         let mut history = RoundHistory::default();
         history.observe(frame(2, 10.0));
@@ -230,6 +274,9 @@ mod tests {
         );
 
         let mut corrected = final_frame;
+        corrected.frame += 30;
+        corrected.game_seconds += 1.0;
+        assert!(history.observe(corrected.clone()).is_none());
         corrected.operators.get_mut("char_test").unwrap().healing = 28.0;
         assert_eq!(
             history.observe(corrected.clone()).map(|item| &item.frame),
@@ -263,16 +310,18 @@ mod tests {
         let mut last = first.clone();
         last.ended = true;
         let mut history = RoundHistory::default();
-        recorder.append(8, history.observe(first.clone()).unwrap())?;
+        recorder.append(8, 3, history.observe(first.clone()).unwrap())?;
         let mut ended_without_counters = last.clone();
         ended_without_counters.operators.clear();
-        recorder.append(8, history.observe(ended_without_counters).unwrap())?;
+        recorder.append(8, 7, history.observe(ended_without_counters).unwrap())?;
         let text = fs::read_to_string(&recorder.path)?;
         assert!(text.ends_with('\n'));
         let mut lines = text.lines();
-        for (expected, carried) in [(first, false), (last, true)] {
+        for (expected, carried, sequence) in [(first, false, 3), (last, true, 7)] {
             let value: serde_json::Value = serde_json::from_str(lines.next().unwrap())?;
-            assert_eq!(value["schema_version"], 2);
+            assert_eq!(value["schema_version"], crate::protocol::SCHEMA_VERSION);
+            assert_eq!(value["sequence"], sequence);
+            assert_eq!(value["estimated"], false);
             assert_eq!(value["operators"]["char_test"]["healing"], 17.25);
             assert_eq!(value["board"]["units"][0]["row"], 30);
             assert_eq!(value["stream_id"], 8);

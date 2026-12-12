@@ -1,0 +1,299 @@
+//! Nonblocking stderr framing, independent of Win32. Only complete wire records affect the
+//! board. Human diagnostics share the pipe but never need to understand a battle phase.
+use crate::{
+    capture::Board,
+    protocol::{EVENT_PREFIX, Event},
+    text,
+};
+use std::{
+    borrow::Cow,
+    io::{self, Read},
+    time::Instant,
+};
+
+enum Line {
+    State(Event),
+    Other(String),
+}
+
+#[derive(Default)]
+pub struct Output {
+    pending: Vec<u8>,
+    latest: Option<Line>,
+    /// Last stream *on the pipe*, not the file: its disconnect notice can trail a newer file row.
+    stream: Option<u64>,
+}
+
+impl Output {
+    /// Read at most the bytes reported available by the pipe; keep an unfinished line for later.
+    pub fn read(
+        &mut self,
+        input: &mut impl Read,
+        available: usize,
+        board: &mut Board,
+        now: Instant,
+    ) -> io::Result<usize> {
+        let start = self.pending.len();
+        self.pending.resize(start + available, 0);
+        let read = input.read(&mut self.pending[start..]);
+        self.pending
+            .truncate(start + read.as_ref().copied().unwrap_or(0));
+        let read = read?;
+        if let Some(end) = self.pending[start..]
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+        {
+            let end = start + end;
+            for raw in self.pending[..end].split(|&byte| byte == b'\n') {
+                Self::line(raw, true, &mut self.latest, &mut self.stream, board, now);
+            }
+            self.pending.drain(..=end);
+        }
+        Ok(read)
+    }
+
+    fn line(
+        raw: &[u8],
+        complete: bool,
+        latest: &mut Option<Line>,
+        stream: &mut Option<u64>,
+        board: &mut Board,
+        now: Instant,
+    ) {
+        let decoded = String::from_utf8_lossy(raw);
+        let line = decoded.trim();
+        // The recorder announces its JSONL path just after the first lifecycle event. That
+        // one-time progress line is not a new status; the capture phase need not repeat.
+        if line.is_empty()
+            || line
+                .strip_prefix("Recording to ")
+                .is_some_and(|path| path.ends_with(".jsonl"))
+        {
+            return;
+        }
+        // Even with malformed JSON or a broken delimiter the reserved marker is never UI text.
+        if let Some(json) = line.strip_prefix(EVENT_PREFIX) {
+            if complete
+                && let Ok(event) = serde_json::from_str::<Event>(json)
+                && event.sequence != 0
+            {
+                board.follow(event, now);
+                *stream = Some(event.stream_id);
+                *latest = Some(Line::State(event));
+            }
+        } else if !line.starts_with(EVENT_PREFIX.trim_end()) {
+            if text::disconnected_notice(line).is_some()
+                && let Some(id) = *stream
+            {
+                board.disconnect(id, now);
+            }
+            *latest = Some(Line::Other(line.to_owned()));
+        }
+    }
+
+    pub fn finish(&mut self, board: &mut Board, now: Instant) {
+        // A final human error need not have been newline-terminated.
+        Self::line(
+            &self.pending,
+            false,
+            &mut self.latest,
+            &mut self.stream,
+            board,
+            now,
+        );
+        self.pending.clear();
+        if let Some(id) = self.stream {
+            board.disconnect(id, now);
+        }
+    }
+
+    /// Translate at draw time so changing language doesn't require another collector message.
+    pub fn message(&self, board: &Board) -> Cow<'_, str> {
+        let current = board.latest_event();
+        let event = match self.latest.as_ref() {
+            // A new stream can already be in the file when the previous one's last notice
+            // reaches the pipe. An unrelated diagnostic, on the other hand, is never silenced.
+            Some(Line::Other(line))
+                if text::disconnected_notice(line).is_some()
+                    && current.is_some_and(|e| self.stream.is_none_or(|old| e.stream_id > old)) =>
+            {
+                current
+            }
+            Some(Line::Other(line)) => {
+                return text::qualify(text::collector_line(line), board.estimated());
+            }
+            Some(Line::State(event)) => current.or(Some(*event)),
+            None => current,
+        };
+        match event {
+            Some(event) => text::qualify(
+                text::phase(event.phase),
+                event.estimated || board.estimated(),
+            ),
+            None => text::starting_collector().into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        capture::fixture::{event, observe},
+        protocol::Phase,
+    };
+
+    fn wire(event: Event) -> String {
+        format!(
+            "{EVENT_PREFIX}{}\r\n",
+            serde_json::to_string(&event).unwrap()
+        )
+    }
+
+    fn feed(output: &mut Output, board: &mut Board, mut bytes: &[u8], now: Instant) {
+        let len = bytes.len();
+        output.read(&mut bytes, len, board, now).unwrap();
+    }
+
+    #[test]
+    fn every_completed_transition_in_a_batch_reaches_the_board_and_partial_lines_wait() {
+        let now = Instant::now();
+        let mut output = Output::default();
+        let mut board = Board::new(None);
+        observe(&mut board, event(1, 1, Phase::Capturing), 1.0, 42.0, now);
+        let preparing = event(2, 0, Phase::Preparing);
+        let starting = wire(event(3, 2, Phase::Starting));
+        let spectating = event(4, 0, Phase::Spectating);
+        let (first, rest) = starting.split_at(starting.len() / 2);
+        feed(
+            &mut output,
+            &mut board,
+            format!("{}{first}", wire(preparing)).as_bytes(),
+            now,
+        );
+        assert_eq!(board.rows()[0].damage, 42.0);
+        assert!(board.placement().is_none());
+        assert_eq!(output.message(&board), text::phase(Phase::Preparing));
+        // If only the latest line were processed, the old round would incorrectly survive.
+        feed(
+            &mut output,
+            &mut board,
+            format!("{rest}{}disk", wire(spectating)).as_bytes(),
+            now,
+        );
+        assert!(board.is_empty());
+        assert_eq!(board.latest_event(), Some(spectating));
+        assert_eq!(output.message(&board), text::phase(Phase::Spectating));
+        feed(&mut output, &mut board, b" full\n", now);
+        assert_eq!(output.message(&board), "disk full");
+        feed(
+            &mut output,
+            &mut board,
+            format!("{EVENT_PREFIX}{{invalid}}\n{EVENT_PREFIX}\r\n").as_bytes(),
+            now,
+        );
+        assert_eq!(output.message(&board), "disk full");
+        assert_eq!(board.latest_event(), Some(spectating));
+    }
+
+    #[test]
+    fn retained_estimates_and_current_estimated_frames_are_labelled_in_status() {
+        let now = Instant::now();
+        let mut output = Output::default();
+        let mut board = Board::new(None);
+        let estimated = Event {
+            estimated: true,
+            ..event(1, 1, Phase::Capturing)
+        };
+        feed(&mut output, &mut board, wire(estimated).as_bytes(), now);
+        assert_eq!(
+            output.message(&board),
+            text::qualify(text::phase(Phase::Capturing), true)
+        );
+        observe(&mut board, estimated, 3.0, 23.0, now);
+        feed(
+            &mut output,
+            &mut board,
+            wire(event(2, 0, Phase::Spectating)).as_bytes(),
+            now,
+        );
+        assert_eq!(
+            output.message(&board),
+            text::qualify(text::phase(Phase::Spectating), true)
+        );
+        // Trusted data can beat its status line to the board.
+        observe(&mut board, event(3, 2, Phase::Capturing), 1.0, 14.0, now);
+        assert_eq!(output.message(&board), text::phase(Phase::Capturing));
+    }
+
+    #[test]
+    fn disconnect_notices_fence_only_their_worker_not_progress_or_the_next_stream() {
+        let now = Instant::now();
+        for notice in [
+            "Waiting for the official Windows client.",
+            "Multiple game clients detected; not selecting one.",
+            "Client or data layout unsupported; waiting for a different process.",
+            "Waiting for the authorized read-only worker.",
+        ] {
+            for next_file_first in [false, true] {
+                let mut output = Output::default();
+                let mut board = Board::new(None);
+                let first = event(1, 8, Phase::Capturing);
+                let next = Event {
+                    stream_id: 2,
+                    ..event(1, 1, Phase::Capturing)
+                };
+                feed(&mut output, &mut board, wire(first).as_bytes(), now);
+                observe(&mut board, first, 1.0, 30.0, now);
+                feed(&mut output, &mut board, b"Recording to file.jsonl\n", now);
+                assert_eq!(output.message(&board), text::phase(Phase::Capturing));
+                assert!(board.placement().is_some());
+                if next_file_first {
+                    observe(&mut board, next, 1.0, 3.0, now);
+                }
+                feed(
+                    &mut output,
+                    &mut board,
+                    format!("{notice}\n").as_bytes(),
+                    now,
+                );
+                if !next_file_first {
+                    assert!(board.placement().is_none());
+                    observe(&mut board, event(2, 8, Phase::Capturing), 2.0, 42.0, now);
+                    assert_eq!(board.rows()[0].damage, 42.0);
+                    assert!(board.placement().is_none());
+                    assert_eq!(output.message(&board), text::collector_line(notice));
+                    observe(&mut board, next, 1.0, 3.0, now);
+                }
+                assert_eq!(output.message(&board), text::phase(Phase::Capturing));
+                assert_eq!(board.rows()[0].damage, 3.0);
+                assert!(board.placement().is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn eof_preserves_an_unterminated_human_error_but_never_shows_wire_fragments() {
+        let now = Instant::now();
+        for last in ["disk full", ""] {
+            let mut output = Output::default();
+            let mut board = Board::new(None);
+            let active = event(1, 1, Phase::Capturing);
+            feed(&mut output, &mut board, wire(active).as_bytes(), now);
+            observe(&mut board, active, 1.0, 22.0, now);
+            let partial = if last.is_empty() {
+                format!("{EVENT_PREFIX}{{\"stream_id\":")
+            } else {
+                last.to_owned()
+            };
+            feed(&mut output, &mut board, partial.as_bytes(), now);
+            output.finish(&mut board, now);
+            assert!(board.placement().is_none());
+            if last.is_empty() {
+                assert!(!output.message(&board).contains(EVENT_PREFIX));
+            } else {
+                assert_eq!(output.message(&board), last);
+            }
+        }
+    }
+}

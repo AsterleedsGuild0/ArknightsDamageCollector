@@ -18,7 +18,9 @@ ShellRoot {
     property var game: null
     property var operators: []
     property real seconds: 0
-    property int round: -1
+    property string group: ""
+    property double sequence: 0
+    property bool estimated: false
     property var samples: []
     readonly property string captureDir: Quickshell.env("ADC_CAPTURE_DIR") ?? ""
     readonly property string gameTitle: "明日方舟"
@@ -84,7 +86,15 @@ ShellRoot {
     function onFrame(line) {
         let f;
         try { f = JSON.parse(line); } catch (err) { return; }
-        if (f.round_marker !== round) { round = f.round_marker; samples = []; }
+        if (f.schema_version !== 3) return;
+        const nextGroup = `${f.capture_id}/${f.stream_id}/${f.round_marker}`;
+        if (nextGroup === group && f.sequence <= sequence) return;
+        if (nextGroup !== group || f.sequence !== sequence + 1 || f.estimated !== estimated
+                || f.game_seconds - seconds > 3)
+            samples = [];
+        group = nextGroup;
+        sequence = f.sequence;
+        estimated = f.estimated;
         const totals = {};
         for (const [name, d] of Object.entries(f.operators))
             totals[name] = d.physical + d.arts + d.true_damage + d.elemental;
@@ -95,7 +105,7 @@ ShellRoot {
         operators = Object.entries(totals).map(([name, total]) => ({
             name: name.replace(/^char_\d+_/, ""),
             total: total,
-            dps: span > 0 ? (total - (base.totals[name] || 0)) / span : 0
+            dps: span >= 1 ? ((total - (base.totals[name] || 0)) / span).toFixed(0) + "/s" : "-"
         })).sort((a, b) => b.total - a.total);
         seconds = f.game_seconds;
     }
@@ -157,7 +167,7 @@ ShellRoot {
                         color: "#00e676"
                         font.pixelSize: 14
                         text: root.game
-                            ? `QS/niri ${root.game.x},${root.game.y} ${root.game.w}x${root.game.h}  t=${root.seconds.toFixed(1)}s`
+                            ? `${root.estimated ? "估算 / Estimated" : `QS/niri ${root.game.x},${root.game.y} ${root.game.w}x${root.game.h}`}  t=${root.seconds.toFixed(1)}s`
                             : ""
                     }
 
@@ -168,7 +178,7 @@ ShellRoot {
                             required property var modelData
                             color: "white"
                             font.pixelSize: 16
-                            text: `${modelData.name}  ${Math.round(modelData.total)}  ${modelData.dps.toFixed(0)}/s`
+                            text: `${modelData.name}  ${Math.round(modelData.total)}  ${modelData.dps}`
                         }
                     }
                 }

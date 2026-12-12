@@ -280,13 +280,9 @@ impl App {
         }
         if now >= self.next_poll {
             self.next_poll = now + POLL;
-            if self.collector.poll() {
-                // Without the collector there is nothing to show; a launcher (the GUI) shows why
-                // it ended and can start again.
-                fail(self.collector.status());
-            }
-            if let Some(phase) = self.collector.phase() {
-                self.board.follow(phase, now);
+            if let Some(exit) = self.collector.poll(&mut self.board, now) {
+                // Without the collector there is nothing to show; a launcher shows why it ended.
+                fail(&exit);
             }
             if self.tail.is_none() {
                 self.problem =
@@ -305,7 +301,7 @@ impl App {
             }
             if let Some(tail) = &mut self.tail {
                 self.problem = tail
-                    .poll(&mut self.board)
+                    .poll(&mut self.board, now)
                     .err()
                     .map(text::cannot_read_capture);
             }
@@ -501,10 +497,10 @@ impl App {
         if self.rebuild || base != self.base {
             self.rebuild = false;
             self.base = base;
-            let status = self
-                .problem
-                .clone()
-                .unwrap_or_else(|| text::collector_line(self.collector.status()).to_owned());
+            let status = self.problem.as_ref().map_or_else(
+                || self.collector.status(&self.board),
+                |problem| text::qualify(problem, self.board.estimated()),
+            );
             let scene = Scene {
                 config: &self.config,
                 board: if self.edit && self.board.is_empty() {

@@ -38,9 +38,11 @@ const zhCN: Messages = {
     captureTab: '记录',
     operatorsTab: '干员名称',
     keep: '上一场伤害的保留时长',
-    keepHint: '从战斗结束时算起；为 0 时保留到下一场战斗开始。新战斗开始时总会清空。',
-    keepUntilNext: '直到下一场战斗',
+    keepHint: '战斗结束或进入观战后保留己方统计。设为 0 则保留到己方下一场战斗开始。',
+    keepUntilNext: '直到己方下一场战斗',
     keepSeconds: '{seconds} 秒',
+    estimateHint:
+      '观战时暂停记录。中途接入、切回己方或采样中断后，如果累计数据可能混入其他玩家的统计，覆盖层会标为“估算”。',
     captureDir: '记录目录',
     captureDirPlaceholder: '采集器默认目录',
     captureDirHint:

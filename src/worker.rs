@@ -3,7 +3,8 @@ use std::{io, thread, time::Duration};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    battle::{Decoder, Phase, Snapshot},
+    battle::{Decoder, Snapshot},
+    protocol::Phase,
     record::Frame,
     windows::{self, Game, Target},
 };
@@ -12,7 +13,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Message {
-    Frame(Frame, Phase),
+    Frame(Frame),
+    State(Phase),
     Waiting,
     InvalidFrame,
     Stopped,
@@ -71,7 +73,8 @@ pub(crate) fn sample(game: &Game, decoder: &mut Decoder) -> io::Result<Message> 
 fn classify(snapshot: io::Result<Snapshot>) -> io::Result<Message> {
     match snapshot {
         Ok(Snapshot::Waiting) => Ok(Message::Waiting),
-        Ok(Snapshot::Live(frame, phase)) => Ok(Message::Frame(frame, phase)),
+        Ok(Snapshot::State(phase)) => Ok(Message::State(phase)),
+        Ok(Snapshot::Live(frame)) => Ok(Message::Frame(frame)),
         Err(error)
             if matches!(
                 error.kind(),
@@ -94,6 +97,21 @@ mod tests {
             classify(Ok(Snapshot::Waiting)),
             Ok(Message::Waiting)
         ));
+        for phase in [
+            Phase::Preparing,
+            Phase::Starting,
+            Phase::Spectating,
+            Phase::Uncertain,
+            Phase::Paused,
+            Phase::Waiting,
+            Phase::Restarting,
+            Phase::Settling,
+        ] {
+            assert!(matches!(
+                classify(Ok(Snapshot::State(phase))),
+                Ok(Message::State(state)) if state == phase
+            ));
+        }
         for error in [
             io::ErrorKind::InvalidData.into(),
             io::ErrorKind::UnexpectedEof.into(),
