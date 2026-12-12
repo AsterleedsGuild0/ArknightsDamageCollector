@@ -272,6 +272,28 @@ do {
     for i in 1...21 { pending.append(round: i, data: Data([UInt8(i)])) }
     try expect(pending.take() == Data([2]), "A blocked feed retains at most 20 distinct rounds")
 
+    let joined = DamageHistory()
+    var pair = sample(30, 1, 100)
+    pair.operators?["char_4166_varkis"]?.healing = 25
+    joined.observe(pair)
+    pair.frame = 60; pair.game_seconds = 2
+    pair.operators?["char_4166_varkis"]?.physical = 300
+    pair.operators?["char_new"] = Damage(physical: 500, arts: 0, true_damage: 0, elemental: 0, healing: 50)
+    joined.observe(pair)
+    try expect(joined.recentDPS() == nil && joined.recentHPS() == nil &&
+               joined.recentDPS(for: "char_4166_varkis") == 200 && joined.recentDPS(for: "char_new") == nil,
+               "An arrival cannot supply a zero baseline or interrupt existing operator rates")
+    pair.frame = 80; pair.game_seconds = 2.5
+    pair.operators?["char_new"]?.healing = 75
+    joined.observe(pair)
+    try expect(joined.recentHPS() == nil, "A partial second is insufficient for a new roster")
+    pair.frame = 90; pair.game_seconds = 3
+    pair.operators?["char_new"]?.physical = 550
+    joined.observe(pair)
+    try expect(joined.recentDPS() == 50 && joined.recentHPS() == 25 &&
+               joined.recentDPS(for: "char_4166_varkis") == 100 && joined.recentHPS(for: "char_new") == 25,
+               "Team and new operator rates resume after a measured second with independent windows")
+
     let timer = Timer(timeInterval: 1, repeats: true) { _ in }
     session.timer = timer; session.preparing = true; session.resume()
     try expect(timer.isValid && session.timer === timer, "Resume during preparation preserves the polling timer")

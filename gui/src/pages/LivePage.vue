@@ -1090,15 +1090,21 @@ const errorMessages = computed(() => {
         </v-chip>
 
         <v-chip
-          v-if="viewSnapshot.board && viewSnapshot.board.units.length > 0"
+          v-if="!viewingHistory && viewSnapshot.phase === 'live'"
           size="small"
           variant="tonal"
-          color="teal"
+          :color="viewSnapshot.board ? 'teal' : undefined"
           :prepend-icon="mdiMapMarkerRadiusOutline"
           :title="boardSummaryTitle"
           class="tabular"
         >
-          {{ t('live.boardDeployed', { count: viewSnapshot.board.units.length }) }}
+          <span class="board-count">
+            {{
+              viewSnapshot.board
+                ? t('live.boardDeployed', { count: viewSnapshot.board.units.length })
+                : t('live.boardUnavailable')
+            }}
+          </span>
         </v-chip>
 
         <span class="text-caption text-medium-emphasis tabular">
@@ -1249,7 +1255,7 @@ const errorMessages = computed(() => {
             </span>
           </div>
           <div class="kpi-cell">
-            <span class="kpi-label">{{ t('live.recent') }}</span>
+            <span class="kpi-label" :title="t('live.teamRateHint')">{{ t('live.recent') }}</span>
             <span
               class="kpi-value tabular"
               :class="
@@ -1369,7 +1375,7 @@ const errorMessages = computed(() => {
             </span>
           </div>
           <div class="kpi-cell">
-            <span class="kpi-label">{{ t('live.recentHps') }}</span>
+            <span class="kpi-label" :title="t('live.teamRateHint')">{{ t('live.recentHps') }}</span>
             <span
               class="kpi-value tabular"
               :class="
@@ -2177,6 +2183,12 @@ const errorMessages = computed(() => {
   text-transform: none;
   letter-spacing: 0;
   padding-inline: 10px !important;
+}
+
+/* Keep the same wrapping decision as tiles disappear or the count gains digits. */
+.board-count {
+  min-inline-size: 7em;
+  text-align: center;
 }
 
 .session-action {

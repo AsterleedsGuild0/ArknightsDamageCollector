@@ -31,7 +31,11 @@ Records are saved to `%LOCALAPPDATA%\ArknightsDamageCollector\captures` by defau
 
 On Windows and Linux/Proton the Live page subscribes on launch. Select Start to run the overlay. The GUI passes `--live` to receive damage, healing, DPS/HPS and placement updates. Pause display freezes the view while the collector keeps recording. Resume catches up to the latest observation. Use Stop on the Overlay page to stop recording. On macOS the app connects automatically and Pause collection stops the reader.
 
-A dual-axis chart can show DPS and HPS together. When only one axis has data the title follows its metric. A gap over five game seconds resets the recent-rate baseline. Retain the previous result for 1 to 3600 seconds or set 0 to keep it until the next battle.
+Recent DPS and HPS use a rolling window of about five game seconds. When a new operator first appears in the counters, team rates and that operator's rates resume after one continuous game second. Other operators keep their own windows. An unknown board count does not interrupt the counters.
+
+History keeps each group's last received totals, including a correction delivered in the same batch as the next group. **Last observed** means that no end marker was received. The totals may be partial. Carried totals stay labelled separately and never supply a rate baseline.
+
+A dual-axis chart can show DPS and HPS together. When only one axis has data the title follows its metric. A gap longer than three game seconds resets the recent-rate baseline. Retain the previous result for 1 to 3600 seconds or set 0 to keep it until the next battle.
 
 When you start the overlay on its own, its collector runs in the background with no terminal input or output, even if you launched the overlay from a terminal. Pass `--allow-uac` to the overlay if you want the collector to be able to ask for consent.
 
