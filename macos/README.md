@@ -60,9 +60,13 @@ bash macos/overlay-tests/run.sh
 
 Output: `target/release/bundle/macos/Arknights Damage Collector.app`. The build checks dependencies with the existing lockfiles, builds the GUI, bridge and metrics reader, and validates the final package against its runtime manifest. It does not install over any existing app. Runtime resources default to `~/Applications/Arknights Damage Collector.app/Contents/Resources/MacOSRuntime`; set `DPS_EXISTING_RESOURCES` to another verified resources directory containing `existing-runtime.json` and `Payload/DamageCollector` when rebuilding. End users open the built `.app`; developer tools are not required at launch.
 
-For repeat builds, keep the same checkout, `gui/node_modules`, and Cargo target directory. If you set `CARGO_TARGET_DIR`, the `.app` is under `release/bundle/macos/` in that directory. Identical frontend assets keep their timestamps. The macOS bridge and reader are still rebuilt and the final bundle is verified on every run.
+For repeat Tauri builds, keep the same trusted checkout, `gui/node_modules`, `macos/build/tauri` and Cargo target directory. If you set `CARGO_TARGET_DIR`, the `.app` is under `release/bundle/macos/` in that directory. Type checking and linting still run with local caches. The bridge is reused only when its Swift inputs, compiler arguments, toolchain, SDK and signed bytes match. Identical frontend assets and unchanged runtime trees retain their timestamps.
 
-`tauri.macos.conf.json` adds the native bridge and metrics reader only to macOS bundles. On Windows and Linux, the GUI passes `--live` to the overlay. In development, first run `bash macos/prepare-tauri.sh --native-only`, then `cd gui && bun run tauri dev`.
+A cache hit does not replace verification. Both macOS build scripts still require the existing verified runtime and rebuild the reader. Tauri checks the bridge signature and runs `--check-existing` before publishing the runtime and again in the signed app. Keep the trusted `existing-runtime.json` with its `Payload/DamageCollector`; no migration to a separate local manifest is required.
+
+Use `time bash macos/build-tauri.sh` for total elapsed time. The `[package]` Tauri build time includes native preparation, frontend build and Cargo (see Cargo's `Finished` line). Do not add these times twice. App bundling, signing and final checks are timed separately.
+
+`tauri.macos.conf.json` adds the native bridge and metrics reader only to macOS bundles. Windows and Linux retain their packaging configuration and the GUI passes `--live` to the overlay. In development, first run `bash macos/prepare-tauri.sh --native-only`, then `cd gui && bun run tauri dev`.
 
 The prior AppKit app remains buildable with `bash macos/build.sh`; its model and UI checks remain available via `ArknightsDPS --self-test` and `bash macos/ui-tests/run.sh`. The AppKit build follows the system language (Chinese or English) and uses the same current reader build and manifest checks as Tauri. A standalone binary supplied via `DPS_EXISTING_COLLECTOR` is rejected. Use `DPS_EXISTING_RESOURCES` for a verified runtime directory.
 

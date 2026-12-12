@@ -24,10 +24,10 @@ description: Package Arknights Damage Collector for Windows x64, Linux x64 with 
 | Linux x86-64, including WSL2 Ubuntu for offline build verification | `bash scripts/dist-linux.sh [output-dir]` | Linux GUI plus Windows overlay, collector, and `libunwind.dll` for Proton, and the names table |
 | Apple Silicon macOS with an existing verified runtime | `bash macos/build-tauri.sh` | Signed `.app` with the macOS native runtime and shared frontend |
 
-Keep the checked-in relative Tauri `frontendDist` and use the platform script's production hook. Do not bypass macOS runtime preparation, signature verification, or the existing-runtime check. Those checks are part of packaging, not permission to start the game or install anything.
+Keep the checked-in relative Tauri `frontendDist` and use the platform script's production hook. On macOS keep `macos/build/tauri` in the same trusted checkout for bridge reuse. Both Tauri and AppKit require the verified client and existing resources (`existing-runtime.json` with its `Payload/DamageCollector`, optionally selected by `DPS_EXISTING_RESOURCES`). Never bypass reader preparation, signature verification or `--check-existing`, even on cache hits. Those checks are not permission to start the game or install anything.
 
 ## Verify and report
 
 - Windows: require the script's executable, embedded asset and archive checks. Linux: identify the x86-64 ELF GUI, three x64 Windows PE files (including the DLL), and a valid names table in the final directory. WSL build checks are not live Proton acceptance.
-- macOS: require the native packager's signature and bundled runtime check on Apple Silicon. If that host is unavailable, report what was checked and leave the native build and timing unverified.
+- macOS: require the native packager's signature and bundled runtime check on Apple Silicon. For repeat builds, compare `time bash macos/build-tauri.sh` runs, the `MacOSRuntime` publication result and whether Cargo compiled `arknights-damage-gui`. The `[package]` Tauri build time includes preparation, frontend build and Cargo's `Finished` time; count it only once. If that host is unavailable, report what was checked and leave the native build and timing unverified.
 - Report the source SHA, dirty status if applicable, artifact path and digest, elapsed time, and observed cache reuse. Do not launch the product, game, desktop or UAC, or publish a package as part of this workflow.
