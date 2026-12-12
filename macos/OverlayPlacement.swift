@@ -155,10 +155,11 @@ struct OverlayDrag {
         var position = baseline
         let client = space.client
         let edge = space.edge(point.x)
-        // A quick drop inside can arrive while the taller docked picture is still visible.
-        let size = edge == .inside ? naturalSize : panel.size
+        // Inside always uses the natural picture. Outside, targets() clamps
+        // the requested anchor with the height that fits the chosen column.
+        let height = edge == .inside ? naturalSize.height : 0
         let top = client.maxY - panel.maxY - (point.y - press.y)
-        let y = min(max(0, top), max(0, client.height - size.height)) / client.height
+        let y = min(max(0, top), max(0, client.height - height)) / client.height
         if point == press && original.dock != .inside {
             position.dock = original.dock
             if movedY { position.dockY = original.dockY }
@@ -167,7 +168,7 @@ struct OverlayDrag {
             position.dock = .inside
             if entering || point.x != press.x {
                 let left = panel.minX - client.minX + (point.x - press.x)
-                position.x = min(max(0, left), max(0, client.width - size.width)) / client.width
+                position.x = min(max(0, left), max(0, client.width - naturalSize.width)) / client.width
             } else if movedX { position.x = original.x }
             if entering || point.y != press.y { position.y = y }
             else if movedY { position.y = original.y }

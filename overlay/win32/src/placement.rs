@@ -231,16 +231,12 @@ impl Drag {
             }
         };
         let edge = side(cursor.0);
-        // Even a single release event must clamp against the destination
-        // drawing. The window may still be showing the previous side's table.
-        let sizes = sizes.into();
-        let size = match edge {
-            Dock::Left => sizes.compact[0],
-            Dock::Right => sizes.compact[1],
-            _ => None,
-        }
-        .unwrap_or(sizes.natural);
-        let y = fraction(cursor.1 - self.offset.1, client.top, client.bottom, size.1);
+        // Inside always uses the natural picture. Outside, keep the requested
+        // anchor: targets() clamps with the size that actually fits the column,
+        // which may be on the other side or not yet drawn on a quick release.
+        let size = sizes.into().natural;
+        let height = if edge == Dock::Inside { size.1 } else { 0 };
+        let y = fraction(cursor.1 - self.offset.1, client.top, client.bottom, height);
         if cursor == self.press && self.original.dock != Dock::Inside {
             position.dock = self.original.dock;
             if self.moved.1 {
@@ -504,6 +500,58 @@ mod tests {
         let curve = result[WidgetId::Curve as usize].unwrap();
         assert_eq!((meter.at.0, meter.compact), (1160, Some(1)));
         assert_eq!((curve.at.0, curve.compact), (0, Some(0)));
+    }
+
+    #[test]
+    fn dragging_out_clamps_only_after_fitting_and_survives_reload() {
+        let client = Rect {
+            left: 146,
+            top: 70,
+            right: 1426,
+            bottom: 790,
+        };
+        let id = WidgetId::Meter;
+        let natural = (257, 137);
+        let sizes = Sizes {
+            natural,
+            compact: [Some((140, 275)), None],
+        };
+        for intermediate in [false, true] {
+            let start = Position::inside(0.01, 0.2);
+            let mut drag = Drag::new(id, start, inside(client, start, natural), (20, 10));
+            if intermediate {
+                drag.move_to((100, 650), natural, client, client);
+            }
+            let previous = if intermediate { sizes } else { natural.into() };
+            let saved = drag.move_to((70, 650), previous, client, client).unwrap();
+            let mut config = Config::default();
+            config.common_mut(id).position = saved;
+            let message = crate::config::layout_message(id, 1, drag.changes(&config)).unwrap();
+            let report: serde_json::Value =
+                serde_json::from_str(message.strip_prefix("layout ").unwrap()).unwrap();
+            let reloaded =
+                Config::parse(&serde_json::json!({"widgets": report["layout"]}).to_string())
+                    .unwrap();
+            let position = reloaded.common(id).position;
+            assert_eq!(position.dock, Dock::Left);
+            for (right, expected, compact) in [(1920, (1432, 640), None), (1500, (0, 515), Some(0))]
+            {
+                let space = Space {
+                    frame: client,
+                    work: Rect {
+                        left: 0,
+                        top: 0,
+                        right,
+                        bottom: 1040,
+                    },
+                };
+                let target = targets(client, Some(space), std::iter::once((id, position, sizes)))
+                    [id as usize]
+                    .unwrap();
+                assert_eq!((target.at, target.compact), (expected, compact));
+            }
+            assert_eq!(position.dock_y, 0.7917);
+        }
     }
 
     #[test]

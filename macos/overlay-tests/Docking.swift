@@ -67,6 +67,27 @@ func checkDocking(resources: URL, expect: (Bool, String) throws -> Void) throws 
         }
     }
 
+    do {
+        let client = screenRect([146, 70, 1426, 790])
+        let natural = CGSize(width: 257, height: 137)
+        let compact = CGSize(width: 140, height: 275)
+        let wide = OverlaySpace(client: client, frame: client, work: screenRect([0, 0, 1920, 1040]))
+        let narrow = OverlaySpace(client: client, frame: client, work: screenRect([0, 0, 1500, 1040]))
+        // Start inside, or on a compact panel before more desktop space becomes available.
+        for wasCompact in [false, true] {
+            var position = OverlayPosition(config.widget("meter"))
+            position.dock = wasCompact ? .left : .inside
+            let panel = screenRect(wasCompact ? [0, 150, 140, 425] : [159, 150, 416, 287])
+            var drag = OverlayDrag(press: CGPoint(x: panel.minX + 20, y: -160), panel: panel, baseline: position)
+            _ = drag.move(to: CGPoint(x: 100, y: -650), in: narrow, naturalSize: natural)
+            let drop = drag.move(to: CGPoint(x: 70, y: -650), in: wide, naturalSize: natural)!
+            let item = OverlaySpace.Item(id: "meter", position: drop, size: natural, compactSizes: [0: compact])
+            try expect(drop.dock == .left && wide.targets([item])["meter"] == screenRect([1432, 640, 1689, 777]) &&
+                       narrow.targets([item])["meter"] == screenRect([0, 515, 140, 790]),
+                       "Only the chosen panel size limits the vertical drop")
+        }
+    }
+
     // Exercise real AppKit panels and mouse event handlers on a virtual, offscreen game frame.
     // Send events only to these views; no global pointer movement or game session is needed.
     var work = CGRect(x: -12000, y: 0, width: 2400, height: 1000)
