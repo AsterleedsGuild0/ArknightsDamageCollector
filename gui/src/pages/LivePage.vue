@@ -145,6 +145,9 @@ const phaseDotClass = computed(() => {
     case 'error':
       return 'phase-dot--error';
     case 'paused':
+    case 'battlePaused':
+    case 'uncertain':
+    case 'spectating':
     case 'delayed':
     case 'stalled':
       return 'phase-dot--warn';
@@ -837,6 +840,11 @@ const expandedSparklines = computed(() => {
   return { dps, hps, both: Boolean(dps && hps) };
 });
 
+function attribution(snapshot: typeof viewSnapshot.value) {
+  if (!snapshot.rows.length || snapshot.estimated === false) return '';
+  return t(snapshot.estimated ? 'live.estimated' : 'live.unverified');
+}
+
 async function copyBattleSummary() {
   const snap = viewSnapshot.value;
   if (snap.rows.length === 0) return;
@@ -847,6 +855,8 @@ async function copyBattleSummary() {
         (snap.groupState ? ` · ${t(`live.groups.${snap.groupState}`)}` : ''),
     );
   }
+  const quality = attribution(snap);
+  if (quality) headerParts.push(quality);
   if (snap.gameSeconds !== null) headerParts.push(secondsLabel.value);
   const lines = [
     headerParts.join(' | '),
@@ -978,6 +988,9 @@ const errorMessages = computed(() => {
                 <template v-else>{{ live.label }}</template>
               </v-list-item-title>
               <v-list-item-subtitle class="tabular">
+                <template v-if="attribution(live.snapshot)"
+                  >{{ attribution(live.snapshot) }} ·
+                </template>
                 {{ formatAmount(live.snapshot.total) }}
                 <template v-if="live.snapshot.totalHealing !== null">
                   · {{ formatAmount(live.snapshot.totalHealing) }}</template
@@ -999,6 +1012,9 @@ const errorMessages = computed(() => {
                 >
               </v-list-item-title>
               <v-list-item-subtitle class="tabular">
+                <template v-if="attribution(item.snapshot)"
+                  >{{ attribution(item.snapshot) }} ·
+                </template>
                 {{ formatAmount(item.snapshot.total) }}
                 <template v-if="item.snapshot.totalHealing !== null">
                   · {{ formatAmount(item.snapshot.totalHealing) }}</template
@@ -1029,6 +1045,15 @@ const errorMessages = computed(() => {
           >
         </v-chip>
 
+        <v-chip
+          v-if="attribution(viewSnapshot)"
+          size="small"
+          variant="tonal"
+          :color="viewSnapshot.estimated ? 'warning' : undefined"
+          :title="t(viewSnapshot.estimated ? 'settings.estimateHint' : 'live.unverifiedHint')"
+        >
+          {{ attribution(viewSnapshot) }}
+        </v-chip>
         <v-btn
           v-if="viewingHistory"
           size="small"

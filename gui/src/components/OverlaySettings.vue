@@ -98,7 +98,7 @@ function resetPosition(id: PositionedId) {
         <span class="text-body-2 font-weight-medium">{{ t('settings.keep') }}</span>
         <v-switch
           v-model="keepUntilNext"
-          :label="t('settings.keepUntilNext')"
+          :label="t(live.isMacos ? 'settings.keepUntilNextMac' : 'settings.keepUntilNext')"
           color="primary"
           density="compact"
           hide-details
@@ -122,7 +122,9 @@ function resetPosition(id: PositionedId) {
           }}</span>
         </template>
       </v-slider>
-      <p class="text-caption text-medium-emphasis mt-1 mb-0">{{ t('settings.keepHint') }}</p>
+      <p class="text-caption text-medium-emphasis mt-1 mb-0">
+        {{ t(live.isMacos ? 'settings.keepHintMac' : 'settings.keepHint') }}
+      </p>
     </div>
 
     <v-expansion-panels>

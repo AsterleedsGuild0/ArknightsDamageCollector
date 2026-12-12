@@ -25,6 +25,7 @@ struct LivePresentation: Codable, Equatable {
     var gameSeconds: Double?
     var round: Int?
     var groupState: String?
+    var rateSegment: Int?
     var total: Double?
     var averageDps: Double?
     var recentDps: Double?
@@ -94,22 +95,24 @@ func livePresentation(history: DamageHistory, phase: String, detail: String?, di
           let seconds = round.last.game_seconds else { return value }
     let total = operators.values.reduce(0) { $0 + $1.total }
     value.round = round.number
+    value.rateSegment = history.rateSegment
     value.gameSeconds = seconds
     if phase == "live", let board = round.last.board, board.valid { value.board = board }
     value.total = total
-    value.averageDps = seconds > 0 ? total / seconds : nil
+    let measured = !round.countersCarriedForward && seconds > 0
+    value.averageDps = measured ? total / seconds : nil
     value.recentDps = phase == "live" ? history.recentDPS() : nil
     value.totalHealing = totalHealing(operators)
-    value.averageHps = seconds > 0 ? value.totalHealing.map { $0 / seconds } : nil
+    value.averageHps = measured ? value.totalHealing.map { $0 / seconds } : nil
     value.recentHps = phase == "live" ? history.recentHPS() : nil
     value.groupState = round.last.ended == 1
         ? (round.countersCarriedForward ? "carriedForward" : "ended")
         : (history.current == nil ? "lastObserved" : "active")
     value.rows = operators.map { id, damage in
         LiveRow(id: id, name: names.name(id), total: damage.total,
-                averageDps: seconds > 0 ? damage.total / seconds : nil,
+                averageDps: measured ? damage.total / seconds : nil,
                 recentDps: phase == "live" ? history.recentDPS(for: id) : nil,
-                healing: damage.healing, averageHps: history.averageHPS(for: id),
+                healing: damage.healing, averageHps: measured ? history.averageHPS(for: id) : nil,
                 recentHps: phase == "live" ? history.recentHPS(for: id) : nil,
                 physical: damage.physical, arts: damage.arts, trueDamage: damage.true_damage,
                 elemental: damage.elemental, share: total > 0 ? damage.total / total : 0)

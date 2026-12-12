@@ -25,6 +25,9 @@ pub struct Snapshot {
     pub game_seconds: Option<f64>,
     pub round: Option<u64>,
     pub group_state: Option<String>,
+    // Legacy and macOS feeds cannot establish the ownership of the observed counters.
+    pub estimated: Option<bool>,
+    pub rate_segment: Option<u64>,
     pub total: Option<f64>,
     pub average_dps: Option<f64>,
     #[serde(default)]
@@ -82,6 +85,9 @@ impl Snapshot {
                 | "syncing"
                 | "live"
                 | "paused"
+                | "battlePaused"
+                | "spectating"
+                | "uncertain"
                 | "stalled"
                 | "delayed"
                 | "ended"
@@ -669,6 +675,28 @@ mod tests {
         feed.stop(new, None);
         assert_eq!(feed.0.lock().unwrap().snapshot.phase, "stopped");
         assert_eq!(feed.0.lock().unwrap().snapshot.total, Some(30.0));
+    }
+
+    #[test]
+    fn accepts_v3_battle_phases_and_preserves_unknown_legacy_attribution() {
+        for phase in ["battlePaused", "spectating", "uncertain", "live"] {
+            let json = serde_json::json!({
+                "phase": phase, "revision": 1, "estimated": true, "rateSegment": 7, "rows": []
+            });
+            let mut input = BufReader::new(std::io::Cursor::new(format!("live {json}\n")));
+            let Some(Message::Snapshot(snapshot)) = read(&mut input).unwrap() else {
+                panic!()
+            };
+            assert_eq!(snapshot.phase, phase);
+            assert_eq!(
+                (snapshot.estimated, snapshot.rate_segment),
+                (Some(true), Some(7))
+            );
+        }
+        let old: Snapshot =
+            serde_json::from_str(r#"{"phase":"live","revision":1,"rows":[]}"#).unwrap();
+        assert!(old.valid());
+        assert_eq!((old.estimated, old.rate_segment), (None, None));
     }
 
     #[test]

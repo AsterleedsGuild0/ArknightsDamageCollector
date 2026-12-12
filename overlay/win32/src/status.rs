@@ -107,24 +107,30 @@ impl Output {
         }
     }
 
+    // A file row from a newer worker supersedes the old worker's disconnect notice.
+    pub fn notice(&self, board: &Board) -> Option<&str> {
+        let Some(Line::Other(line)) = self.latest.as_ref() else {
+            return None;
+        };
+        if text::disconnected_notice(line).is_some()
+            && board
+                .latest_event()
+                .is_some_and(|e| self.stream.is_none_or(|old| e.stream_id > old))
+        {
+            return None;
+        }
+        Some(line)
+    }
+
     /// Translate at draw time so changing language doesn't require another collector message.
     pub fn message(&self, board: &Board) -> Cow<'_, str> {
-        let current = board.latest_event();
-        let event = match self.latest.as_ref() {
-            // A new stream can already be in the file when the previous one's last notice
-            // reaches the pipe. An unrelated diagnostic, on the other hand, is never silenced.
-            Some(Line::Other(line))
-                if text::disconnected_notice(line).is_some()
-                    && current.is_some_and(|e| self.stream.is_none_or(|old| e.stream_id > old)) =>
-            {
-                current
-            }
-            Some(Line::Other(line)) => {
-                return text::qualify(text::collector_line(line), board.estimated());
-            }
-            Some(Line::State(event)) => current.or(Some(*event)),
-            None => current,
-        };
+        if let Some(line) = self.notice(board) {
+            return text::qualify(text::collector_line(line), board.estimated());
+        }
+        let event = board.latest_event().or(match self.latest.as_ref() {
+            Some(Line::State(event)) => Some(*event),
+            _ => None,
+        });
         match event {
             Some(event) => text::qualify(text::phase(event), event.estimated || board.estimated()),
             None => text::starting_collector().into(),

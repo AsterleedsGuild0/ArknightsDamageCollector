@@ -103,6 +103,10 @@ const en = {
       'An absolute macOS path. Leave empty for Application Support/ArknightsDamageCollector/Captures. Changes apply on the next overlay start.',
     reportMacos: 'System: macOS (Apple Silicon), with the native UI bridge and metrics reader',
     restartNames: ' Restart the overlay to use the updated names.',
+    estimated: 'Estimated',
+    unverified: 'Attribution unknown',
+    unverifiedHint:
+      'This source does not identify the player. Damage and healing totals may include other players.',
     groups: {
       active: 'Current battle',
       lastObserved: 'Last observed',
@@ -138,6 +142,9 @@ const en = {
       starting: 'Connecting',
       waitingGame: 'Waiting for game',
       waitingBattle: 'Waiting for Garrison Protocol',
+      battlePaused: 'Battle paused',
+      spectating: 'Spectating · keeping your totals',
+      uncertain: 'Waiting for your battle area',
       waitingDamage: 'Waiting for damage or healing',
       syncing: 'Synchronizing',
       live: 'Live · sampling every 0.5 s',
@@ -169,8 +176,11 @@ const en = {
     operatorsTab: 'Operator names',
     keep: "Keep the last battle's damage",
     keepHint:
-      'Turn off the switch above to set a timeout after a battle ends. A new battle always clears it.',
-    keepUntilNext: 'Keep until next battle',
+      'Turn off the switch to set a timeout. Your totals remain after battle or while spectating until that timeout or your next battle.',
+    keepUntilNext: 'Keep until your next battle',
+    keepUntilNextMac: 'Keep until the next battle',
+    keepHintMac:
+      'Turn off the switch to set a timeout after the battle ends. A new battle clears the previous totals.',
     keepSeconds: '{seconds} s',
     estimateHint:
       'Recording pauses while you spectate. If you join mid-battle, switch back or miss samples, the overlay marks totals as estimated when they may include another player’s counters.',

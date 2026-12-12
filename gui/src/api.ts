@@ -132,6 +132,9 @@ export type LivePhase =
   | 'syncing'
   | 'live'
   | 'paused'
+  | 'battlePaused'
+  | 'spectating'
+  | 'uncertain'
   | 'stalled'
   | 'delayed'
   | 'ended'
@@ -163,6 +166,9 @@ export interface LiveSnapshot {
   observedAt: number | null;
   gameSeconds: number | null;
   round: number | null;
+  /** Null on legacy feeds that do not establish player attribution. */
+  estimated: boolean | null;
+  rateSegment: number | null;
   groupState: 'active' | 'lastObserved' | 'ended' | 'carriedForward' | null;
   total: number | null;
   averageDps: number | null;

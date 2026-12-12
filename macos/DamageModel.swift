@@ -78,6 +78,8 @@ final class DamageHistory {
     private var previous: Sample?
     private var nextNumber = 1
     private var recent: [Sample] = []
+    // Local presentation continuity only. This is not the Windows collector's poll sequence.
+    private(set) var rateSegment = 0
     // Preparation or a cleared counter set may precede a late settlement.
     private var pendingNumber: Int?
     private var preparation: Sample?
@@ -179,7 +181,13 @@ final class DamageHistory {
             current = DamageRound(number: nextNumber, last: value, completed: false, countersCarriedForward: carried)
             nextNumber += 1; recent.removeAll(); boundary = false; awaitingCounters = false
         } else { current!.last = value; current!.countersCarriedForward = carried }
-        if let last = recent.last, sample.game_seconds! - last.game_seconds! > 5 { recent.removeAll() }
+        if let last = recent.last {
+            if sample.game_seconds! - last.game_seconds! > 3 {
+                suspendRecent()
+            } else if sample.game_seconds == last.game_seconds {
+                recent.removeLast()
+            }
+        }
         recent.append(value)
         // Keep the nearest observation at or before the five-second boundary, as on Windows.
         while recent.count > 2 && recent[1].game_seconds! <= sample.game_seconds! - 5 { recent.removeFirst() }
@@ -202,7 +210,11 @@ final class DamageHistory {
     func disconnect() {
         finish(); previous = nil; pendingNumber = nil; preparation = nil; waitingForBattle = false
     }
-    func suspendRecent() { recent.removeAll() }
+    func suspendRecent() {
+        guard !recent.isEmpty else { return }
+        rateSegment += 1
+        recent.removeAll()
+    }
     func averageDPS(for id: String) -> Double {
         guard let s = display?.last, let damage = s.operators?[id], let seconds = s.game_seconds, seconds > 0 else { return 0 }
         return damage.total / seconds

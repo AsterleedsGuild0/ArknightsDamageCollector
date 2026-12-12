@@ -288,13 +288,9 @@ impl App {
         }
         if now >= self.next_poll {
             self.next_poll = now + POLL;
-            if self
-                .collector
-                .poll(|status| self.board.follow_status(status, now))
-            {
-                // Without the collector there is nothing to show; a launcher (the GUI) shows why
-                // it ended and can start again.
-                fail(self.collector.status());
+            if let Some(exit) = self.collector.poll(&mut self.board, now) {
+                // Without the collector there is nothing to show; a launcher shows why it ended.
+                fail(&exit);
             }
             if self.tail.is_none() {
                 self.problem =
@@ -313,7 +309,7 @@ impl App {
             }
             if let Some(tail) = &mut self.tail {
                 self.problem = tail
-                    .poll(&mut self.board)
+                    .poll(&mut self.board, now)
                     .err()
                     .map(text::cannot_read_capture);
             }
@@ -365,8 +361,7 @@ impl App {
             }
             Command::Pause => {
                 if self.paused.is_none() {
-                    let (phase, _) = self.live_phase();
-                    self.paused = Some(self.board.freeze(phase));
+                    self.paused = Some(self.board.freeze());
                 }
             }
             Command::Resume => {
@@ -378,7 +373,7 @@ impl App {
             }
             Command::ShowGame => {
                 // A second client may have started since we cached the widget target.
-                if self.collector.status() != capture::MULTIPLE_GAMES
+                if self.collector.notice(&self.board) != Some(capture::MULTIPLE_GAMES)
                     && let Lookup::One(hwnd) = game::find()
                 {
                     game::show(hwnd);
@@ -393,18 +388,19 @@ impl App {
         if self.paused.is_some() {
             return ("paused", self.problem.clone());
         }
-        let raw = self.collector.status();
+        let raw = self.collector.notice(&self.board);
+        let phase = match raw {
+            Some("Client or data layout unsupported; waiting for a different process.") => "error",
+            Some("Waiting for the authorized read-only worker.") => "starting",
+            Some("Waiting for the official Windows client." | capture::MULTIPLE_GAMES) => {
+                "waitingGame"
+            }
+            _ => self.board.live_phase(self.game.is_some()),
+        };
         let detail = self.problem.clone().or_else(|| {
-            matches!(
-                raw,
-                capture::MULTIPLE_GAMES
-                    | "Client or data layout unsupported; waiting for a different process."
-                    | "Waiting for the authorized read-only worker."
-                    | "No validated frame at this tick; nothing was written."
-            )
-            .then(|| text::collector_line(raw).to_owned())
+            raw.filter(|line| *line != "Waiting for the official Windows client.")
+                .map(|line| text::collector_line(line).to_owned())
         });
-        let phase = self.board.live_phase(raw, self.game.is_some());
         (phase, detail)
     }
 
@@ -576,12 +572,14 @@ impl App {
             } else {
                 self.problem
                     .clone()
-                    .unwrap_or_else(|| text::collector_line(self.collector.status()).to_owned())
+                    .unwrap_or_else(|| self.collector.status(&self.board).into_owned())
             };
             let status_dot = Some(match phase {
                 "live" => config::Rgba::rgb(46, 229, 157),
                 "error" => config::Rgba::rgb(255, 107, 107),
-                "paused" | "stalled" | "delayed" => config::Rgba::rgb(255, 183, 77),
+                "paused" | "battlePaused" | "spectating" | "uncertain" | "stalled" | "delayed" => {
+                    config::Rgba::rgb(255, 183, 77)
+                }
                 "starting" | "syncing" => config::Rgba::rgb(79, 195, 247),
                 _ => config::Rgba::rgb(144, 164, 174),
             });

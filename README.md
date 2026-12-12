@@ -59,7 +59,7 @@ On Linux with Proton, run the Linux build of the GUI next to the Windows builds 
 
 `scripts/dist-linux.sh` builds that folder on Linux x86-64: into `dist/`, or into the folder it is given, such as `scripts/dist-linux.sh ~/adc-dist`. It builds the Linux GUI and cross-compiles the overlay and collector for Windows with llvm-mingw, which it downloads once (a pinned, checksummed release) unless `LLVM_MINGW` points to one. It adds `libunwind.dll`, which those two programs load, and a fresh `operators.json`. It needs rustup, Bun, curl and the Tauri WebKitGTK prerequisites. The folder only changes once everything is built, file by file, so a GUI started from it keeps running and other files there stay.
 
-## JSONL v3
+## JSONL v3 (Windows and Linux/Proton)
 
 Each line is a cumulative snapshot, not a damage event. Group by `capture_id`, `stream_id` and `round_marker`. A new client attachment gets a new stream ID. The marker is not the HUD round: ordinary combat and joint defense in one HUD round are separate, as are restarts, backward clocks and resets of the live counter table.
 
@@ -85,9 +85,9 @@ For a given round, take the total damage from the last snapshot; do not sum cumu
 
 The first version does not record the leaderboard or teammate damage. A future collector for Arch Linux may write the same format with its own implementation; it does not have to share the Windows reading code.
 
-## JSONL v2 (macOS metrics)
+## JSONL v1/v2 (macOS metrics)
 
-The macOS metrics reader writes the same cumulative damage and healing fields as the current Windows v2 format. Its optional board positions feed the live labels but are not persisted in macOS captures. Snapshots containing healing use `schema_version: 2`; legacy damage-only samples retain v1. Grouping, cumulative-counter and settlement rules are unchanged. Consumers must check the version; the existing v1-only replay viewer does not accept v2.
+The macOS reader keeps its v1/v2 cumulative format. It does not report v3 poll sequences or player ownership. The live page, history and copied summaries show “Attribution unknown”. Recent DPS and HPS start a fresh window after a pause, a missed observation or a gap longer than three game seconds. Its optional board positions feed the live labels but are not persisted in macOS captures. Snapshots containing healing use `schema_version: 2`; legacy damage-only samples retain v1. Grouping, cumulative-counter and settlement rules are unchanged. Consumers must check the version; the existing v1-only replay viewer does not accept v2.
 
 | Field | Meaning |
 | --- | --- |

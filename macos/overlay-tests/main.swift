@@ -138,12 +138,35 @@ do {
                "Rates become available when the observed span reaches one second")
 
     let gameHistory = DamageHistory()
-    for (seconds, damage) in [(0.0, 1.0), (2.0, 101.0), (5.5, 551.0)] {
+    for (seconds, damage) in [(0.0, 1.0), (2.0, 101.0), (4.0, 401.0), (5.5, 551.0)] {
         _ = gameHistory.observe(Sample(status: "live", battle_token: "fixture", frame: Int(seconds * 30),
             game_seconds: seconds, ended: 0, operators: ["char_guard": Damage(physical: damage, arts: 0, true_damage: 0, elemental: 0, healing: damage)], observed_epoch: seconds + 100))
     }
     try expect(gameHistory.recentDPS(for: "char_guard") == 100 && gameHistory.recentHPS(for: "char_guard") == 100,
                "The recent window includes the nearest sample at or before five seconds")
+
+    let priorSegment = gameHistory.rateSegment
+    gameHistory.observe(Sample(status: "live", battle_token: "fixture", frame: 270,
+        game_seconds: 9, ended: 0, operators: ["char_guard": Damage(physical: 901, arts: 0, true_damage: 0, elemental: 0, healing: 901)], observed_epoch: 109))
+    try expect(gameHistory.rateSegment != priorSegment && gameHistory.recentDPS() == nil && gameHistory.recentHPS() == nil,
+               "More than three game seconds breaks both rate baselines")
+    let interruption = OverlayHistory()
+    var partial = LivePresentation(phase: "live", gameSeconds: 1, round: 1, rateSegment: 0)
+    partial.rows = [row("char_guard", damage: 50, healing: 10, rate: 50)]
+    interruption.observe(partial, now: 1)
+    partial.phase = "waitingDamage"; partial.groupState = "active"; partial.rateSegment = 1
+    partial.rows[0].recentDps = nil; partial.rows[0].recentHps = nil
+    interruption.observe(partial, now: 2)
+    try expect(interruption.points.isEmpty && interruption.latest.rows[0].recentDps == nil,
+               "A missing table cannot resurrect the previous rate")
+    partial.phase = "live"; partial.gameSeconds = 4
+    partial.rows = [row("char_guard", damage: 80, healing: 20, rate: 25)]
+    interruption.observe(partial, now: 4)
+    partial.phase = "ended"; partial.groupState = "carriedForward"
+    partial.rows[0].recentDps = nil; partial.rows[0].recentHps = nil
+    interruption.observe(partial, now: 5)
+    try expect(interruption.latest.rows[0].recentHps == nil && interruption.points.count == 1,
+               "A carried settlement adds no observation and does not borrow a rate")
 
     let placement = OverlayPlacement(level: "Activities/ACT3AUTOCHESS/level_act3autochess_m01", width: 55, height: 36,
                                     units: [OverlayUnit(key: "char_guard", col: 4, row: 31, height: 0)])

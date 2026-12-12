@@ -215,3 +215,90 @@ for (const locale of ['en', 'zh-CN']) {
     expect(i18n.global.te('live.diagnostics.lockAccess', locale)).toBe(true);
   });
 }
+
+test('a batched resume and an attribution change break curves without inventing another round', async () => {
+  platform = 'windows';
+  setActivePinia(createPinia());
+  const live = useLiveStore();
+  await live.load();
+  await live.connect();
+  function tick(revision, phase, rateSegment, estimated, rate, round = 1) {
+    deliver({
+      ...live.snapshot,
+      revision,
+      phase,
+      round,
+      rateSegment,
+      estimated,
+      groupState: phase === 'live' ? 'active' : 'lastObserved',
+      gameSeconds: revision,
+      recentDps: rate,
+      recentHps: rate,
+      rows: [{ id: 'char_test', recentDps: rate, recentHps: rate }],
+    });
+  }
+  tick(1, 'live', 1, true, 75);
+  tick(2, 'spectating', 1, true, null);
+  tick(3, 'live', 2, true, 21);
+  expect(live.trend.map((t) => t.seconds)).toEqual([3]);
+  expect(live.peakDps).toBe(75);
+  tick(4, 'live', 3, false, 12);
+  expect(live.trend.map((t) => t.seconds)).toEqual([4]);
+  expect(live.peakDps).toBe(12);
+  expect(live.peakHps).toBe(12);
+  expect(live.history).toHaveLength(0);
+  tick(5, 'battlePaused', 3, false, null);
+  expect(live.label).not.toBe(i18n.global.t('live.displayPaused'));
+  tick(6, 'uncertain', 3, false, null);
+  tick(7, 'live', 4, true, 33);
+  tick(8, 'live', 5, null, 15, 2);
+  expect(live.history[0].snapshot.estimated).toBe(true);
+  expect(live.snapshot.estimated).toBeNull();
+});
+
+test('returning to an expired spectator result does not archive the same local battle twice', async () => {
+  platform = 'windows';
+  setActivePinia(createPinia());
+  const live = useLiveStore();
+  await live.load();
+  await live.connect();
+  const local = {
+    ...live.snapshot,
+    sessionId: 3,
+    round: 7,
+    estimated: true,
+    rateSegment: 1,
+    phase: 'live',
+    rows: [{ id: 'char_test', recentDps: 100, recentHps: 25 }],
+    total: 600,
+    recentDps: 100,
+    recentHps: 25,
+    gameSeconds: 6,
+  };
+  deliver({ ...local, revision: 1 });
+  deliver({
+    ...local,
+    revision: 2,
+    phase: 'spectating',
+    groupState: 'lastObserved',
+    recentDps: null,
+    recentHps: null,
+  });
+  deliver({
+    ...local,
+    revision: 3,
+    phase: 'spectating',
+    round: null,
+    estimated: null,
+    rows: [],
+    total: null,
+  });
+  expect(live.history).toHaveLength(1);
+  deliver({ ...local, revision: 4, gameSeconds: 12, rateSegment: 2, recentDps: 10, total: 700 });
+  expect(live.history).toHaveLength(0);
+  expect(live.peakDps).toBe(100);
+  expect(live.trend).toHaveLength(1);
+  deliver({ ...local, revision: 5, round: 8 });
+  expect(live.history).toHaveLength(1);
+  expect(live.history[0].snapshot.total).toBe(700);
+});

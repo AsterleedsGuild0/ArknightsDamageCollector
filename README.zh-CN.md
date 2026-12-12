@@ -57,7 +57,7 @@ bun run tauri build --no-bundle -- --locked
 
 在 Linux x86-64 上，`scripts/dist-linux.sh` 会生成这样一个目录：默认是 `dist/`，也可以指定目录，例如 `scripts/dist-linux.sh ~/adc-dist`。它构建 Linux 版 GUI，用 llvm-mingw 交叉编译 Windows 版覆盖层和采集器（除非 `LLVM_MINGW` 指向现成的工具链，否则会下载一次固定版本并校验 SHA-256），再放入这两个程序要加载的 `libunwind.dll` 和最新的 `operators.json`。需要 rustup、Bun、curl 和 Tauri 的 WebKitGTK 依赖。所有内容都构建完成后才会改动目标目录，并且逐个文件替换，因此从该目录启动的 GUI 可以继续运行，目录里的其他文件也会保留。
 
-## JSONL v3
+## JSONL v3（Windows 和 Linux/Proton）
 
 一行是一份累计快照，不是伤害事件。按 `capture_id`、`stream_id`、`round_marker` 分组。重新连接客户端会分配新的流编号。分组标记不是游戏 HUD 回合号：同一回合内的普通战斗和联防分别分组，战斗重启、时钟回退或战斗中累计表重置也会开始新分组。
 
@@ -81,9 +81,9 @@ bun run tauri build --no-bundle -- --locked
 
 对同一轮，以最后一条快照计总伤，不对各帧累计值求和。结算期间若计数表先消失，结束帧沿用同轮最后一份有效计数并标注来源；若游戏随后提供结算修正，则记录修正。无数据、权限不足、结构不匹配都不补零。首版不记录领袖榜或队友伤害。未来 Arch 采集器可用自己的实现输出同格式，不要求共享 Windows 读取逻辑。
 
-## JSONL v2（macOS 统计）
+## JSONL v1/v2（macOS 统计）
 
-macOS 统计采集器采用与当前 Windows v2 格式相同的累计伤害和治疗字段。可选棋盘位置用于实时标签，暂不写入 macOS 记录。含治疗字段的快照使用 `schema_version: 2`，旧版仅伤害样本继续使用 v1；分组、累计计数和结算规则不变。消费者必须检查版本，现有仅支持 v1 的离线查看器不接受 v2。
+macOS 统计沿用 v1/v2 的累计字段。现有数据源没有 v3 的采样序号和己方归属信息，实时页、历史记录和复制的摘要显示“归属未验证”。暂停、缺失采样或游戏时间间隔超过 3 秒时，重新计算近期 DPS/HPS。可选棋盘位置用于实时标签，暂不写入 macOS 记录。含治疗字段的快照使用 `schema_version: 2`，旧版仅伤害样本继续使用 v1；分组、累计计数和结算规则不变。消费者必须检查版本，现有仅支持 v1 的离线查看器不接受 v2。
 
 | 字段 | 含义 |
 | --- | --- |

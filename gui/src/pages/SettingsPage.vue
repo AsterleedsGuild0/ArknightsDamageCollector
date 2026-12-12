@@ -75,7 +75,9 @@ async function save() {
         </v-tabs-window-item>
 
         <v-tabs-window-item value="capture">
-          <p class="mb-4">{{ t('settings.estimateHint') }}</p>
+          <p class="mb-4">
+            {{ t(live.isMacos ? 'live.unverifiedHint' : 'settings.estimateHint') }}
+          </p>
           <v-text-field
             v-model="settings.draft.outputDir"
             :label="t('settings.captureDir')"

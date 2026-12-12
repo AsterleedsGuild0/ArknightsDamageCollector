@@ -30,6 +30,7 @@ do {
     try expect(states.last?.rows.first?.name == "摆渡人", "The bridge reads bundled operator names")
     let json = try JSONEncoder().encode(states.last!)
     let decoded = try JSONDecoder().decode(LivePresentation.self, from: json)
+    try expect(decoded.rateSegment == 0, "The GUI receives the initial continuity segment")
     try expect(decoded.total == 250 && decoded.recentDps == 150 && decoded.observedAt == 1002000, "The presentation survives the wire format")
     let beforeDuplicate = states.count
     try session.accept(sample(60, 2, 250))
@@ -59,6 +60,7 @@ do {
     try expect(states.last?.phase == "paused" && states.last?.total == 250 && states.last?.recentDps == nil && states.last?.rows.first?.recentDps == nil, "Pause preserves totals without a stale recent DPS")
     session.monitoring = true; session.connected = true; now = 10
     try session.accept(sample(300, 10, 1000))
+    try expect(states.last?.rateSegment != decoded.rateSegment, "A pause breaks chart continuity without splitting the round")
     try expect(states.last?.round == 1 && states.last?.rows.first?.recentDps == nil, "Resume keeps the round and does not count the unobserved gap")
     now = 14; session.refreshHealth()
     try expect(states.last?.phase == "delayed" && states.last?.total == 1000, "A stalled pipe is visibly delayed")
@@ -143,6 +145,9 @@ do {
     }
     try expect(entries.map(\.frame) == [30, 60, 120, 150, 210] && entries.allSatisfy { $0.round_marker == 1 },
                "Temporary gaps write no rows and recovery does not split JSONL groups")
+    try expect(gapState.averageDps == nil && gapState.averageHps == nil &&
+               gapState.rows.first?.averageDps == nil && gapState.rows.first?.averageHps == nil,
+               "Carried totals cannot establish an average at the settlement time")
     try expect(entries.last?.ended == true && entries.last?.counters_carried_forward == true &&
                entries.last?.operators["char_test_medic"]?.total == 400 &&
                entries.last?.operators["char_test_medic"]?.healing == 800 &&

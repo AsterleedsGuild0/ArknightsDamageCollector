@@ -23,9 +23,12 @@ final class OverlayHistory {
         let changedRound = value.round != latest.round
         let clockReset = (value.gameSeconds ?? 0) < (latest.gameSeconds ?? 0)
         if changedRound || clockReset { points.removeAll(); endedAt = nil }
-        if value.round != nil, !changedRound, !clockReset,
+        let interrupted = value.rateSegment != latest.rateSegment
+        if interrupted { points.removeAll() }
+        if value.round != nil, !changedRound, !clockReset, !interrupted,
+           value.groupState != "carriedForward", value.groupState != "active",
            ["waitingBattle", "waitingDamage", "ended"].contains(value.phase) {
-            // Match the Windows widgets: retain the last observed rolling rates
+            // Retain the last measured rolling rates in the labelled previous result
             // between battles, without presenting them as ongoing collection.
             let previous = Dictionary(latest.rows.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
             for index in value.rows.indices {

@@ -100,6 +100,9 @@ const zhCN: Messages = {
       '填写 macOS 绝对路径；留空使用 Application Support/ArknightsDamageCollector/Captures。下次启动覆盖层时生效。',
     reportMacos: '系统：macOS（Apple Silicon），通过原生桥接和统计采集器运行',
     restartNames: '重新启动覆盖层后使用更新的名称。',
+    estimated: '估算',
+    unverified: '归属未验证',
+    unverifiedHint: '当前数据源未提供玩家归属信息，累计伤害和治疗可能包含其他玩家的数据。',
     groups: {
       active: '本回合',
       lastObserved: '上次观测',
@@ -135,6 +138,9 @@ const zhCN: Messages = {
       starting: '正在连接',
       waitingGame: '等待游戏启动',
       waitingBattle: '等待卫戍协议战斗',
+      battlePaused: '游戏暂停',
+      spectating: '观战中，保留己方统计',
+      uncertain: '等待确认己方战区',
       waitingDamage: '等待伤害或治疗',
       syncing: '同步战斗数据',
       live: '实时采集中 · 每 0.5 秒采集',
@@ -165,8 +171,11 @@ const zhCN: Messages = {
     captureTab: '记录',
     operatorsTab: '干员名称',
     keep: '上一场伤害的保留时长',
-    keepHint: '关闭上方开关后可按秒设置保留时长，从战斗结束算起；新战斗开始时总会清空。',
-    keepUntilNext: '保留到下一场战斗',
+    keepHint:
+      '关闭开关可按秒设置保留时长。战斗结束或进入观战后保留己方统计，直到超时或己方下一场战斗开始。',
+    keepUntilNext: '保留到己方下一场战斗',
+    keepUntilNextMac: '保留到下一场战斗',
+    keepHintMac: '关闭开关可按秒设置保留时长，从战斗结束算起。新战斗开始时清空。',
     keepSeconds: '{seconds} 秒',
     estimateHint:
       '观战时暂停记录。中途接入、切回己方或采样中断后，如果累计数据可能混入其他玩家的统计，覆盖层会标为“估算”。',

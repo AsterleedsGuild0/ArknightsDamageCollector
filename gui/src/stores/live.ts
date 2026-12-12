@@ -43,6 +43,8 @@ export const useLiveStore = defineStore('live', () => {
     gameSeconds: null,
     round: null,
     groupState: null,
+    estimated: null,
+    rateSegment: null,
     total: null,
     averageDps: null,
     recentDps: null,
@@ -67,6 +69,8 @@ export const useLiveStore = defineStore('live', () => {
   );
   let channel: Channel<LiveSnapshot> | undefined;
   let archiveSeq = 0;
+  // Compare with the last plotted frame even if several status updates arrived in between.
+  let plottedSegment: number | null = null;
   // A correction may lower the most recent peak. Keep only the peak state
   // before that tick, including peaks older than the visible chart window.
   let beforeTick: {
@@ -134,12 +138,31 @@ export const useLiveStore = defineStore('live', () => {
       };
       history.value = [entry, ...history.value].slice(0, MAX_HISTORY_ROUNDS);
     }
-    if (boundary || next.rows.length === 0) {
+    const attributionChanged = next.estimated !== prev.estimated;
+    if (boundary || next.rows.length === 0 || attributionChanged) {
+      plottedSegment = null;
       trend.value = [];
       peakDps.value = null;
       peakHps.value = null;
       operatorPeaks.value = {};
       beforeTick = null;
+    }
+    // Retention can expire while spectating. A newer observation of the same
+    // local round replaces its archived result, even if the first update is settlement.
+    const held = history.value[0];
+    if (
+      prev.round === null &&
+      next.rows.length > 0 &&
+      held &&
+      held.snapshot.sessionId === next.sessionId &&
+      held.round === next.round
+    ) {
+      history.value = history.value.slice(1);
+      if (held.snapshot.estimated === next.estimated) {
+        peakDps.value = held.peakDps;
+        peakHps.value = held.peakHps;
+        operatorPeaks.value = held.operatorPeaks;
+      }
     }
     if (next.phase !== 'live' || next.rows.length === 0) return;
     if (next.gameSeconds === null) {
@@ -147,6 +170,14 @@ export const useLiveStore = defineStore('live', () => {
       return;
     }
     const seconds = next.gameSeconds;
+    // A poll can deliver several new samples at once. Even when the last one has
+    // rates again, never draw a line across the missing interval or a display pause.
+    const lastPoint = trend.value.at(-1);
+    if (lastPoint && (next.rateSegment !== plottedSegment || seconds - lastPoint.seconds > 3)) {
+      trend.value = [];
+      beforeTick = null;
+    }
+    plottedSegment = next.rateSegment;
     const current = trend.value;
     const last = current.at(-1);
     if (last?.seconds === seconds && beforeTick) {
