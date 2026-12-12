@@ -323,10 +323,11 @@ impl Decoder {
         let board = if let View::Local(local) = &view
             && !ended
             && !operators.is_empty()
-            && let Ok(Some(board)) = reader.board(&battle, local)
         {
+            // An unavailable board can coincide with a view switch.
+            let board = reader.board(&battle, local).ok().flatten();
             match recheck() {
-                Ok(true) => Some(board),
+                Ok(true) => board,
                 Ok(false) => None,
                 Err(_) => {
                     self.interrupted = true;
@@ -1848,32 +1849,38 @@ mod tests {
         assert_eq!(sample.operators.len(), 1);
     }
 
+    struct Moving<'a, M> {
+        scene: &'a M,
+        reads: Cell<u32>,
+    }
+
+    impl<M: Memory> Memory for Moving<'_, M> {
+        fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
+            self.scene.read(address, bytes)?;
+            if address == ITEMS + ARRAY_DATA {
+                self.reads.set(self.reads.get() + 1);
+                if self.reads.get() == 2 {
+                    bytes[8] ^= 8;
+                }
+            }
+            Ok(())
+        }
+    }
+
     #[test]
     fn a_board_moving_mid_read_is_left_out_and_a_tile_is_never_guessed() {
-        struct Moving<'a> {
-            scene: &'a Scene,
-            reads: Cell<u32>,
-        }
-        impl Memory for Moving<'_> {
-            fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
-                self.scene.read(address, bytes)?;
-                if address == ITEMS + ARRAY_DATA {
-                    self.reads.set(self.reads.get() + 1);
-                    if self.reads.get() == 2 {
-                        bytes[8] ^= 8;
-                    }
-                }
-                Ok(())
-            }
-        }
         let mut scene = Scene::new();
         let mut decoder = Decoder::default();
+        scene.u32(0x17_000 + LIST_HEAD + 8, 0);
+        live(&mut decoder, &scene);
+        scene.u32(0x17_000 + LIST_HEAD + 8, 2);
         let moving = Moving {
             scene: &scene,
             reads: Cell::new(0),
         };
         let frame = live(&mut decoder, &moving);
         assert_eq!((frame.board, frame.operators.len()), (None, 1));
+        assert!(!live(&mut decoder, &scene).estimated);
         // Two cells naming the operator's tile leave its place unknown.
         scene.put(GRID + ARRAY_DATA, &4u16.to_le_bytes());
         assert_eq!(live(&mut decoder, &scene).board.unwrap().units, []);
@@ -1935,7 +1942,7 @@ mod tests {
         impl Memory for Switch {
             fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
                 self.scene.read(address, bytes)?;
-                if address == ITEMS + ARRAY_DATA {
+                if address == CTRL + LEVEL_ID {
                     self.placing.set(true);
                 }
                 if address == OBSERVER + 0x18 && self.placing.get() {
@@ -1944,7 +1951,17 @@ mod tests {
                 Ok(())
             }
         }
-        for confirmed in [false, true] {
+        enum Placement {
+            Stable,
+            Moved,
+            Unnamed,
+        }
+        for (confirmed, placement) in [
+            (true, Placement::Stable),
+            (false, Placement::Stable),
+            (false, Placement::Moved),
+            (false, Placement::Unnamed),
+        ] {
             let mut switch = Switch {
                 scene: Scene::new(),
                 placing: Cell::new(false),
@@ -1957,7 +1974,22 @@ mod tests {
                 switch.scene.u32(0x17_000 + LIST_HEAD + 8, 2);
             }
             switch.scene.u32(VALUES + 4, 100f32.to_bits());
-            let first = decoder.sample(&switch, IMAGE);
+            let first = match placement {
+                Placement::Stable => decoder.sample(&switch, IMAGE),
+                Placement::Moved => decoder.sample(
+                    &Moving {
+                        scene: &switch,
+                        reads: Cell::new(0),
+                    },
+                    IMAGE,
+                ),
+                Placement::Unnamed => {
+                    switch.scene.u64(CTRL + LEVEL_ID, 0);
+                    let first = decoder.sample(&switch, IMAGE);
+                    switch.scene.u64(CTRL + LEVEL_ID, 0x68_000);
+                    first
+                }
+            };
             switch.scene.clock(264, 11 * SECOND);
             switch.scene.u32(VALUES + 4, 300f32.to_bits());
             let resumed = decoder.sample(&switch.scene, IMAGE);
