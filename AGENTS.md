@@ -11,14 +11,14 @@ The repo is a Cargo workspace: the collector at the root, the Win32 overlay `ove
 The collector is a single binary crate. Its modules are declared in `src/main.rs`, and shared items are `pub(crate)`.
 
 1. `collect()` first exits with `check_integrity` if the process runs below medium integrity (`uac::below_medium_integrity`), where a game started as administrator never shows up. It then polls every 500 ms with `thread::park_timeout`. `windows::discover()` returns `Target::{Idle, MultipleGames, Game(pid)}` by exact `Arknights.exe` basename. It never chooses between multiple clients.
-2. `Monitor::step()` is the state machine. It returns a `Status`, which is printed only when it changes. For a new PID, `Game::attach()`:
+2. `Monitor::step()` manages attachments. `Reporter` prints changed notices and `Stream::dispatch` sends each lifecycle transition in order, including every change within one elevated batch. For a new PID, `Game::attach()`:
    1. Opens a limited query handle.
    2. Checks the image basename, the x64 PE32+ headers, and the Authenticode publisher `Shanghai Hypergryph Network Technology Co., Ltd.`.
    3. Opens a `PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ` handle and uses `CompareObjectHandles` to guard against PID reuse.
    4. Locates the sibling `GameAssembly.dll` image.
 
    Each new attachment gets `stream_id += 1` and a fresh `RoundHistory`.
-3. `worker::sample()` calls `Decoder::sample(&impl Memory, Image)`, which returns `Snapshot::{Waiting, Live(Frame, Phase)}`. `worker::classify()` maps the result to a `worker::Message`. The clock restarts for both phases: `BattleController.<playerSide>k__BackingField == 1` means `Battle`; `0` means `Preparation` (including events). Only `Battle` samples the board. The overlay follows the phase through the status line (`Status::Starting`/`Capturing` or `Status::Preparing`); the phase itself is not written to JSONL.
+3. `worker::sample()` calls `Decoder::sample(&impl Memory, Image)`. `worker::classify()` maps `Snapshot::{Waiting, State(Phase), Live(Frame)}` to `worker::Message`. Preload and begin report `Starting` without a marker. Only a confirmed local `MAIN` opens a group, even before counters arrive. The ordinary seat's completion flag, the current battle state's completion or `END` can settle an existing group. Joint defense and Boss battles do not use the ordinary seat's flag. Phases are not written to JSONL.
 4. `Message::Frame` goes through `RoundHistory::observe()`, which deduplicates frames and carries counters forward at settlement, then to `Recorder::append()`.
 5. Elevated path: `uac::Session::launch()` starts the same executable with `ShellExecuteExW("runas")` and the hidden arguments `--uac-reader <token> <parent_pid> <game_pid>`. The child runs `worker::serve()` and streams `Message`s over a named pipe. The parent drains up to 8 messages per tick. **Only the parent writes files.**
 
@@ -26,17 +26,18 @@ Error outcomes are decided by `io::ErrorKind` and raw Win32 codes:
 
 |Condition|Outcome|
 |---|---|
-|`Unsupported` from attach or sampling|`Monitor::reject()`: the PID stays `Status::Locked` until the client is gone or a different PID appears|
-|`InvalidData`, `UnexpectedEof`, Win32 `299`/`487`/`998` while sampling|`Message::InvalidFrame`, then `Status::Rechecking`; nothing is written|
-|`Snapshot::Waiting` or attach `Ok(None)`|`Status::Loading`; retry on the next tick|
+|`Unsupported` from attach or sampling|`Monitor::reject()`: the PID stays `Notice::Locked` until the client is gone or a different PID appears|
+|`InvalidData`, `UnexpectedEof`, Win32 `299`/`487`/`998` while sampling|`Message::InvalidFrame`, then `Phase::Rechecking`; nothing is written|
+|`Snapshot::Waiting` or attach `Ok(None)`|`Phase::Loading`; retry on the next tick|
 |Stage `open_read_handle` with raw Win32 `5`|The only UAC trigger: the process must not already be elevated, and the UAC policy must allow it; otherwise fatal|
 |Anything else, including UAC cancel `1223`|Fatal: `run()` returns the error and the process exits with code 1|
 
-JSONL v2 rules (`src/record.rs`, `README.md`):
+JSONL v3 rules (`src/record.rs`, `README.md`):
 
-- Each line is a cumulative snapshot (`schema_version: 2`), not a delta. Group lines by `(capture_id, stream_id, round_marker)`; take damage and `healing` for each operator from the last line. Never sum frames or add healing to damage.
-- The optional frame-level `board` holds `level` (the level path), `width`, `height` (map size in tiles) and `units`. Each unit has `key`, `col` from the left, `row` from the top, and tile `height` type (0 ground, 1 high ground). Omit `board` during preparation or when it cannot be read consistently.
-- `round_marker` is decoder-internal. It increments when the battle identity changes or the frame or time goes backward; it is not the in-game round number.
+- Each line is a cumulative snapshot (`schema_version: 3`), not a delta. Group lines by `(capture_id, stream_id, round_marker)`; take damage and `healing` for each operator from the last line. Never sum frames or add healing to damage.
+- The optional frame-level `board` holds `level` (the level path), `width`, `height` (map size in tiles) and `units`. Each unit has `key`, `col` from the left, `row` from the top, and tile `height` type (0 ground, 1 high ground). Omit `board` at settlement or when it cannot be read consistently.
+- `sequence` orders polls within a stream, including polls without a snapshot. `round_marker` groups local engagements by data center, seat, HUD round and kind. A new identity, restart, backward clock or live counter reset opens a new group. Settlement corrections do not.
+- `estimated` flags a nonempty table without a continuous local history from an observed empty table. Missing pointers are not a clean baseline. Keep the original quality on carry-forward.
 - `counters_carried_forward: true` marks an ended frame whose counter table had disappeared. Its counters are copied from the last frame of the same round. A later non-empty settlement can correct it.
 - Never fill missing data with zeros. The format is platform-independent; a field change is a schema change, so bump `schema_version` and update the field table in both `README.md` and `README.zh-CN.md`.
 
@@ -44,7 +45,7 @@ JSONL v2 rules (`src/record.rs`, `README.md`):
 
 - `src/`: all collector code. Unit tests live in `#[cfg(test)] mod tests` at the end of each file.
 - `gui/`: Tauri 2 configuration GUI (Bun, Vue 3, TypeScript, Vuetify `md3` blueprint, Pinia, vue-i18n). `gui/src-tauri` is the crate `arknights-damage-gui`: settings JSON in the app config directory, the operator name table in the app data directory, and the overlay launcher (directly on Windows; on Linux inside the running game's Wine/Proton session), which always passes `--allow-uac`. The frontend lives in `gui/src`; its text is in `gui/src/locales/`.
-- `overlay/`: experimental overlays outside the collector build. `win32/` (crate `arknights-damage-overlay`) starts the collector in a kill-on-close job, follows its JSONL and exits with its exit summary. Each widget has its own click-through layered window over the game. Finished battle figures stay until the next battle starts or `keepSeconds` expires (`0`: no timeout). Other tools: `quickshell/shell.qml` (niri layer-shell overlay for JSONL captures), `win32-probe/` (standalone layered-window probe outside the workspace), and `proton-run.sh` (runs a Windows executable in the game's Proton session). Usage is in each file's header.
+- `overlay/`: experimental overlays outside the collector build. `win32/` (crate `arknights-damage-overlay`) starts the collector in a kill-on-close job, follows its JSONL and exits with its exit summary. Each widget has its own click-through layered window over the game. Finished battle figures stay until the next local battle starts or `keepSeconds` expires (`0`: no timeout). Other tools: `quickshell/shell.qml` (niri layer-shell overlay for JSONL captures), `win32-probe/` (standalone layered-window probe outside the workspace), and `proton-run.sh` (runs a Windows executable in the game's Proton session). Usage is in each file's header.
 - `scripts/dist-linux.sh [dir]`: builds the Linux distribution (Linux GUI, Windows overlay and collector cross-built with a pinned, checksummed llvm-mingw it caches in `~/.cache/adc-toolchain`, `libunwind.dll`, a fresh `operators.json`) into `dist/` or `dir`, replacing files by rename only after every step succeeded.
 - Generated output (`target/`, `dist/`, `captures/`, `*.jsonl`) is gitignored. The repo has no `tests/`, `docs/`, CI, toolchain pin, or rustfmt/clippy config.
 
@@ -87,8 +88,9 @@ From Linux, `cargo build --locked --release --target x86_64-pc-windows-gnullvm -
   - `require(cond, "static reason")` produces `InvalidData`.
   - Check every pointer with `pointer()` (range and 8-byte alignment) and every managed object by IL2CPP class name and namespace.
   - Use bounded fixed buffers (`MAX_ROWS = 128`, `MAX_KEY = 110`).
-  - Keep the counter checks strict: re-read the operator rows and list headers, then use `same_battle` to verify the battle identity, state, side and clock. A mismatch rejects the frame. After reading the optional board, repeat `same_battle`; a mismatch at that point omits only the board.
-  - `Reader::board` reads `<levelId>` and walks `BattleController.<unitManager>` → `UnitManager.<characters>` (``UnorderedArray`1``). Read only the live `<count>` entries of `m_items`: slots past it can still hold units that left the field. Keep only `Character` objects with the controller's `<playerSide>` and a `char_` `<id>`.
+  - `BattleController.playerSide` selects a map side, not a phase or seat. Before reading counters, verify the garrison state, `selfPlayerIndex`, observer indices and exclusive seat-to-side mapping. Ordinary combat also checks the local seat's `SelfBattleRoundStatus`. Never read counters while spectating or when the current side is ambiguous. Resume in the local view, marking potentially mixed counters as estimates.
+  - Re-read operator rows, list headers and garrison ownership, then call `same_battle` to verify identity, state, side and clock. A mismatch rejects the frame. Repeat the phase and battle checks after the optional board; a mismatch then omits only the board.
+  - `Reader::board` intersects `runtimeCard2Chess` with the live `UnitManager.<characters>` slots (only the first `<count>` entries of `m_items`). Require the local `ChessInst.playerIndex`, matching sides, matching card key and `cardUid` on both objects, and a `Character` with a `char_` ID.
   - Follow `m_rootTile` → `Tile._data` → `TileData.heightType`. Find the data's index in `MapData.tiles`, then its unique cell in `MapData.map` (row-major `Int16[,]`). Skip a unit with no unique cell; never guess a position. Board read/validation failures, including changes detected when rechecking the live slots, count and references, yield `board: None`, not a failed damage frame.
   - Malformed data is never `Waiting` and never zero.
 - **Layout constants**:
@@ -98,11 +100,11 @@ From Linux, `cargo build --locked --release --target x86_64-pc-windows-gnullvm -
 - **`unsafe`**: allowed only at Win32 call sites. `src/windows.rs` annotates each block with `// SAFETY:`; `src/uac.rs` and most of `single_instance()` in `src/main.rs` do not. Wrap new handles in `OwnedHandle` immediately (`uac::owned`). Other resources use RAII guards (`TrustState`, `ComApartment`, `SecurityDescriptor`).
 - **Collector concurrency**: synchronous, single-threaded, bounded polling. `POLL_INTERVAL` (500 ms) is defined in both `main.rs` and `worker.rs`. The elevated path drains 8 messages per tick, and IPC reads are bounded per poll. Add no async runtime, DI framework, or extra threads; the only other thread is the `ctrlc` handler.
 - **Injection seams**: `battle::Memory`, the `send` closure of `worker::serve`, and the `is_elevated` closure of `Consent::may_launch`.
-- **State**: keep state in explicit enums and small structs (`Status`, `Source::{Local, Elevated}`, `Attached`, `Consent(bool)`, `Decoder { last, round }`, `RoundHistory { last }`). Extend these instead of adding loose flags.
+- **State**: keep state in explicit enums and small structs (`Status`, `Source::{Local, Elevated}`, `Attached`, `Consent(bool)`, `Decoder { tracking, round }`, `RoundHistory { last }`). Extend these instead of adding loose flags.
 - **Language**: docs come in pairs. `README.md` and `AGENTS.md` are English; `README.zh-CN.md` and `AGENTS.zh-CN.md` are Simplified Chinese. When you change one, update its counterpart in the same change. Code, comments, CLI help, and console text are in English. Keep commands, paths, and identifiers in their original form.
 - **Interface text**: the GUI and the overlay show English and Simplified Chinese; add every new string to both. GUI text lives in `gui/src/locales/` (`en.ts` is the fallback, and `zh-CN.ts` is type-checked against it). GUI commands reject with an `Error` kind from `gui/src-tauri/src/error.rs`, which the frontend translates; only the system's own description (`detail`) is shown as is. Overlay text, including widget names, lives in `overlay/win32/src/text.rs`; its CLI usage and option errors stay English.
   - The GUI detects the system language with `detectLocale` from the backend's `system_languages` (`locale.rs`: the Windows display languages, or on Linux `LANGUAGE`, then `LC_ALL`, `LC_MESSAGES` or `LANG`), not from `navigator.languages`, which WebKitGTK cuts to one entry. It starts the overlay with `--lang` set to the language it shows. Its stdin commands are `lang <code>` for later language changes, `update <json>` for widget settings and their layout revision, and `edit on` or `edit off` for edit mode. Only an overlay started without `--lang` detects the Windows display language itself (`Lang::detect`, the same rule: Simplified Chinese for Chinese tags other than Hant or TW/HK/MO, otherwise English).
-  - The collector's output stays English; the overlay translates its fixed lines (`Status::message` and the low-integrity, single-instance and UAC-cancel errors) by their text in `text.rs`, and tells battles from preparation by them in `capture.rs` (`Phase::of`), so change them together. Operator names are data, not code: a copy of MAA's `battle_data.json` that the GUI downloads and passes with `--operators`, or the `operators.json` a release ships next to the programs; an operator missing from it shows its codename.
+  - The standalone collector prints English. Its overlay sets `ARKNIGHTS_DAMAGE_OVERLAY_EVENTS=1` on the child for typed `adc-state ` events on stderr. `src/protocol.rs` defines the shared phase, event and schema. Match events and snapshots by stream and sequence in either order. `text.rs` translates phases by type, notices and fixed errors by their English text. Operator names come from MAA's `battle_data.json` via `--operators` or the bundled `operators.json`, else the codename.
 
 Hard invariants:
 
@@ -127,13 +129,14 @@ Hard invariants:
 |`src/main.rs`|Platform gate, argument parsing, `run`/`collect` loop, `Monitor`, `Consent`, single-instance mutex|
 |`src/windows.rs`|Process discovery, client identity (PE, Authenticode), `Game` attach, `Memory` impl via `ReadProcessMemory`|
 |`src/battle.rs`|Layout constants, `Memory` trait, `Decoder`, structural and stability validation|
+|`src/battle/garrison.rs`|Windows PC 2.8.01 garrison state machine, local participation, settlement and card ownership|
 |`src/worker.rs`|`Message` wire enum, `sample`/`classify`, elevated `serve` loop|
 |`src/uac.rs`|Elevation check, `runas` launch, named pipe and ready event, handshake, packet framing|
-|`src/record.rs`|`Frame`/`OperatorDamage`, optional `Board` with `UnitTile` entries, `RoundHistory`, `Recorder`, JSONL v2 `Entry`|
-|`README.md`, `README.zh-CN.md`|User docs (English, Simplified Chinese): usage, UAC behavior, widgets and JSONL v2 field table; keep in sync|
+|`src/record.rs`|`Frame`/`OperatorDamage`, optional `Board` with `UnitTile` entries, `RoundHistory`, `Recorder`, JSONL v3 `Entry`|
+|`README.md`, `README.zh-CN.md`|User docs (English, Simplified Chinese): usage, UAC behavior, widgets and JSONL v3 field table; keep in sync|
 |`AGENTS.md`, `AGENTS.zh-CN.md`|These guidelines (English, Simplified Chinese); keep in sync|
 |`Cargo.toml`, `Cargo.lock`|Workspace members, toolchain floor, collector dependencies and `windows-sys` features, and a `[patch.crates-io]` source for `static_vcruntime` (its 3.0.0 package cannot be unpacked on Windows); one lockfile for the workspace, committed|
-|`overlay/win32/src/capture.rs`|Reads JSONL v2 only. Tracks damage and `healing` separately; exposes `board` as `Placement` only in `Phase::Battle`. Keeps 605 s of game time for the chart, including a baseline at or before the cutoff when available. DPS/HPS use the newest sample at least 5 s earlier, else the oldest; no rate for a span under 1 s|
+|`overlay/win32/src/capture.rs`|Reads JSONL v3 only. Tracks damage and `healing` separately; exposes `board` as `Placement` only in `Phase::Capturing`. Keeps 605 s of game time for the chart, including a baseline at or before the cutoff when available. DPS/HPS use the newest sample at least 5 s earlier, else the oldest; no rate for a span under 1 s|
 |`overlay/win32/src/config.rs`, `options.rs`|Widget configuration: `--config <file>` reads the same camelCase JSON object the GUI saves as `overlay`. Merge partial objects over defaults, then clamp. `meter` (damage meter), `status` (status line) and `curve` (chart) have positions as fractions of the available game client area; `heads` (operator labels) follow tiles and have no position of their own. Each has scale, opacity, background and text styles|
 |`overlay/win32/src/view.rs`|Pure widget layout: builds a `Picture` of drawing `Op`s; `Measure` supplies text widths. `view::head` lays out one chosen figure per line: Damage and Share use `text.rs`; DPS and HPS keep their abbreviations in both languages. Names form one column, values start at the same point in the next, and the whole label is centered over the operator. Builds and tests on any host|
 |`overlay/win32/src/paint.rs`|GDI draws opaque over the background color. Only pixels matching that color exactly take its alpha; bake widget opacity into every premultiplied pixel. Keep alpha at least 1 for Wine with xwayland-satellite, which draws alpha 0 as black. On Windows, clear covered pixels to zero after premultiplication|

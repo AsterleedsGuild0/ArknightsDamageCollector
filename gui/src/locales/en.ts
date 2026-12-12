@@ -40,9 +40,11 @@ const en = {
     operatorsTab: 'Operator names',
     keep: "Keep the last battle's damage",
     keepHint:
-      'Counted from the end of a battle. At 0 it stays until the next battle starts; a new battle always clears it.',
-    keepUntilNext: 'Until the next battle',
+      'Keep your totals after battle or while spectating. Set 0 to keep them until your next battle.',
+    keepUntilNext: 'Until your next battle',
     keepSeconds: '{seconds} s',
+    estimateHint:
+      'Recording pauses while you spectate. If you join mid-battle, switch back or miss samples, the overlay marks totals as estimated when they may include another player’s counters.',
     captureDir: 'Capture directory',
     captureDirPlaceholder: 'Collector default',
     captureDirHint:

@@ -1,9 +1,10 @@
 //! The collector child process. The overlay joins a kill-on-close job before starting it, so the
 //! collector belongs to that job from its creation and ends with the overlay even if the overlay
 //! crashes; every capture line is already flushed when that happens.
-use crate::{capture::Phase, text};
+use crate::{capture::Board, protocol::OVERLAY_ENV, status::Output, text};
 use std::{
-    io::{self, Read},
+    borrow::Cow,
+    io,
     os::windows::{
         io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle},
         process::CommandExt,
@@ -11,6 +12,7 @@ use std::{
     path::Path,
     process::{Child, ChildStderr, Command, Stdio},
     ptr::{null, null_mut},
+    time::Instant,
 };
 use windows_sys::Win32::System::{
     JobObjects::{
@@ -25,10 +27,7 @@ use windows_sys::Win32::System::{
 pub struct Collector {
     child: Child,
     stderr: Option<ChildStderr>,
-    pending: Vec<u8>,
-    status: String,
-    phase: Option<Phase>,
-    exited: bool,
+    output: Output,
 }
 
 impl Collector {
@@ -44,6 +43,7 @@ impl Collector {
         let _ = job.into_raw_handle();
         let mut command = Command::new(exe);
         command
+            .env(OVERLAY_ENV, "1")
             .arg("--output-dir")
             .arg(output)
             .stdin(Stdio::null())
@@ -58,10 +58,7 @@ impl Collector {
         Ok(Self {
             child,
             stderr,
-            pending: Vec::new(),
-            status: text::starting_collector().into(),
-            phase: None,
-            exited: false,
+            output: Output::default(),
         })
     }
 
@@ -69,35 +66,24 @@ impl Collector {
         self.child.id()
     }
 
-    /// The collector's latest status line, or its exit summary.
-    pub fn status(&self) -> &str {
-        &self.status
+    pub fn status(&self, board: &Board) -> Cow<'_, str> {
+        self.output.message(board)
     }
 
-    /// The battle phase the collector last reported.
-    pub fn phase(&self) -> Option<Phase> {
-        self.phase
-    }
-
-    /// Takes in status lines without blocking. Returns true once the collector has exited;
-    /// `status` then holds its exit summary.
-    pub fn poll(&mut self) -> bool {
-        if self.exited {
-            return true;
-        }
+    /// Immediately apply every complete event currently in the pipe. On exit return the final
+    /// diagnostic, including a last line printed just before the child closed stderr.
+    pub fn poll(&mut self, board: &mut Board, now: Instant) -> Option<String> {
         let exit = self.child.try_wait().ok().flatten();
-        self.read_available();
-        if let Some(exit) = exit {
-            // The collector is gone: drain the pipe so its last error line is not lost.
-            while self.read_available() {}
-            self.exited = true;
-            self.status = text::collector_exited(exit.code(), text::collector_line(&self.status));
-        }
-        self.exited
+        while self.read_available(board, now) {}
+        exit.map(|exit| {
+            if self.stderr.take().is_some() {
+                self.output.finish(board, now);
+            }
+            text::collector_exited(exit.code(), &self.status(board))
+        })
     }
 
-    /// Returns whether bytes were read.
-    fn read_available(&mut self) -> bool {
+    fn read_available(&mut self, board: &mut Board, now: Instant) -> bool {
         let Some(stderr) = &mut self.stderr else {
             return false;
         };
@@ -113,36 +99,20 @@ impl Collector {
                 null_mut(),
             )
         } != 0;
-        if !open {
-            self.stderr = None;
+        if open && available == 0 {
             return false;
         }
-        if available == 0 {
-            return false;
+        if open
+            && self
+                .output
+                .read(stderr, available as usize, board, now)
+                .is_ok_and(|n| n > 0)
+        {
+            return true;
         }
-        let start = self.pending.len();
-        self.pending.resize(start + available as usize, 0);
-        match stderr.read(&mut self.pending[start..]) {
-            Ok(read) => self.pending.truncate(start + read),
-            Err(_) => {
-                self.pending.truncate(start);
-                self.stderr = None;
-                return false;
-            }
-        }
-        while let Some(end) = self.pending.iter().position(|&b| b == b'\n') {
-            let line = String::from_utf8_lossy(&self.pending[..end])
-                .trim()
-                .to_owned();
-            self.pending.drain(..=end);
-            if !line.is_empty() {
-                if let Some(phase) = Phase::of(&line) {
-                    self.phase = Some(phase);
-                }
-                self.status = line;
-            }
-        }
-        true
+        self.stderr = None;
+        self.output.finish(board, now);
+        false
     }
 }
 

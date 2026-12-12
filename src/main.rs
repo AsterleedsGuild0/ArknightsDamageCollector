@@ -2,17 +2,20 @@
 compile_error!("This collector targets Windows x86-64. The JSONL format is platform-independent.");
 
 mod battle;
+mod protocol;
 mod record;
 mod uac;
 mod windows;
 mod worker;
 
-use battle::{Decoder, Phase};
-use record::{Recorder, RoundHistory};
+use battle::Decoder;
+use protocol::{Event, Phase};
+use record::{Observation, Recorder, RoundHistory};
 use std::{
     env,
     ffi::OsString,
-    io::{self, IsTerminal},
+    io::{self, IsTerminal, Write},
+    ops::ControlFlow,
     os::windows::io::{FromRawHandle, OwnedHandle},
     path::PathBuf,
     ptr::null,
@@ -177,14 +180,13 @@ fn collect(output: PathBuf, allow_uac: bool) -> io::Result<()> {
 
     let mut recorder = Recorder::new(output).map_err(|error| stage("prepare_capture", error))?;
     let mut monitor = Monitor::new(allow_uac);
-    let mut last = None;
+    let mut reporter = Reporter {
+        overlay: env::var_os(protocol::OVERLAY_ENV).is_some_and(|value| value == "1"),
+        last_notice: None,
+    };
     while !stopped.load(Ordering::Acquire) {
         let target = windows::discover().map_err(|error| stage("discover_process", error))?;
-        let status = monitor.step(target, &mut recorder)?;
-        if last != Some(status) {
-            eprintln!("{}", status.message());
-            last = Some(status);
-        }
+        monitor.step(target, &mut recorder, &mut reporter)?;
         thread::park_timeout(POLL_INTERVAL);
     }
     Ok(())
@@ -215,48 +217,172 @@ fn single_instance() -> io::Result<OwnedHandle> {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum Status {
+enum Notice {
     NoGame,
     Ambiguous,
     Locked,
-    Loading,
-    Preparing,
-    Starting,
     ElevatedConnecting,
-    Rechecking,
-    Capturing,
 }
 
-impl Status {
-    /// The overlay translates these lines by their text, and follows battles by the
-    /// `Preparing`, `Starting` and `Capturing` lines (`overlay/win32/src/text.rs`, `capture.rs`);
-    /// change them together.
+impl Notice {
+    /// Keep the overlay's translations of these non-lifecycle notices in sync.
     fn message(self) -> &'static str {
         match self {
             Self::NoGame => "Waiting for the official Windows client.",
             Self::Ambiguous => "Multiple game clients detected; not selecting one.",
             Self::Locked => "Client or data layout unsupported; waiting for a different process.",
-            Self::Loading => "Waiting for a battle with operator counters.",
-            Self::Preparing => "Waiting for the next battle to start.",
-            Self::Starting => "Battle started; waiting for operator counters.",
             Self::ElevatedConnecting => "Waiting for the authorized read-only worker.",
-            Self::Rechecking => "No validated frame at this tick; nothing was written.",
-            Self::Capturing => "Capturing validated damage frames.",
         }
     }
 }
 
+struct Reporter {
+    overlay: bool,
+    last_notice: Option<Notice>,
+}
+
+impl Reporter {
+    fn notice(&mut self, notice: Notice) {
+        if self.last_notice != Some(notice) {
+            eprintln!("{}", notice.message());
+            self.last_notice = Some(notice);
+        }
+    }
+
+    fn event(&mut self, event: Event) -> io::Result<()> {
+        self.last_notice = None;
+        write_event(io::stderr().lock(), self.overlay, event)
+    }
+}
+
+fn write_event(mut out: impl Write, overlay: bool, event: Event) -> io::Result<()> {
+    if overlay {
+        writeln!(
+            out,
+            "{}{}",
+            protocol::EVENT_PREFIX,
+            serde_json::to_string(&event)?
+        )
+    } else {
+        let quality = if event.estimated {
+            " Totals are estimated."
+        } else {
+            ""
+        };
+        writeln!(out, "{}{quality}", event.message())
+    }
+}
+
 enum Source {
+    Attaching,
     Local(Game, Decoder),
     Elevated(uac::Session),
 }
 
 struct Attached {
     pid: u32,
-    stream_id: u64,
     source: Source,
+    stream: Stream,
+}
+
+struct Stream {
+    id: u64,
+    sequence: u64,
+    last: Option<(u64, Phase, bool)>,
     history: RoundHistory,
-    status: Status,
+}
+
+impl Stream {
+    fn new(id: u64) -> Self {
+        Self {
+            id,
+            sequence: 0,
+            last: None,
+            history: RoundHistory::default(),
+        }
+    }
+
+    /// The connecting notice retires the last stream on the pipe. An earlier attach
+    /// attempt may already have announced this one with a Loading event.
+    fn connect_worker(&mut self, last_id: &mut u64) {
+        if self.sequence != 0 {
+            *last_id += 1;
+            *self = Self::new(*last_id);
+        }
+    }
+
+    /// Consume messages as they arrive: never collapse a pipe batch into its final phase.
+    fn dispatch(
+        &mut self,
+        messages: impl IntoIterator<Item = io::Result<Message>>,
+        mut emit: impl FnMut(Event) -> io::Result<()>,
+        mut append: impl FnMut(u64, u64, &Observation) -> io::Result<()>,
+    ) -> io::Result<ControlFlow<()>> {
+        for message in messages {
+            let message = message?;
+            self.sequence += 1;
+            let stopped = matches!(message, Message::Stopped);
+            let (phase, frame) = match message {
+                Message::Waiting | Message::Stopped => (Phase::Loading, None),
+                Message::InvalidFrame => (Phase::Rechecking, None),
+                Message::State(phase) => (phase, None),
+                Message::Frame(frame) => {
+                    let phase = if frame.ended {
+                        Phase::Settling
+                    } else if frame.operators.is_empty() {
+                        Phase::Starting
+                    } else {
+                        Phase::Capturing
+                    };
+                    (phase, Some(frame))
+                }
+                Message::Failure {
+                    stage,
+                    os_error,
+                    detail,
+                } => {
+                    let suffix = os_error
+                        .map(|code| format!(" [Win32 {code}]"))
+                        .unwrap_or_default();
+                    return Err(io::Error::other(format!(
+                        "worker/{stage}: {detail}{suffix}"
+                    )));
+                }
+            };
+            let (round_marker, estimated) = frame
+                .as_ref()
+                .map_or((0, false), |f| (f.round_marker, f.estimated));
+            let key = (round_marker, phase, estimated);
+            if self.last != Some(key) {
+                emit(Event {
+                    stream_id: self.id,
+                    sequence: self.sequence,
+                    round_marker,
+                    phase,
+                    estimated,
+                })?;
+                self.last = Some(key);
+            }
+            if frame
+                .as_ref()
+                .is_none_or(|frame| !frame.ended && frame.operators.is_empty())
+            {
+                // The overlay can drop stale rows during a gap. Even an unchanged
+                // counter table must have a fresh snapshot on returning to this battle.
+                self.history.resume();
+            }
+            if let Some(frame) = frame
+                && let Some(observation) = self.history.observe(frame)
+            {
+                append(self.id, self.sequence, observation)
+                    .map_err(|error| stage("write_capture", error))?;
+            }
+            if stopped {
+                return Ok(ControlFlow::Break(()));
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    }
 }
 
 struct Consent(bool);
@@ -292,21 +418,29 @@ impl Monitor {
         }
     }
 
-    fn step(&mut self, target: Target, recorder: &mut Recorder) -> io::Result<Status> {
+    fn step(
+        &mut self,
+        target: Target,
+        recorder: &mut Recorder,
+        reporter: &mut Reporter,
+    ) -> io::Result<()> {
         let pid = match target {
             Target::Idle => {
                 self.active = None;
                 self.rejected = None;
-                return Ok(Status::NoGame);
+                reporter.notice(Notice::NoGame);
+                return Ok(());
             }
             Target::MultipleGames => {
                 self.active = None;
-                return Ok(Status::Ambiguous);
+                reporter.notice(Notice::Ambiguous);
+                return Ok(());
             }
             Target::Game(pid) => pid,
         };
         if self.rejected == Some(pid) {
-            return Ok(Status::Locked);
+            reporter.notice(Notice::Locked);
+            return Ok(());
         }
         self.rejected = None;
         if self
@@ -314,13 +448,22 @@ impl Monitor {
             .as_ref()
             .is_none_or(|session| session.pid != pid)
         {
-            self.active = None;
-            let (source, status) = match Game::attach(pid) {
-                Ok(Some(game)) => (Source::Local(game, Decoder::default()), Status::Loading),
-                Ok(None) => return Ok(Status::Loading),
+            self.stream_id += 1;
+            self.active = Some(Attached {
+                pid,
+                source: Source::Attaching,
+                stream: Stream::new(self.stream_id),
+            });
+        }
+        let session = self.active.as_mut().expect("allocated or reused above");
+        if matches!(session.source, Source::Attaching) {
+            session.source = match Game::attach(pid) {
+                Ok(Some(game)) => Source::Local(game, Decoder::default()),
+                Ok(None) => Source::Attaching,
                 Err(failure) => {
                     if failure.error.kind() == io::ErrorKind::Unsupported {
-                        return Ok(self.reject(pid, stage(failure.stage, failure.error)));
+                        self.reject(pid, stage(failure.stage, failure.error), reporter);
+                        return Ok(());
                     }
                     if !self
                         .consent
@@ -333,7 +476,7 @@ impl Monitor {
                         "{}; asking Windows for consent to start the read-only worker once.",
                         stage(failure.stage, failure.error)
                     );
-                    let session = uac::Session::launch(pid).map_err(|error| {
+                    let worker = uac::Session::launch(pid).map_err(|error| {
                         if error.raw_os_error() == Some(1223) {
                             // The overlay rewords this message by its text
                             // (`overlay/win32/src/text.rs`).
@@ -345,90 +488,276 @@ impl Monitor {
                             stage("uac_launch", error)
                         }
                     })?;
-                    (Source::Elevated(session), Status::ElevatedConnecting)
+                    session.stream.connect_worker(&mut self.stream_id);
+                    reporter.notice(Notice::ElevatedConnecting);
+                    Source::Elevated(worker)
                 }
             };
-            self.stream_id += 1;
-            self.active = Some(Attached {
-                pid,
-                stream_id: self.stream_id,
-                source,
-                history: RoundHistory::default(),
-                status,
-            });
         }
-        let session = self.active.as_mut().expect("allocated or reused above");
-        let batch = if matches!(session.source, Source::Elevated(_)) {
-            8
-        } else {
-            1
-        };
-        for _ in 0..batch {
-            let message = match &mut session.source {
-                Source::Local(game, decoder) => match worker::sample(game, decoder) {
-                    Ok(message) => Some(message),
+        let append = |stream, seq, obs: &Observation| recorder.append(stream, seq, obs);
+        let emit = |event| reporter.event(event);
+        let result = match &mut session.source {
+            Source::Attaching => session
+                .stream
+                .dispatch([Ok(Message::Waiting)], emit, append)?,
+            Source::Local(game, decoder) => {
+                let messages = match worker::sample(game, decoder) {
+                    Ok(messages) => messages,
                     Err(error) if error.kind() == io::ErrorKind::Unsupported => {
-                        return Ok(self.reject(pid, stage("sample_frame", error)));
+                        self.reject(pid, stage("sample_frame", error), reporter);
+                        return Ok(());
                     }
                     Err(error) => return Err(stage("sample_frame", error)),
-                },
-                Source::Elevated(pipe) => {
-                    pipe.next().map_err(|error| stage("uac_channel", error))?
-                }
-            };
-            let Some(message) = message else { break };
-            session.status = match message {
-                Message::Waiting => Status::Loading,
-                Message::InvalidFrame => Status::Rechecking,
-                Message::Frame(frame, phase) => {
-                    let empty = frame.operators.is_empty();
-                    let recorded = match session.history.observe(frame) {
-                        Some(observation) => {
-                            recorder
-                                .append(session.stream_id, observation)
-                                .map_err(|error| stage("write_capture", error))?;
-                            true
-                        }
-                        None => false,
-                    };
-                    match phase {
-                        Phase::Preparation => Status::Preparing,
-                        Phase::Battle if empty && !recorded => Status::Starting,
-                        Phase::Battle => Status::Capturing,
-                    }
-                }
-                Message::Stopped => {
-                    self.active = None;
-                    return Ok(Status::Loading);
-                }
-                Message::Failure {
-                    stage,
-                    os_error,
-                    detail,
-                } => {
-                    let suffix = os_error
-                        .map(|code| format!(" [Win32 {code}]"))
-                        .unwrap_or_default();
-                    return Err(io::Error::other(format!(
-                        "worker/{stage}: {detail}{suffix}"
-                    )));
-                }
-            };
+                };
+                session.stream.dispatch(messages.map(Ok), emit, append)?
+            }
+            Source::Elevated(pipe) => {
+                let messages = std::iter::from_fn(|| {
+                    pipe.next()
+                        .map_err(|error| stage("uac_channel", error))
+                        .transpose()
+                })
+                .take(8);
+                session.stream.dispatch(messages, emit, append)?
+            }
+        };
+        if result.is_break() {
+            self.active = None;
         }
-        Ok(session.status)
+        Ok(())
     }
 
-    fn reject(&mut self, pid: u32, error: io::Error) -> Status {
+    fn reject(&mut self, pid: u32, error: io::Error, reporter: &mut Reporter) {
         eprintln!("{error}");
         self.active = None;
         self.rejected = Some(pid);
-        Status::Locked
+        reporter.notice(Notice::Locked);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn local_frame(marker: u64, empty: bool, ended: bool, estimated: bool) -> Message {
+        let mut operators = std::collections::BTreeMap::new();
+        if !empty {
+            operators.insert(
+                "char_test".into(),
+                record::OperatorDamage {
+                    physical: 50.0,
+                    arts: 0.0,
+                    true_damage: 0.0,
+                    elemental: 0.0,
+                    healing: 0.0,
+                },
+            );
+        }
+        Message::Frame(record::Frame {
+            round_marker: marker,
+            frame: 10,
+            game_seconds: 1.0,
+            ended,
+            estimated,
+            operators,
+            board: None,
+        })
+    }
+
+    #[test]
+    fn a_worker_after_an_attach_retry_never_reuses_the_retired_loading_stream() -> io::Result<()> {
+        let mut last_id = 1;
+        let mut stream = Stream::new(last_id);
+        let mut events = Vec::new();
+        let mut emit = |event: Event| {
+            events.push((event.stream_id, event.sequence, event.phase));
+            Ok(())
+        };
+        let _ = stream.dispatch([Ok(Message::Waiting)], &mut emit, |_, _, _| unreachable!())?;
+        stream.connect_worker(&mut last_id);
+        let mut rows = Vec::new();
+        let _ = stream.dispatch(
+            [
+                Ok(Message::Waiting),
+                Ok(local_frame(1, false, false, false)),
+            ],
+            emit,
+            |id, seq, _| {
+                rows.push((id, seq));
+                Ok(())
+            },
+        )?;
+        assert_eq!(
+            events,
+            [
+                (1, 1, Phase::Loading),
+                (2, 1, Phase::Loading),
+                (2, 2, Phase::Capturing)
+            ]
+        );
+        assert_eq!(rows, [(last_id, 2)]);
+        Ok(())
+    }
+
+    #[test]
+    fn pipe_batch_preserves_each_transition_and_sequences_its_snapshot() -> io::Result<()> {
+        use Phase::{Capturing, Loading, Rechecking, Settling, Spectating, Starting};
+        let messages = [
+            Message::Waiting,
+            Message::State(Starting),
+            local_frame(1, true, false, false),
+            local_frame(1, false, false, false),
+            local_frame(1, false, false, false), // redundant tick still consumes sequence 5
+            local_frame(2, false, false, false), // same phase, new round
+            local_frame(2, false, false, true),  // same phase and marker, changed quality
+            Message::State(Spectating),
+            Message::InvalidFrame,
+            local_frame(2, false, false, true),
+            local_frame(2, false, false, false),
+            local_frame(2, true, true, false), // ended takes precedence over empty
+            Message::Stopped,
+            Message::State(Starting), // belongs to no active stream after Stopped
+        ];
+        let mut events = Vec::new();
+        let mut rows = Vec::new();
+        let result = Stream::new(15).dispatch(
+            messages.into_iter().map(Ok),
+            |e| {
+                assert_eq!(e.stream_id, 15);
+                events.push((e.sequence, e.round_marker, e.phase, e.estimated));
+                Ok(())
+            },
+            |stream, seq, obs| {
+                assert_eq!(stream, 15);
+                rows.push((
+                    seq,
+                    obs.frame.round_marker,
+                    obs.frame.estimated,
+                    obs.frame.ended,
+                ));
+                Ok(())
+            },
+        )?;
+        assert!(result.is_break());
+        assert_eq!(
+            events,
+            [
+                (1, 0, Loading, false),
+                (2, 0, Starting, false),
+                (3, 1, Starting, false),
+                (4, 1, Capturing, false),
+                (6, 2, Capturing, false),
+                (7, 2, Capturing, true),
+                (8, 0, Spectating, false),
+                (9, 0, Rechecking, false),
+                (10, 2, Capturing, true),
+                (11, 2, Capturing, false),
+                (12, 2, Settling, false),
+                (13, 0, Loading, false),
+            ]
+        );
+        assert!(!rows.iter().any(|&(seq, ..)| seq == 5));
+        for &(seq, marker, phase, estimated) in &events {
+            if matches!(phase, Capturing | Settling) {
+                assert!(rows.contains(&(seq, marker, estimated, phase == Settling)));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn settlement_quality_changes_reach_both_transports_even_when_totals_match() -> io::Result<()> {
+        let messages = [
+            local_frame(1, false, false, false),
+            local_frame(1, false, true, false),
+            Message::InvalidFrame,
+            local_frame(1, false, true, true),
+            local_frame(1, false, true, true),
+        ];
+        let mut events = Vec::new();
+        let mut rows = Vec::new();
+        let result = Stream::new(1).dispatch(
+            messages.into_iter().map(Ok),
+            |event| {
+                if event.phase == Phase::Settling {
+                    events.push((event.sequence, event.estimated));
+                }
+                Ok(())
+            },
+            |_, sequence, obs| {
+                if obs.frame.ended {
+                    rows.push((sequence, obs.frame.estimated));
+                }
+                Ok(())
+            },
+        )?;
+        assert!(result.is_continue());
+        assert_eq!(events, [(2, false), (4, true)]);
+        assert_eq!(rows, events);
+        Ok(())
+    }
+
+    #[test]
+    fn fatal_worker_error_does_not_discard_earlier_transitions() {
+        let mut phases = Vec::new();
+        let result = Stream::new(1).dispatch(
+            [
+                Ok(Message::State(Phase::Paused)),
+                Ok(Message::State(Phase::Restarting)),
+                Ok(Message::Failure {
+                    stage: "sample_frame".into(),
+                    os_error: Some(5),
+                    detail: "access denied".into(),
+                }),
+            ],
+            |e| {
+                phases.push(e.phase);
+                Ok(())
+            },
+            |_, _, _| panic!("status-only message wrote a capture"),
+        );
+        assert_eq!(phases, [Phase::Paused, Phase::Restarting]);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "worker/sample_frame: access denied [Win32 5]"
+        );
+    }
+
+    #[test]
+    fn event_output_is_one_protocol_line_or_qualified_english() -> io::Result<()> {
+        let event = Event {
+            stream_id: 5,
+            sequence: 13,
+            round_marker: 2,
+            phase: Phase::Capturing,
+            estimated: true,
+        };
+        let mut line = Vec::new();
+        write_event(&mut line, true, event)?;
+        assert_eq!(
+            line,
+            format!("adc-state {}\n", serde_json::to_string(&event)?).as_bytes()
+        );
+        line.clear();
+        write_event(&mut line, false, event)?;
+        assert_eq!(
+            line,
+            format!("{} Totals are estimated.\n", event.message()).as_bytes()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_spectator_settlement_does_not_announce_a_local_finish() -> io::Result<()> {
+        let mut line = Vec::new();
+        let _ = Stream::new(1).dispatch(
+            [Ok(Message::State(Phase::Settling))],
+            |event| write_event(&mut line, false, event),
+            |_, _, _| unreachable!(),
+        )?;
+        assert_eq!(line, b"Waiting for settlement.\n");
+        Ok(())
+    }
 
     fn parse(args: &[&str]) -> io::Result<Invocation> {
         parse_args(args.iter().map(OsString::from))

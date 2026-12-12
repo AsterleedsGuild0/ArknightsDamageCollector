@@ -192,7 +192,7 @@ pub fn meter(board: &Board, cfg: &Meter, scale: f32, measure: &mut impl Measure)
     let names = rows.iter().map(|row| text::operator(&row.key).to_owned());
     let shares = rows.iter().map(|row| row.share);
     list(
-        &heading,
+        &text::qualify(&heading, board.estimated()),
         names.zip(shares).collect(),
         columns,
         [&cfg.title, &cfg.name, &cfg.value],
@@ -358,11 +358,24 @@ pub fn head(
         values = values.max(measure.width(value, &font));
     }
     let left = horizontal + names + gap;
-    let width = left + values + horizontal;
-    let height = font.line() * lines.len() as i32 + 2 * vertical;
+    let badge = row.estimated.then(text::estimated);
+    let width = (left + values + horizontal)
+        .max(badge.map_or(0, |label| 2 * horizontal + measure.width(label, &font)));
+    let height = font.line() * (lines.len() as i32 + i32::from(row.estimated)) + 2 * vertical;
     let color = Rgba::or(&cfg.text.color, TEXT);
     let mut picture = Picture::new(width, height);
     let mut top = vertical;
+    if let Some(label) = badge {
+        let bottom = top + font.line();
+        picture.text(
+            rect(horizontal, top, width - horizontal, bottom),
+            label.into(),
+            &font,
+            color,
+            Align::Left,
+        );
+        top = bottom;
+    }
     for (name, value) in lines {
         let bottom = top + font.line();
         let name_rect = rect(horizontal, top, horizontal + names, bottom);
@@ -411,7 +424,11 @@ pub fn curve(board: &Board, cfg: &Curve, scale: f32, measure: &mut impl Measure)
         .map_or(0, |label| gap + swatch + gap / 2 + label.min(10 * axis.px));
     let title_height = title.line();
     let legend_height = axis.line() * lines.len() as i32;
-    let width = pad + plot_width + legend_width + pad;
+    let heading = text::qualify(text::metric(cfg.metric), board.estimated());
+    let period = text::seconds(cfg.window_seconds);
+    let width = 2 * pad
+        + (plot_width + legend_width)
+            .max(measure.width(&heading, &title) + gap + measure.width(&period, &title));
     let height = pad + title_height + plot_height.max(legend_height) + pad;
     let mut picture = Picture::new(width, height);
     let plot = rect(
@@ -462,14 +479,14 @@ pub fn curve(board: &Board, cfg: &Curve, scale: f32, measure: &mut impl Measure)
     let title_color = Rgba::or(&cfg.title.color, TEXT);
     picture.text(
         rect(pad, pad, width - pad, pad + title_height),
-        text::metric(cfg.metric).into(),
+        heading.into_owned(),
         &title,
         title_color,
         Align::Left,
     );
     picture.text(
         rect(pad, pad, width - pad, pad + title_height),
-        text::seconds(cfg.window_seconds),
+        period,
         &title,
         title_color,
         Align::Right,
@@ -693,6 +710,70 @@ mod tests {
     }
 
     #[test]
+    fn each_numeric_widget_labels_estimates_without_relying_on_the_status_widget() {
+        use crate::{
+            capture::fixture::{event, observe},
+            protocol::{Event, Phase},
+        };
+        use std::time::Instant;
+        let mut widgets = Config::default().widgets;
+        widgets.status.common.enabled = false;
+        let now = Instant::now();
+        let mut board = Board::new(None);
+        for (n, estimated) in [(1, true), (2, false)] {
+            let frame = Event {
+                estimated,
+                ..event(n, n, Phase::Capturing)
+            };
+            observe(&mut board, frame, 1.0, 15.0, now);
+            let meters = meter(&board, &widgets.meter, 1.0, &mut Fixed);
+            let chart = curve(&board, &widgets.curve, 1.0, &mut Fixed);
+            let label = head(&board.rows()[0], &widgets.heads, 1.0, &mut Fixed).unwrap();
+            for picture in [&meters, &chart, &label] {
+                assert_eq!(
+                    texts(picture).iter().any(|t| t.contains(text::estimated())),
+                    estimated
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn file_first_gaps_break_meter_rates_and_curves_before_the_status_arrives() {
+        use crate::{
+            capture::fixture::{event, observe},
+            protocol::{Event, Phase},
+        };
+        use std::time::Instant;
+
+        let now = Instant::now();
+        let live = |seq| Event {
+            estimated: true,
+            ..event(seq, 1, Phase::Capturing)
+        };
+        let mut board = Board::new(None);
+        observe(&mut board, live(1), 9.0, 80.0, now);
+        observe(&mut board, live(2), 10.0, 100.0, now);
+        assert_eq!(board.rows()[0].dps, Some(20.0));
+
+        observe(&mut board, live(4), 11.0, 300.0, now);
+        let row = &board.rows()[0];
+        assert_eq!(row.damage, 300.0);
+        assert_eq!((row.dps, row.hps), (None, None));
+        let mut cfg = Config::default().widgets.curve;
+        for metric in [Metric::Dps, Metric::Hps, Metric::Damage] {
+            cfg.metric = metric;
+            assert!(lines(&curve(&board, &cfg, 1.0, &mut Fixed)).is_empty());
+        }
+
+        board.follow(event(3, 0, Phase::Spectating), now);
+        board.follow(live(4), now);
+        observe(&mut board, live(5), 12.0, 340.0, now);
+        let row = &board.rows()[0];
+        assert_eq!((row.dps, row.hps), (Some(40.0), Some(10.0)));
+    }
+
+    #[test]
     fn an_empty_meter_shows_only_its_title() {
         let meter = Config::default().widgets.meter;
         let picture = super::meter(&Board::new(None), &meter, 1.0, &mut Fixed);
@@ -796,6 +877,7 @@ mod tests {
         let mut heads = Config::default().widgets.heads;
         let row = capture::Row {
             key: "char_test".into(),
+            estimated: false,
             damage: 12_345.4,
             share: 0.254,
             dps: Some(1_234.0),

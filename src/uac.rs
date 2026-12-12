@@ -680,6 +680,7 @@ fn handshake_timeout() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::Phase;
 
     #[test]
     fn local_pipe_drains_queued_records_after_the_writer_closes() -> io::Result<()> {
@@ -699,12 +700,39 @@ mod tests {
         };
         assert!(session.next()?.is_none());
         assert!(wait(&signal, 0)?);
+        let phases = [
+            Phase::Preparing,
+            Phase::Starting,
+            Phase::Spectating,
+            Phase::Uncertain,
+            Phase::Paused,
+            Phase::Restarting,
+            Phase::Waiting,
+            Phase::Settling,
+        ];
         writer.send(&Message::Waiting)?;
+        for phase in phases {
+            writer.send(&Message::State(phase))?;
+        }
+        let frame = crate::record::Frame {
+            round_marker: 7,
+            frame: 91,
+            game_seconds: 3.0,
+            ended: true,
+            estimated: true,
+            operators: Default::default(),
+            board: None,
+        };
+        writer.send(&Message::Frame(frame.clone()))?;
         writer.send(&Message::InvalidFrame)?;
         writer.send(&Message::Stopped)?;
         drop(writer);
 
         assert!(matches!(session.next()?, Some(Message::Waiting)));
+        for phase in phases {
+            assert!(matches!(session.next()?, Some(Message::State(state)) if state == phase));
+        }
+        assert!(matches!(session.next()?, Some(Message::Frame(received)) if received == frame));
         assert!(matches!(session.next()?, Some(Message::InvalidFrame)));
         assert!(matches!(session.next()?, Some(Message::Stopped)));
         assert_eq!(
