@@ -43,7 +43,7 @@ GUI 和覆盖层提供英文和简体中文界面。默认跟随系统语言：�
 
 干员名称来自 MAA 的 `battle_data.json`（[MaaAssistantArknights/MaaResource](https://github.com/MaaAssistantArknights/MaaResource)，AGPL-3.0），MAA 会随每次国服更新同步它。其中每名国服干员都有简体中文名；干员上线国际服后才有英文名，在此之前英文组件显示中文名。同名但职业不同的干员（如阿米娅的几种形态）会带上职业：阿米娅（近卫）、Amiya (Guard)。GUI 启动时会下载这个文件：先从 GitHub，失败则经 jsDelivr，再失败则从设置的自定义 HTTPS 地址（如有）。“干员名称”标签页显示当前使用的名称表，可立即更新、关闭启动时的自动更新、设置自定义地址。下载内容只有确实是这种名称表时，才会替换 GUI 保存的副本，即应用数据目录下的 `operators.json`；正在运行的覆盖层要在下次启动后才显示新名称。GUI 用 `--operators` 把第一份可用的名称表传给覆盖层：先用自己的副本，否则用程序旁的 `operators.json`。损坏的名称表（例如下载中断留下的截断文件）会被跳过，GUI 会显示警告；没有可用的名称表时，干员显示为代号，例如 `ghost`。名称表问题不会让覆盖层停止：单独运行时，它依次尝试 `--operators`、同目录下的 `operators.json`，最后显示代号。
 
-将同一版的 `arknights-damage-gui`、`arknights-damage-overlay.exe`、`arknights-damage-collector.exe` 与 `operators.json`（MAA `battle_data.json` 的副本）放在同一目录。构建需要 Rust 1.90+ 和 [Bun](https://bun.sh)；Linux 上还需要 Tauri 的 WebKitGTK 依赖。Windows 上的 GUI 需要 Microsoft Edge WebView2 Runtime：Windows 11 自带；Windows 10 若没有，请从 Microsoft 安装 Evergreen Runtime。
+将同一版的 `arknights-damage-gui`、`arknights-damage-overlay.exe`、`arknights-damage-collector.exe` 与 `operators.json`（MAA `battle_data.json` 的副本）放在同一目录。构建需要 Rust 1.90+ 和支持当前锁文件的 [Bun](https://bun.sh) 1.4+。Linux 上还需要 Tauri 的 WebKitGTK 依赖。Windows 上的 GUI 需要 Microsoft Edge WebView2 Runtime：Windows 11 自带；Windows 10 若没有，请从 Microsoft 安装 Evergreen Runtime。
 
 在装有 MSVC 工具链的 Windows x64 上，进入要打包的检出目录，运行 `pwsh -File scripts/dist-windows.ps1`。脚本按锁文件构建当前代码，将未签名的便携 ZIP 写入 `dist/windows-x64/`，也可用 `-OutputDirectory` 指定目录。先完整解压，再启动 GUI。ZIP 包含三个程序、MAA 干员名称表和许可证、构建信息及 SHA-256 校验值。脚本默认从 MAA 下载名称表与许可证；也可用 `-OperatorNamesDirectory` 指定已存有 `operators.json` 和 `MAA-OPERATORS-LICENSE.txt` 的目录。脚本不会启动程序。
 

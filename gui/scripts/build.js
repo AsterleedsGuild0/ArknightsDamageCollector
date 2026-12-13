@@ -1,4 +1,12 @@
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { cwd } from 'node:process';
 import { build } from 'vite';
@@ -8,7 +16,9 @@ import { build } from 'vite';
  * @param {string} destination
  */
 function publish(source, destination) {
-  const pending = new Map(readdirSync(source, { withFileTypes: true }).map((entry) => [entry.name, entry]));
+  const pending = new Map(
+    readdirSync(source, { withFileTypes: true }).map((entry) => [entry.name, entry]),
+  );
   for (const current of readdirSync(destination, { withFileTypes: true })) {
     const next = pending.get(current.name);
     const output = join(destination, current.name);
@@ -20,7 +30,10 @@ function publish(source, destination) {
     const input = join(source, next.name);
     if (next.isDirectory()) {
       publish(input, output);
-    } else if (statSync(input).size !== statSync(output).size || !readFileSync(input).equals(readFileSync(output))) {
+    } else if (
+      statSync(input).size !== statSync(output).size ||
+      !readFileSync(input).equals(readFileSync(output))
+    ) {
       renameSync(input, output);
     }
     pending.delete(next.name);

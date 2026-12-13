@@ -19,11 +19,13 @@ if [[ "$(uname -m)" != "arm64" || "$(uname -s)" != "Darwin" ]]; then
 fi
 /usr/bin/xcrun --find swiftc >/dev/null
 cd "$PROJECT_ROOT"
+bun gui/scripts/check-bun.js
 cargo_output=$(cargo metadata --format-version 1 --no-deps --locked |
-    bun -e 'console.log((await Bun.stdin.json()).target_directory)')
+    bun -e 'import { resolve } from "node:path"; console.log(resolve((await Bun.stdin.json()).target_directory))')
+# Tauri runs Cargo from gui/src-tauri. Keep a relative target directory rooted here.
+export CARGO_TARGET_DIR="$cargo_output"
 cd gui
 unset TAURI_CONFIG
-# The upstream lockfile is retained. Use a Bun release that supports its format (1.4+).
 CHECK_CACHE=node_modules/.cache/adc-macos
 TIMEFORMAT='[package] Dependencies and check cache preparation: %3R s'
 time {

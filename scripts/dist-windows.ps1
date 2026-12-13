@@ -56,6 +56,7 @@ function Assert-WindowsExecutable([string] $Path) {
 
 Push-Location -LiteralPath $root
 try {
+    Invoke-Checked bun @('gui/scripts/check-bun.js')
     $commit = Invoke-Checked git @('rev-parse', 'HEAD')
     $dirty = [bool](Invoke-Checked git @('status', '--porcelain'))
     $label = $commit.Substring(0, 12)
@@ -71,7 +72,10 @@ try {
     }
     Push-Location -LiteralPath (Join-Path $root 'gui')
     $oldConfig = $env:TAURI_CONFIG
+    $oldTarget = $env:CARGO_TARGET_DIR
     try {
+        # Tauri runs Cargo from gui/src-tauri. Use the same target as the other executables.
+        $env:CARGO_TARGET_DIR = [IO.Path]::GetFullPath($metadata.target_directory)
         # The project checkout and Bun's cache may be on different volumes.
         Invoke-Step 'Bun install' { Invoke-Checked bun @('install', '--frozen-lockfile', '--backend=copyfile') }
         # Preserve the relative frontendDist in the checked-in configuration. In particular,
@@ -82,6 +86,7 @@ try {
                 '--target', $target, '--', '--locked')
         }
     } finally {
+        $env:CARGO_TARGET_DIR = $oldTarget
         $env:TAURI_CONFIG = $oldConfig
         Pop-Location
     }

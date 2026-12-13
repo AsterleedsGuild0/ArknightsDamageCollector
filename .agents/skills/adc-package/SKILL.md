@@ -18,6 +18,8 @@ description: Package Arknights Damage Collector for Windows x64, Linux x64 with 
 
 ## Run the repository entry point
 
+Run from the checkout root. Check `bun --version` first. The committed `gui/bun.lock` requires Bun 1.4 or newer. If the selected Bun is older, put a compatible version first on `PATH` and keep the lockfile frozen. A relative `CARGO_TARGET_DIR` is resolved from the checkout root.
+
 | Target | Entry point | Expected result |
 | --- | --- | --- |
 | Windows x64 MSVC | `pwsh -NoProfile -File scripts/dist-windows.ps1` | Portable ZIP with GUI, overlay, collector, names table, and checksums |

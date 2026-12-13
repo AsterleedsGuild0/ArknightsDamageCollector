@@ -43,6 +43,7 @@ operators_urls=(
 for tool in rustup cargo bun curl tar xz sha256sum; do
   command -v "$tool" >/dev/null || fail "missing $tool"
 done
+bun "$root/gui/scripts/check-bun.js"
 
 # llvm-mingw links the Windows builds and provides libunwind.dll.
 if [[ -z ${LLVM_MINGW:-} ]]; then
@@ -67,7 +68,9 @@ grep -qx "$target" < <(rustup target list --installed) || rustup target add "$ta
 
 cd "$root"
 cargo_output=$(cargo metadata --format-version 1 --no-deps --locked |
-  bun -e 'console.log((await Bun.stdin.json()).target_directory)')
+  bun -e 'import { resolve } from "node:path"; console.log(resolve((await Bun.stdin.json()).target_directory))')
+# Tauri runs Cargo from gui/src-tauri. Share the target directory with the Windows builds.
+export CARGO_TARGET_DIR="$cargo_output"
 echo "Building the overlay and the collector for Windows"
 PATH=$LLVM_MINGW/bin:$PATH CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER=$linker \
   cargo build --locked --release --target "$target" \
