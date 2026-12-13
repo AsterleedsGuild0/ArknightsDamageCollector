@@ -7,9 +7,9 @@
 #
 # Needs rustup with cargo, Bun, curl, tar with xz, and the Tauri WebKitGTK prerequisites. Unless
 # LLVM_MINGW names a toolchain, a pinned llvm-mingw is downloaded once, checked against its
-# SHA-256, into ${XDG_CACHE_HOME:-~/.cache}/adc-toolchain. Everything is built and downloaded
-# before the output folder changes; then each file replaces its old copy by rename, so a GUI or
-# overlay running from that folder keeps running, and other files there are left alone.
+# SHA-256, into ${XDG_CACHE_HOME:-~/.cache}/adc-toolchain. Keep the same checkout,
+# Cargo target directory and Bun installation for repeat builds. Everything is built and
+# downloaded before the output folder changes; each file is then replaced by rename.
 set -euo pipefail
 
 usage() { sed -n '2,12s/^# \{0,1\}//p' "$0"; }
@@ -43,6 +43,7 @@ operators_urls=(
 for tool in rustup cargo bun curl tar xz sha256sum; do
   command -v "$tool" >/dev/null || fail "missing $tool"
 done
+bun "$root/gui/scripts/check-bun.js"
 
 # llvm-mingw links the Windows builds and provides libunwind.dll.
 if [[ -z ${LLVM_MINGW:-} ]]; then
@@ -66,20 +67,29 @@ unwind=$LLVM_MINGW/x86_64-w64-mingw32/bin/libunwind.dll
 grep -qx "$target" < <(rustup target list --installed) || rustup target add "$target"
 
 cd "$root"
+cargo_output=$(cargo metadata --format-version 1 --no-deps --locked |
+  bun -e 'import { resolve } from "node:path"; console.log(resolve((await Bun.stdin.json()).target_directory))')
+# Tauri runs Cargo from gui/src-tauri. Share the target directory with the Windows builds.
+export CARGO_TARGET_DIR="$cargo_output"
 echo "Building the overlay and the collector for Windows"
 PATH=$LLVM_MINGW/bin:$PATH CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER=$linker \
   cargo build --locked --release --target "$target" \
   -p arknights-damage-collector -p arknights-damage-overlay
 echo "Building the GUI"
-(cd gui && bun install --frozen-lockfile && bun run tauri build --no-bundle -- --locked)
+(
+  cd gui
+  unset TAURI_CONFIG
+  bun install --frozen-lockfile
+  bun --bun run tauri build --ci --no-bundle --no-sign -- --locked
+)
 
 # Staged inside the output folder, so the renames below stay on one file system.
 mkdir -p "$out"
 stage=$(mktemp -d "$out/.dist-linux.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
-cp "target/$target/release/arknights-damage-overlay.exe" \
-  "target/$target/release/arknights-damage-collector.exe" \
-  target/release/arknights-damage-gui "$unwind" "$stage/"
+cp "$cargo_output/$target/release/arknights-damage-overlay.exe" \
+  "$cargo_output/$target/release/arknights-damage-collector.exe" \
+  "$cargo_output/release/arknights-damage-gui" "$unwind" "$stage/"
 
 echo "Downloading operators.json"
 for url in "${operators_urls[@]}"; do

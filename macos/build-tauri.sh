@@ -18,17 +18,40 @@ if [[ "$(uname -m)" != "arm64" || "$(uname -s)" != "Darwin" ]]; then
     exit 1
 fi
 /usr/bin/xcrun --find swiftc >/dev/null
-cd "$PROJECT_ROOT/gui"
-# The upstream lockfile is retained. Use a Bun release that supports its format (1.4+).
-bun install --frozen-lockfile
-bun run typecheck
-bun run lint
-bun run tauri build --bundles app -- --locked
+cd "$PROJECT_ROOT"
+bun gui/scripts/check-bun.js
+cargo_output=$(cargo metadata --format-version 1 --no-deps --locked |
+    bun -e 'import { resolve } from "node:path"; console.log(resolve((await Bun.stdin.json()).target_directory))')
+# Tauri runs Cargo from gui/src-tauri. Keep a relative target directory rooted here.
+export CARGO_TARGET_DIR="$cargo_output"
+cd gui
+unset TAURI_CONFIG
+CHECK_CACHE=node_modules/.cache/adc-macos
+TIMEFORMAT='[package] Dependencies and check cache preparation: %3R s'
+time {
+    bun install --frozen-lockfile
+    /usr/bin/python3 -B "$PROJECT_ROOT/macos/frontend_cache.py" "$CHECK_CACHE" "$(bun --version)"
+}
+TIMEFORMAT='[package] Frontend typecheck: %3R s'
+time bun run typecheck --incremental --tsBuildInfoFile "$CHECK_CACHE/vue.tsbuildinfo"
+TIMEFORMAT='[package] Frontend lint: %3R s'
+time bun run lint --cache --cache-strategy content --cache-location "$CHECK_CACHE/eslint"
+# Tauri runs the production preparation hook before Cargo. Cargo reports its own elapsed time.
+TIMEFORMAT='[package] Tauri build (includes preparation and Cargo): %3R s'
+time bun --bun run tauri build --ci --no-bundle -- --locked
+TIMEFORMAT='[package] Tauri app bundle: %3R s'
+time bun --bun run tauri bundle --ci --bundles app
 # Sign the new GUI bundle only; do not use --deep or re-sign the nested reader.
-APP="$PROJECT_ROOT/target/release/bundle/macos/Arknights Damage Collector.app"
-/usr/bin/codesign --force --sign - --timestamp=none "$APP"
-/usr/bin/codesign --verify --strict "$APP"
+APP="$cargo_output/release/bundle/macos/Arknights Damage Collector.app"
+TIMEFORMAT='[package] App signing: %3R s'
+time /usr/bin/codesign --force --sign - --timestamp=none "$APP"
+TIMEFORMAT='[package] Strict app signature verification: %3R s'
+time /usr/bin/codesign --verify --strict "$APP"
 # Check the final package, including the collector fingerprint, after bundling.
 RUNTIME="$APP/Contents/Resources/MacOSRuntime"
-"$RUNTIME/NativeBridge" --resources "$RUNTIME" --check-existing
-echo "Built: $PROJECT_ROOT/target/release/bundle/macos/Arknights Damage Collector.app"
+TIMEFORMAT='[package] Bundled runtime verification: %3R s'
+time {
+    /usr/bin/codesign --verify --strict "$RUNTIME/NativeBridge"
+    "$RUNTIME/NativeBridge" --resources "$RUNTIME" --check-existing
+}
+echo "Built: $APP"
