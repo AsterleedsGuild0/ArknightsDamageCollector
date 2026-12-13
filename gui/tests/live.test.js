@@ -298,6 +298,26 @@ for (const queued of [false, true]) {
   });
 }
 
+test('a skipped layout notice cannot dismiss a newer save failure', () => {
+  const store = freshSettings();
+  store.applyLayout({ meter: { scale: 1.2 } }, 2);
+  store.layoutError(new Error('failed to save 1.3'));
+  for (const [layout, sequence] of [
+    [{ meter: { scale: 1.1 } }, 1],
+    [{ meter: { scale: 1.2 } }, 2],
+    [{ meter: {} }, 3],
+  ]) {
+    store.applyLayout(layout, sequence);
+    expect(store.error).toBe('failed to save 1.3');
+    expect(store.saved.overlay.widgets.meter.scale).toBe(1.2);
+    expect(store.draft.overlay.widgets.meter.scale).toBe(1.2);
+  }
+  store.applyLayout({ meter: { scale: 1.3 } }, 4);
+  expect(store.error).toBeNull();
+  expect(store.saved.overlay.widgets.meter.scale).toBe(1.3);
+  expect(store.dirty).toBe(false);
+});
+
 test('a refused stale undo leaves the new drag intact when its notification arrives', async () => {
   const store = freshSettings(customized);
   onSave = (args) => receipt(args, 2);

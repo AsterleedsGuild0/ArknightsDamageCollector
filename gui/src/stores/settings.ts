@@ -89,6 +89,7 @@ export const useSettingsStore = defineStore('settings', () => {
 
   function mergeLayout(layout: Layout, sequence?: number) {
     if (!saved.value || !draft.value) return;
+    let accepted = false;
     for (const id of positionedIds) {
       const coords = layout[id];
       if (!coords) continue;
@@ -104,9 +105,11 @@ export const useSettingsStore = defineStore('settings', () => {
         }
         if (form[key] === current[key]) form[key] = next;
         current[key] = next;
+        accepted = true;
       }
     }
-    layoutFailure.value = null;
+    // A delayed or duplicate notice cannot confirm a subsequent failed save.
+    if (accepted) layoutFailure.value = null;
   }
 
   async function load() {
