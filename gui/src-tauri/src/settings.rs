@@ -319,7 +319,11 @@ impl Settings {
         restore: Option<RestoreScope>,
     ) -> (OverlayConfig, OverlayConfig) {
         let mut edits = self.take_layout(base);
-        let mut current = disk.take_layout(&OverlayConfig::new());
+        // The form displays clamped coordinates. Retain the original numbers on disk
+        // unless the user changes them, without sending them to the live overlay.
+        let current = disk.take_layout_where(|_, key, value| {
+            (coordinate_range(key).is_some() && value.is_number()) || valid_coordinate(key, value)
+        });
         // A reset touches only its own fields. Preserve disk-only widget options on
         // a position reset and keep other tabs intact on both kinds of reset.
         if let Some(scope) = restore {
@@ -333,14 +337,16 @@ impl Settings {
             }
             *self = disk;
         }
-        for (id, fields) in &edits {
-            if let Some(saved) = current.get_mut(id).and_then(Value::as_object_mut) {
-                saved.retain(|key, _| fields.get(key).is_none());
-            }
-        }
         self.merge_layout(edits.clone());
         let update = self.overlay.clone();
-        self.merge_layout(current);
+        for (id, fields) in current {
+            if let Value::Object(fields) = fields {
+                let widget = object(object(&mut self.overlay, "widgets"), &id);
+                for (key, value) in fields {
+                    widget.entry(key).or_insert(value);
+                }
+            }
+        }
         (update, edits)
     }
 
@@ -363,8 +369,14 @@ impl Settings {
         }
     }
 
-    /// Remove placed coordinates, returning the numeric ones not equal to `base`.
+    /// Remove placed coordinates, returning only valid changes to send to the overlay.
     fn take_layout(&mut self, base: &OverlayConfig) -> OverlayConfig {
+        self.take_layout_where(|id, key, value| {
+            valid_coordinate(key, value) && Some(value) != base.get(id).and_then(|w| w.get(key))
+        })
+    }
+
+    fn take_layout_where(&mut self, keep: impl Fn(&str, &str, &Value) -> bool) -> OverlayConfig {
         let mut layout = OverlayConfig::new();
         if let Some(widgets) = self
             .overlay
@@ -376,8 +388,7 @@ impl Settings {
                     let mut edits = Map::new();
                     for key in COORDINATES {
                         if let Some(value) = widget.remove(key)
-                            && valid_coordinate(key, &value)
-                            && Some(&value) != base.get(id).and_then(|widget| widget.get(key))
+                            && keep(id, key, &value)
                         {
                             edits.insert(key.into(), value);
                         }
@@ -810,6 +821,57 @@ mod tests {
             Value::Object(form.overlay),
             serde_json::json!({"widgets":{"meter":{"x":0.7,"scale":2,"maxRows":5}}})
         );
+    }
+
+    #[test]
+    fn unedited_hand_set_coordinates_survive_saves_and_position_reset() {
+        let dir = scratch("preserve-ranges");
+        let path = dir.join(FILE_NAME);
+        let mut order = LayoutOrder::default();
+        let disk = Settings {
+            overlay: serde_json::from_str(
+                r#"{"widgets":{"meter":{"scale":0.1,"x":1.2,"y":-0.1}}}"#,
+            )
+            .unwrap(),
+            ..Settings::default()
+        };
+        save(&path, &disk).unwrap();
+        let mut form = Settings {
+            language: Language::English,
+            ..Settings::default()
+        };
+        let base: OverlayConfig =
+            serde_json::from_str(r#"{"meter":{"scale":0.25,"x":1,"y":0}}"#).unwrap();
+        form.merge_layout(base.clone());
+        let (update, _, _, edits) = order
+            .save_form(&path, &mut form, &base, None, None)
+            .unwrap();
+        assert!(edits.is_empty());
+        assert_eq!(update["widgets"]["meter"], serde_json::json!({}));
+        assert_eq!(load(&path).unwrap().overlay, disk.overlay);
+
+        form.merge_layout(
+            serde_json::from_str(r#"{"meter":{"scale":0.25,"x":0.01,"y":0.2}}"#).unwrap(),
+        );
+        let scale = serde_json::from_str(r#"{"meter":{"scale":0.25}}"#).unwrap();
+        let (update, _, _, _) = order
+            .save_form(
+                &path,
+                &mut form,
+                &scale,
+                Some(RestoreScope::Positions),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            update["widgets"]["meter"],
+            serde_json::json!({"x":0.01,"y":0.2})
+        );
+        assert_eq!(
+            load(&path).unwrap().overlay["widgets"]["meter"],
+            serde_json::json!({"scale":0.1,"x":0.01,"y":0.2})
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
