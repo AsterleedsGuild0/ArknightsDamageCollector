@@ -11,6 +11,30 @@ use std::{
     time::Instant,
 };
 
+// Pausing freezes observations, but process and connection diagnostics stay live.
+pub fn live_phase(
+    board: &Board,
+    has_game: bool,
+    paused: bool,
+    raw: Option<&str>,
+    problem: Option<String>,
+) -> (&'static str, Option<String>) {
+    let phase = match raw {
+        _ if paused => "paused",
+        Some("Client or data layout unsupported; waiting for a different process.") => "error",
+        Some("Waiting for the authorized read-only worker.") => "starting",
+        Some("Waiting for the official Windows client." | crate::capture::MULTIPLE_GAMES) => {
+            "waitingGame"
+        }
+        _ => board.live_phase(has_game),
+    };
+    let detail = problem.or_else(|| {
+        raw.filter(|line| *line != "Waiting for the official Windows client.")
+            .map(|line| text::collector_line(line).to_owned())
+    });
+    (phase, detail)
+}
+
 enum Line {
     State(Event),
     Other(String),
@@ -145,6 +169,21 @@ mod tests {
         capture::fixture::{event, observe},
         protocol::Phase,
     };
+
+    #[test]
+    fn pausing_preserves_current_diagnostics_without_resuming_the_display() {
+        let board = Board::new(None);
+        for line in [
+            crate::capture::MULTIPLE_GAMES,
+            "Client or data layout unsupported; waiting for a different process.",
+            "Waiting for the authorized read-only worker.",
+        ] {
+            let (phase, detail) = live_phase(&board, true, true, Some(line), None);
+            assert_eq!(phase, "paused");
+            assert_eq!(detail.as_deref(), Some(text::collector_line(line)));
+        }
+        assert_eq!(live_phase(&board, true, true, None, None), ("paused", None));
+    }
 
     fn wire(event: Event) -> String {
         format!(

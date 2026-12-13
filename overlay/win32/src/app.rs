@@ -385,23 +385,14 @@ impl App {
     }
 
     fn live_phase(&self) -> (&'static str, Option<String>) {
-        if self.paused.is_some() {
-            return ("paused", self.problem.clone());
-        }
         let raw = self.collector.notice(&self.board);
-        let phase = match raw {
-            Some("Client or data layout unsupported; waiting for a different process.") => "error",
-            Some("Waiting for the authorized read-only worker.") => "starting",
-            Some("Waiting for the official Windows client." | capture::MULTIPLE_GAMES) => {
-                "waitingGame"
-            }
-            _ => self.board.live_phase(self.game.is_some()),
-        };
-        let detail = self.problem.clone().or_else(|| {
-            raw.filter(|line| *line != "Waiting for the official Windows client.")
-                .map(|line| text::collector_line(line).to_owned())
-        });
-        (phase, detail)
+        crate::status::live_phase(
+            &self.board,
+            self.game.is_some(),
+            self.paused.is_some(),
+            raw,
+            self.problem.clone(),
+        )
     }
 
     fn emit_live(&mut self) {
@@ -575,7 +566,7 @@ impl App {
             self.rebuild = false;
             self.base = base;
             let status = self.problem.clone().unwrap_or_else(|| {
-                if self.paused.is_some() {
+                if self.paused.is_some() && self.collector.notice(&self.board).is_none() {
                     text::paused().to_owned()
                 } else {
                     self.collector.status(&self.board).into_owned()

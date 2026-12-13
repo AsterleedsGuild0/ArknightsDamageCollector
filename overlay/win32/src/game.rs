@@ -25,7 +25,7 @@ use windows_sys::{
     core::BOOL,
 };
 
-const GAME_EXE: &str = "Arknights.exe";
+use crate::clients::{self, GAME_EXE, Target};
 const GAME_CLASS: &str = "UnityWndClass";
 
 pub enum Lookup {
@@ -105,9 +105,15 @@ pub fn is_foreground(hwnd: HWND) -> bool {
 
 /// Restores a minimized game window and brings it forward.
 pub fn show(hwnd: HWND) {
-    // SAFETY: `hwnd` is checked with IsWindow; Win32 calls ignore stale handles safely.
+    // A second process can exist before it has a visible Unity window or a
+    // collector notice. On ambiguity or a failed snapshot, leave both alone.
+    let Ok(Target::Game(only)) = clients::discover() else {
+        return;
+    };
+    let mut owner = 0;
+    // SAFETY: The PID out pointer is valid. Ignore a stale or reassigned window.
     unsafe {
-        if IsWindow(hwnd) == 0 {
+        if GetWindowThreadProcessId(hwnd, &mut owner) == 0 || owner != only {
             return;
         }
         if IsIconic(hwnd) != 0 {

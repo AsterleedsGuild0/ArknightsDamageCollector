@@ -10,7 +10,7 @@ use std::ptr::null;
 
 use windows_sys::Win32::Foundation::{
     CompareObjectHandles, ERROR_ACCESS_DENIED, ERROR_BAD_LENGTH, ERROR_INVALID_PARAMETER,
-    ERROR_NO_MORE_FILES, ERROR_PARTIAL_COPY, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+    ERROR_PARTIAL_COPY, INVALID_HANDLE_VALUE, STILL_ACTIVE,
 };
 use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows_sys::Win32::Security::Cryptography::{
@@ -24,8 +24,7 @@ use windows_sys::Win32::Security::WinTrust::{
 };
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, PROCESSENTRY32W,
-    Process32FirstW, Process32NextW, TH32CS_SNAPMODULE, TH32CS_SNAPPROCESS,
+    MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
 };
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
@@ -34,39 +33,12 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::battle::{Image, Memory};
 
-const GAME_EXE: &str = "Arknights.exe";
+#[path = "clients.rs"]
+mod clients;
+use clients::{GAME_EXE, end_of_snapshot, snapshot, wide_eq_ascii, wide_prefix};
+pub(crate) use clients::{Target, discover};
 const GAME_ASSEMBLY: &str = "GameAssembly.dll";
 const PUBLISHER: &str = "Shanghai Hypergryph Network Technology Co., Ltd.";
-
-pub(crate) enum Target {
-    Idle,
-    MultipleGames,
-    Game(u32),
-}
-
-pub(crate) fn discover() -> io::Result<Target> {
-    let snapshot = snapshot(TH32CS_SNAPPROCESS, 0)?;
-    let handle = snapshot.as_raw_handle();
-    let mut entry = PROCESSENTRY32W {
-        dwSize: size_of::<PROCESSENTRY32W>() as u32,
-        ..Default::default()
-    };
-    let mut target = Target::Idle;
-    // SAFETY: The snapshot is owned and the writable entry has its required size.
-    let mut present = unsafe { Process32FirstW(handle, &mut entry) };
-    while present != 0 {
-        if wide_eq_ascii(wide_prefix(&entry.szExeFile), GAME_EXE) {
-            target = match target {
-                Target::Idle => Target::Game(entry.th32ProcessID),
-                _ => Target::MultipleGames,
-            };
-        }
-        // SAFETY: The same valid snapshot and sized entry are reused.
-        present = unsafe { Process32NextW(handle, &mut entry) };
-    }
-    end_of_snapshot()?;
-    Ok(target)
-}
 
 #[derive(Debug)]
 pub(crate) struct AttachFailure {
@@ -237,26 +209,6 @@ fn process_image_name(process: &OwnedHandle) -> io::Result<Vec<u16>> {
     Ok(name)
 }
 
-fn snapshot(flags: u32, pid: u32) -> io::Result<OwnedHandle> {
-    // SAFETY: ToolHelp accepts these flags and PID values without borrowing any memory.
-    let handle = unsafe { CreateToolhelp32Snapshot(flags, pid) };
-    if handle == INVALID_HANDLE_VALUE {
-        Err(io::Error::last_os_error())
-    } else {
-        // SAFETY: A successful snapshot returns a new owned CloseHandle handle.
-        Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
-    }
-}
-
-fn end_of_snapshot() -> io::Result<()> {
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
-        Ok(())
-    } else {
-        Err(error)
-    }
-}
-
 fn assembly_image(pid: u32, expected: &[u16]) -> io::Result<Option<Image>> {
     let snapshot = match snapshot(TH32CS_SNAPMODULE, pid) {
         Err(e)
@@ -414,17 +366,6 @@ impl Drop for TrustState {
         self.0.dwStateAction = WTD_STATEACTION_CLOSE;
         self.call();
     }
-}
-
-fn wide_prefix(terminated: &[u16]) -> &[u16] {
-    terminated.split(|&c| c == 0).next().unwrap_or_default()
-}
-
-fn wide_eq_ascii(wide: &[u16], ascii: &str) -> bool {
-    wide.len() == ascii.len()
-        && wide.iter().zip(ascii.bytes()).all(|(&left, right)| {
-            u8::try_from(left).is_ok_and(|left| left.eq_ignore_ascii_case(&right))
-        })
 }
 
 fn unsupported(message: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
