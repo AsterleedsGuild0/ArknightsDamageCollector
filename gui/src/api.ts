@@ -163,6 +163,8 @@ export interface LiveSnapshot {
   sessionId: number;
   /** The process reporting status, independent of the retained battle. */
   overlayId?: number;
+  /** The launcher reissued the last board without observing new counters. */
+  launcherTransition: boolean;
   phase: LivePhase;
   detail: string | null;
   diagnostic?: string | null;

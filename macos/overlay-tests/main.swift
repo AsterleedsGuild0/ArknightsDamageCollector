@@ -316,6 +316,20 @@ do {
     ])
     dualHistory.observe(dualSnap, now: 1)
     dualSnap.gameSeconds = 2; dualHistory.observe(dualSnap, now: 2)
+    for metric in ["dps", "hps", "damage"] {
+        config.replace(["widgets": ["curve": ["metric": metric, "series": "total", "palette": ["#FF0000"]]]])
+        let picture = overlayCurve(dualHistory, widget: config.widget("curve"), chinese: false)
+        let lines = picture.operations.compactMap { op -> NSColor? in
+            if case let .line(points, color, _, _) = op, points.count > 1 { return color }
+            return nil
+        }
+        try expect(lines == [overlayColor("#FF0000")], "Single-axis total \(metric) uses the first palette slot")
+        try expect(picture.operations.contains { op in
+            if case let .fill(_, color, _) = op { return color == overlayColor("#FF0000") }
+            return false
+        }, "The total legend matches the configured line")
+    }
+    config.replace([:])
     var dualCurveValues = config.widget("curve").values
     dualCurveValues["dualAxis"] = true
     dualCurveValues["series"] = "operators"
@@ -343,6 +357,26 @@ do {
                "A confirmed same-time correction replaces the cumulative endpoint")
     try expect(onlyHealing.series(metric: "hps", total: true, window: 60).1[0].points.last?.1 == nil,
                "Meter retention cannot fabricate a rolling settlement rate")
+    for (configured, expected) in [(nil, "#6EE7B7"), ("#000000", "#000000"), ("#10203080", "#10203080")] {
+        for mixed in [true, false] {
+            var meter: [String: Any] = ["background": "#6EE7B7", "columns": ["damage": mixed, "dps": mixed, "hps": true]]
+            if let configured { meter["value"] = ["color": configured] }
+            config.replace(["widgets": ["meter": meter]])
+            let pic = overlayMeter(dualSnap, widget: config.widget("meter"), chinese: false)
+            let labels = pic.operations.compactMap { op -> (String, NSColor)? in
+                if case let .text(text, _, style, _) = op { return (text, style.color) }
+                return nil
+            }
+            let color = overlayColor(expected)
+            try expect(labels.contains { $0.0 == "500/s" && $0.1 == color }, "Healing cells respect the chosen value color")
+            if !mixed {
+                try expect(labels.contains { $0.0 == "600" && $0.1 == color } &&
+                           labels.contains { $0.0 == "600 · 500/s" && $0.1 == color },
+                           "Healing totals and summary use the same value color as HPS")
+            }
+        }
+    }
+    config.replace([:])
     var hpsOnlyMeterValues = config.widget("meter").values
     hpsOnlyMeterValues["columns"] = ["damage": false, "dps": false, "hps": true, "share": true]
     let hpsOnlyMeterText = overlayMeter(dualSnap, widget: OverlayWidget(id: "meter", values: hpsOnlyMeterValues), chinese: true).operations.compactMap { op -> String? in

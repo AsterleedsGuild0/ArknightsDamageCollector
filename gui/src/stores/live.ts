@@ -58,9 +58,10 @@ export interface LiveRoundRecord {
 const MAX_HISTORY_ROUNDS = 19;
 
 // The launcher can reissue the frozen display with a newer revision while
-// stopping or restarting. These messages contain no new counter observation.
+// stopping or restarting. A producer's error or starting notice, however,
+// can accompany a new measurement from the same poll.
 function statusOnly(value: LiveSnapshot) {
-  return ['paused', 'stopped', 'starting', 'error'].includes(value.phase);
+  return value.launcherTransition || value.phase === 'paused';
 }
 
 type Measurements = Pick<
@@ -134,6 +135,7 @@ export const useLiveStore = defineStore('live', () => {
   const isMacos = computed(() => platform.value === 'macos');
   const snapshot = shallowRef<LiveSnapshot>({
     sessionId: 0,
+    launcherTransition: false,
     phase: 'stopped',
     detail: null,
     revision: 0,
@@ -156,7 +158,16 @@ export const useLiveStore = defineStore('live', () => {
   const peakDps = ref<number | null>(null);
   const peakHps = ref<number | null>(null);
   const operatorPeaks = shallowRef<Record<string, OperatorPeak>>({});
-  const history = shallowRef<LiveRoundRecord[]>([]);
+  const retainedRounds = shallowRef<LiveRoundRecord[]>([]);
+  const history = computed(() => {
+    const entries = retainedRounds.value;
+    if (entries.length <= MAX_HISTORY_ROUNDS) return entries;
+    // A paused board can already have a settlement. Keep all prior rounds
+    // selectable until the board retires or the launcher stops the feed.
+    return snapshot.value.launcherTransition
+      ? entries.slice(0, MAX_HISTORY_ROUNDS)
+      : entries.slice(1);
+  });
   const failure = ref<unknown>(null);
   const busy = ref(false);
   const error = computed(() => (failure.value === null ? null : errorText(failure.value)));
@@ -236,7 +247,12 @@ export const useLiveStore = defineStore('live', () => {
       next.groupState === 'ended' &&
       (prev.groupState === 'carriedForward' || prev.groupState === 'ended');
     const boundary = changedRound || (clockReset && !correction);
-    if (boundary) saveRound(prev);
+    if (boundary) {
+      saveRound(prev);
+      // A newer amendment can make saveRound skip the frozen board.
+      if (retainedRounds.value.length > MAX_HISTORY_ROUNDS)
+        retainedRounds.value = retainedRounds.value.slice(0, MAX_HISTORY_ROUNDS);
+    }
     const attributionChanged = next.estimated !== prev.estimated;
     if (boundary || next.rows.length === 0 || attributionChanged) {
       plottedSegment = null;
@@ -249,13 +265,13 @@ export const useLiveStore = defineStore('live', () => {
     // Retention can expire while spectating. A newer observation of the same
     // local round replaces its archived result, even if the first update is settlement.
     const held = next.rows.length
-      ? history.value.find(
+      ? retainedRounds.value.find(
           (entry) => entry.snapshot.sessionId === next.sessionId && entry.round === next.round,
         )
       : undefined;
     if (held) {
       if (statusOnly(next)) return;
-      history.value = history.value.filter((entry) => entry !== held);
+      retainedRounds.value = retainedRounds.value.filter((entry) => entry !== held);
       // The archive can include an earlier same-poll settlement that already
       // invalidated the peak on the visible board.
       const endpoint =
@@ -347,7 +363,7 @@ export const useLiveStore = defineStore('live', () => {
 
   function saveRound(value: LiveSnapshot) {
     if (value.round === null || !value.rows.length) return;
-    const entries = [...history.value];
+    const entries = [...retainedRounds.value];
     const index = entries.findIndex(
       (item) => item.snapshot.sessionId === value.sessionId && item.round === value.round,
     );
@@ -394,7 +410,10 @@ export const useLiveStore = defineStore('live', () => {
     // The overlay can retire B before switching the visible board from A to C.
     // Both producers number rounds monotonically within a GUI session.
     entries.sort((a, b) => b.snapshot.sessionId - a.snapshot.sessionId || b.round - a.round);
-    history.value = entries.slice(0, MAX_HISTORY_ROUNDS);
+    const newest = entries[0];
+    const onDisplay =
+      newest.snapshot.sessionId === current.sessionId && newest.round === current.round;
+    retainedRounds.value = entries.slice(0, MAX_HISTORY_ROUNDS + (onDisplay ? 1 : 0));
   }
 
   async function ensureSubscribed(): Promise<boolean> {

@@ -1,6 +1,7 @@
 import AppKit
 
 struct OverlayTextStyle {
+    static let defaultColor = overlayColor("#ECEEF0")
     let font: NSFont
     let color: NSColor
     var line: CGFloat { ceil(font.pointSize * 1.5) }
@@ -30,7 +31,7 @@ struct OverlayTextStyle {
         } else {
             font = fallback
         }
-        color = overlayColor(source["color"] as? String ?? "#ECEEF0")
+        color = (source["color"] as? String).map(overlayColor) ?? Self.defaultColor
     }
 
     func width(_ value: String) -> CGFloat {
@@ -179,7 +180,10 @@ func overlayMeter(_ snapshot: LivePresentation, widget: OverlayWidget, chinese: 
     headerSource["bold"] = true
     let baseHeader = OverlayTextStyle(headerSource, scale: scale)
     let header = OverlayTextStyle(font: baseHeader.font, color: value.color.withAlphaComponent(value.color.alphaComponent * 0.62))
-    let hpsHeader = OverlayTextStyle(font: baseHeader.font, color: overlayColor("#6EE7B7").withAlphaComponent(0.86))
+    // Shared settings always include a value color. Use the healing accent
+    // only while that color is still the default.
+    let healingColor = value.color == OverlayTextStyle.defaultColor ? overlayColor("#6EE7B7") : value.color
+    let hpsHeader = OverlayTextStyle(font: baseHeader.font, color: healingColor.withAlphaComponent(healingColor.alphaComponent * 0.86))
 
     let nameWidth = max(80 * scale, min(250 * scale, rows.map { name.width(displayName($0)) }.max() ?? 0))
     let widths = fields.map { field -> CGFloat in
@@ -231,7 +235,7 @@ func overlayMeter(_ snapshot: LivePresentation, widget: OverlayWidget, chinese: 
     summarySource["size"] = (overlayNumber(summarySource["size"]) ?? 16) * 0.82
     summarySource["bold"] = true
     let baseSummary = OverlayTextStyle(summarySource, scale: scale, monospacedDigits: true)
-    let summaryColor = hpsOnly ? overlayColor("#6EE7B7") : value.color.withAlphaComponent(value.color.alphaComponent * 0.82)
+    let summaryColor = hpsOnly ? healingColor : value.color.withAlphaComponent(value.color.alphaComponent * 0.82)
     let summaryStyle = OverlayTextStyle(font: baseSummary.font, color: summaryColor)
     let summaryWidth = teamSummary.map { summaryStyle.width($0) + gap } ?? 0
 
@@ -251,7 +255,7 @@ func overlayMeter(_ snapshot: LivePresentation, widget: OverlayWidget, chinese: 
     let barRadius = 4 * scale
     let mutedName = OverlayTextStyle(font: name.font, color: name.color.withAlphaComponent(name.color.alphaComponent * 0.52))
     let mutedValue = OverlayTextStyle(font: value.font, color: value.color.withAlphaComponent(value.color.alphaComponent * 0.45))
-    let hpsValueStyle = OverlayTextStyle(font: value.font, color: overlayColor("#6EE7B7"))
+    let hpsValueStyle = OverlayTextStyle(font: value.font, color: healingColor)
 
     let peakDamage = rows.map(\.total).max() ?? 0
     let peakHealing = rows.compactMap(\.healing).max() ?? 0
@@ -410,9 +414,7 @@ func overlayCurve(_ history: OverlayHistory, widget: OverlayWidget, chinese: Boo
         let (singleStart, series) = history.series(metric: metric, total: totalMode, window: window, limit: palette.count)
         start = singleStart
         for (idx, line) in series.enumerated() {
-            let color = totalMode
-                ? (metric == "hps" ? hpsAccent : dpsAccent)
-                : palette[idx % palette.count]
+            let color = palette[idx % palette.count]
             let label = line.id == "total" ? overlayLabel("total", chinese: chinese) : line.name
             let latest = metric == "damage"
                 ? overlayGrouped(line.points.last?.1)

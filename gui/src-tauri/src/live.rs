@@ -20,6 +20,9 @@ pub struct Snapshot {
     // The process reporting status may differ from the owner of the retained totals.
     #[serde(skip_deserializing)]
     overlay_id: u64,
+    // Only the launcher replays a cached board on start, stop or exit.
+    #[serde(skip_deserializing)]
+    launcher_transition: bool,
     #[serde(default)]
     pub archive_only: bool,
     pub phase: String,
@@ -393,6 +396,7 @@ impl State {
 
     /// Keep the last measured totals (and their session ID) until a new frame arrives.
     fn transition(&mut self, phase: &str, diagnostic: Option<&str>, detail: Option<String>) {
+        self.snapshot.launcher_transition = true;
         self.snapshot.phase = phase.into();
         self.snapshot.diagnostic = diagnostic.map(str::to_owned);
         if self.snapshot.group_state.as_deref() == Some("active") {
@@ -455,6 +459,7 @@ impl Feed {
         snapshot.revision = state.snapshot.revision;
         snapshot.session_id = generation;
         snapshot.overlay_id = state.snapshot.overlay_id;
+        snapshot.launcher_transition = false;
         if snapshot.archive_only {
             // Forward the archive amendment, but never cache it as the current
             // board for a new subscriber, a restart or an exit transition.
@@ -689,6 +694,29 @@ mod tests {
     }
 
     #[test]
+    fn producer_diagnostics_are_distinct_from_launcher_replays() {
+        let feed = Feed::default();
+        let generation = feed.begin(1);
+        for phase in ["starting", "error"] {
+            let value = serde_json::json!({
+                "phase": phase, "revision": 1, "rows": [], "launcherTransition": true
+            });
+            let snapshot = serde_json::from_value::<Snapshot>(value).unwrap();
+            assert!(!snapshot.launcher_transition);
+            feed.publish(generation, snapshot);
+            let state = feed.0.lock().unwrap();
+            let sent = serde_json::to_value(&state.snapshot).unwrap();
+            assert_eq!(sent["phase"], phase);
+            assert_eq!(sent["launcherTransition"], false);
+        }
+        feed.fail(generation, "silentExit", None);
+        let state = feed.0.lock().unwrap();
+        let sent = serde_json::to_value(&state.snapshot).unwrap();
+        assert_eq!(sent["phase"], "error");
+        assert_eq!(sent["launcherTransition"], true);
+    }
+
+    #[test]
     fn restart_separates_producers_even_when_the_new_round_number_matches() {
         let feed = Feed::default();
         let first = feed.begin(1);
@@ -704,9 +732,11 @@ mod tests {
         );
         feed.stop(first, None);
         let stopped = feed.0.lock().unwrap().snapshot.clone();
+        assert!(stopped.launcher_transition);
         assert_eq!(stopped.total, Some(500.0));
         let second = feed.begin(1);
         let starting = feed.0.lock().unwrap().snapshot.clone();
+        assert!(starting.launcher_transition);
         assert_eq!(starting.phase, "starting");
         assert_eq!(starting.revision, stopped.revision + 1);
         assert_eq!(starting.session_id, first);
@@ -723,6 +753,7 @@ mod tests {
         );
         let state = feed.0.lock().unwrap();
         assert_eq!(state.snapshot.total, Some(100.0));
+        assert!(!state.snapshot.launcher_transition);
         assert_eq!(state.snapshot.session_id, second);
         assert_eq!(
             serde_json::to_value(&state.snapshot).unwrap()["sessionId"],

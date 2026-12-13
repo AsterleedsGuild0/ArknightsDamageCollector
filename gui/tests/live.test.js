@@ -549,13 +549,66 @@ test('frozen snapshots and status transitions cannot overwrite a settled archive
     tick(1, 1, 100, null, { phase: 'paused' });
     tick(1, 2, 120, null, { archiveOnly: true, phase: 'waitingBattle', groupState: 'ended' });
     for (const state of ['paused', phase, 'starting']) {
-      tick(1, 1, 100, null, { phase: state, groupState: 'lastObserved' });
+      tick(1, 1, 100, null, {
+        phase: state,
+        launcherTransition: state !== 'paused',
+        groupState: 'lastObserved',
+      });
       expect(live.snapshot.total).toBe(100);
       expect(live.history[0].snapshot).toMatchObject({ total: 120, groupState: 'ended' });
     }
     tick(2, 1, 10, null, { sessionId: 9 });
     expect(live.history).toHaveLength(1);
     expect(live.history[0].snapshot).toMatchObject({ total: 120, groupState: 'ended' });
+  }
+});
+
+test('a paused settlement does not evict the oldest of 19 previous rounds on resume', async () => {
+  for (const resume of [true, false]) {
+    const { live, tick } = await liveReplay();
+    for (let round = 1; round <= 20; round++) tick(round, 1, round, null);
+    const previous = live.history.map((r) => r.id);
+    expect(previous).toHaveLength(19);
+    tick(20, 1, 20, null, { phase: 'paused' });
+    for (const total of [110, 120]) {
+      tick(20, 2, total, null, { archiveOnly: true, phase: 'waitingBattle', groupState: 'ended' });
+      tick(20, 1, 20, null, { phase: 'paused' });
+      expect(live.history.map((r) => r.id)).toEqual(previous);
+    }
+    if (resume) {
+      tick(20, 2, 120, null, { phase: 'ended', groupState: 'ended' });
+      expect(live.history.map((r) => r.id)).toEqual(previous);
+      expect(live.history.at(-1).snapshot.total).toBe(1);
+    } else {
+      tick(20, 1, 20, null, {
+        phase: 'stopped',
+        launcherTransition: true,
+        groupState: 'lastObserved',
+      });
+      expect(live.history).toHaveLength(19);
+      expect(live.history[0].snapshot.total).toBe(120);
+    }
+    tick(21, 1, 21, null);
+    expect(live.history.map((r) => r.round)).toEqual(Array.from({ length: 19 }, (_, i) => 20 - i));
+    expect(live.history[0].snapshot).toMatchObject({ total: 120, groupState: 'ended' });
+  }
+});
+
+test('producer diagnostics may carry the final measured row after an archive correction', async () => {
+  for (const phase of ['error', 'starting']) {
+    const { live, tick } = await liveReplay();
+    tick(1, 1, 100, null);
+    tick(1, 2, 150, null, { archiveOnly: true, phase: 'waitingBattle', groupState: 'ended' });
+    tick(1, 3, 160, null, { phase, groupState: 'ended' });
+    expect(live.history).toHaveLength(0);
+    expect(live.snapshot.total).toBe(160);
+    tick(2, 1, 9, null);
+    expect(live.history[0].snapshot).toMatchObject({
+      total: 160,
+      totalHealing: 40,
+      gameSeconds: 3,
+      groupState: 'ended',
+    });
   }
 });
 
