@@ -192,6 +192,7 @@ const zhCN: Messages = {
     restoreDefaults: '恢复默认配置',
     defaultsRestored: '已恢复覆盖层默认配置',
     undo: '撤销',
+    retryUndo: '重试撤销',
     revert: '放弃更改',
     save: '保存',
     saved: '设置已保存',

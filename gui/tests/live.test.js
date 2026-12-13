@@ -197,6 +197,29 @@ for (const delayed of [false, true]) {
   });
 }
 
+test('a failed undo can retry the same reset until a new layout supersedes it', async () => {
+  for (const drag of [false, true]) {
+    const store = freshSettings(customized);
+    store.draft.overlay.widgets.meter.scale = 2;
+    const writes = [];
+    onSave = (args) => {
+      writes.push(args.undo);
+      if (writes.length === 2) throw new Error('write failed');
+      return receipt(args, writes.length, args.undo ? customized : overlayDefaults);
+    };
+    const undo = await store.restoreOverlayDefaults();
+    expect(await undo()).toBe(false);
+    expect(store.canUndoOverlay).toBe(true);
+    expect(store.saved.overlay).toEqual(overlayDefaults);
+    if (drag) store.applyLayout({ meter: { scale: 1.2 } }, 2);
+    expect(await undo()).toBe(!drag);
+    expect(store.canUndoOverlay).toBe(false);
+    expect(store.saved.overlay.widgets.meter.scale).toBe(drag ? 1.2 : 1.8);
+    expect(store.draft.overlay.widgets.meter.scale).toBe(drag ? 1.2 : 2);
+    expect(writes).toEqual(drag ? [undefined, 1] : [undefined, 1, 1]);
+  }
+});
+
 test('a saved reset remains visible if the running overlay cannot receive it', async () => {
   const store = freshSettings(customized);
   onSave = (args) =>

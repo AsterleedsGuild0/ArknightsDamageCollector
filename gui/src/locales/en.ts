@@ -198,6 +198,7 @@ const en = {
     restoreDefaults: 'Restore defaults',
     defaultsRestored: 'Overlay defaults restored',
     undo: 'Undo',
+    retryUndo: 'Retry undo',
     revert: 'Discard changes',
     save: 'Save',
     saved: 'Settings saved',
