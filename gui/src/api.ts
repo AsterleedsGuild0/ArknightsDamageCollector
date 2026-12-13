@@ -103,8 +103,11 @@ export interface LayoutNotice {
   layout: Layout;
 }
 
-export interface SavedForm {
-  sequence: number;
+export interface LayoutFailure extends LayoutNotice {
+  error: CommandError;
+}
+
+export interface SavedForm extends LayoutNotice {
   settings: Settings;
   deliveryError: CommandError | null;
 }

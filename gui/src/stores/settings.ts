@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia';
-import { computed, ref, toRaw, watch } from 'vue';
+import { computed, ref, shallowReactive, toRaw, watch } from 'vue';
 import {
   type Language,
   type Settings,
@@ -43,7 +43,10 @@ export const useSettingsStore = defineStore('settings', () => {
   const saved = ref<DisplaySettings | null>(null);
   const draft = ref<DisplaySettings | null>(null);
   const failure = ref<unknown>(null);
-  const layoutFailure = ref<unknown>(null);
+  // Keep one result per widget coordinate. A newer dock or language save
+  // cannot acknowledge an outstanding scale failure. At most 15 entries.
+  const outcomes = shallowReactive(new Map<string, { sequence: number; cause: unknown }>());
+  const startedThrough = ref(0);
   const saving = ref(false);
 
   const dirty = computed(() => !matchesFields(draft.value, saved.value));
@@ -56,8 +59,16 @@ export const useSettingsStore = defineStore('settings', () => {
   const canUndoOverlay = computed(() => resetSequence.value !== null && overlayAtDefaults.value);
   /** The last failure, in the current language. */
   const error = computed(() => {
-    const cause = failure.value ?? layoutFailure.value;
-    return cause == null ? null : errorText(cause);
+    if (failure.value != null) return errorText(failure.value);
+    let latest = startedThrough.value;
+    let message = null;
+    for (const { sequence, cause } of outcomes.values()) {
+      if (cause != null && sequence > latest) {
+        latest = sequence;
+        message = errorText(cause);
+      }
+    }
+    return message;
   });
   const language = computed<Language>(() => saved.value?.language ?? 'system');
   watch(language, applyLanguage, { immediate: true });
@@ -70,7 +81,26 @@ export const useSettingsStore = defineStore('settings', () => {
   const fieldSequence = new Map<string, number>();
   const pending: LayoutNotice[] = [];
 
+  function layoutStarted(sequence: number) {
+    startedThrough.value = Math.max(startedThrough.value, sequence);
+  }
+
+  function noteLayout(layout: Layout, sequence: number, cause: unknown = null) {
+    if (sequence <= startedThrough.value) return;
+    for (const id of positionedIds) {
+      const coords = layout[id];
+      if (!coords) continue;
+      for (const key of layoutKeys) {
+        if (coords[key] === undefined) continue;
+        const field = id + '.' + key;
+        if (sequence > (outcomes.get(field)?.sequence ?? 0))
+          outcomes.set(field, { sequence, cause });
+      }
+    }
+  }
+
   function applyLayout(layout: Layout, sequence: number) {
+    noteLayout(layout, sequence);
     // A post-reset drag consumes Undo even if a later event (or save
     // receipt) has already put the same fields back at their defaults.
     if (
@@ -89,7 +119,6 @@ export const useSettingsStore = defineStore('settings', () => {
 
   function mergeLayout(layout: Layout, sequence?: number) {
     if (!saved.value || !draft.value) return;
-    let accepted = false;
     for (const id of positionedIds) {
       const coords = layout[id];
       if (!coords) continue;
@@ -105,11 +134,8 @@ export const useSettingsStore = defineStore('settings', () => {
         }
         if (form[key] === current[key]) form[key] = next;
         current[key] = next;
-        accepted = true;
       }
     }
-    // A delayed or duplicate notice cannot confirm a subsequent failed save.
-    if (accepted) layoutFailure.value = null;
   }
 
   async function load() {
@@ -175,7 +201,7 @@ export const useSettingsStore = defineStore('settings', () => {
       saved.value = { ...result.settings, overlay };
       if (restore?.scope === 'overlay') resetSequence.value = undo ? null : result.sequence;
       else if (!matchesFields(overlay, overlayDefaults)) resetSequence.value = null;
-      layoutFailure.value = null;
+      if (!result.deliveryError) noteLayout(result.layout, result.sequence);
       failure.value = result.deliveryError;
       return result;
     } catch (cause) {
@@ -246,8 +272,8 @@ export const useSettingsStore = defineStore('settings', () => {
     setLanguage,
     revert,
     applyLayout,
-    layoutError: (cause: unknown) => {
-      layoutFailure.value = cause;
-    },
+    layoutStarted,
+    layoutError: (cause: unknown, layout: Layout, sequence: number) =>
+      noteLayout(layout, sequence, cause),
   };
 });

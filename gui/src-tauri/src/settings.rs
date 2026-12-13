@@ -86,6 +86,14 @@ pub struct LayoutReport {
     layout: OverlayConfig,
 }
 
+#[derive(Serialize)]
+pub struct LayoutResult {
+    sequence: u64,
+    layout: OverlayConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<Error>,
+}
+
 /// Only form saves cross the two pipes. The overlay echoes the last revision it applied;
 /// older reports may still update any fields that a newer form save did not touch.
 #[derive(Default)]
@@ -105,14 +113,19 @@ struct Reset {
 }
 
 impl LayoutOrder {
-    /// Only successful writes advance the sequence. Once a newer layout
-    /// wins, dragging back to the defaults must not revive an old Undo.
+    // Order errors as well as receipts across IPC channels. Only an actual
+    // commit may invalidate Undo or change the persisted layout.
+    pub fn next_sequence(&mut self) -> u64 {
+        self.sequence += 1;
+        self.sequence
+    }
+
+    /// Once a newer layout wins, dragging back to defaults cannot revive Undo.
     pub fn committed(&mut self, overlay: &OverlayConfig) -> u64 {
         if self.reset.as_ref().is_some_and(|r| &r.written != overlay) {
             self.reset = None;
         }
-        self.sequence += 1;
-        self.sequence
+        self.next_sequence()
     }
 
     /// The caller holds the same lock as record_layout from load through commit.
@@ -124,7 +137,7 @@ impl LayoutOrder {
         base: &OverlayConfig,
         restore: Option<RestoreScope>,
         undo: Option<u64>,
-    ) -> Result<(OverlayConfig, u64, u64), Error> {
+    ) -> Result<(OverlayConfig, u64, u64, OverlayConfig), Error> {
         let disk = load(path).map_err(|e| Error::read_settings(path, e))?;
         let before = (matches!(restore, Some(RestoreScope::Overlay)) && undo.is_none())
             .then(|| disk.overlay.clone());
@@ -169,7 +182,39 @@ impl LayoutOrder {
         } else if undo.is_some() {
             self.reset = None;
         }
-        Ok((update, revision, sequence))
+        Ok((update, revision, sequence, edits))
+    }
+
+    /// A report names only the fields it tried to persist, even on failure.
+    /// A read error must never lead to writing defaults over an existing file.
+    pub fn save_layout(&mut self, path: &Path, report: LayoutReport) -> Option<LayoutResult> {
+        let layout = self.accept(report);
+        if layout.is_empty() {
+            return None;
+        }
+        let (mut settings, read_error) = match load(path) {
+            Ok(settings) => (settings, None),
+            Err(error) => (Settings::default(), Some(Error::read_settings(path, error))),
+        };
+        let layout = settings.merge_layout(layout);
+        if layout.is_empty() {
+            return None;
+        }
+        let error = read_error.or_else(|| {
+            save(path, &settings)
+                .err()
+                .map(|error| Error::write_settings(path, error))
+        });
+        let sequence = if error.is_some() {
+            self.next_sequence()
+        } else {
+            self.committed(&settings.overlay)
+        };
+        Some(LayoutResult {
+            sequence,
+            layout,
+            error,
+        })
     }
 
     pub fn start(&mut self) -> u64 {
@@ -423,6 +468,53 @@ mod tests {
     }
 
     #[test]
+    fn a_layout_write_failure_names_only_the_unsaved_fields_in_delivery_order() {
+        let dir = scratch("layout-failure");
+        let path = dir.join(FILE_NAME);
+        let mut order = LayoutOrder::default();
+        let revision = order.start();
+        let report = |fields: &str| LayoutReport {
+            revision,
+            layout: serde_json::from_str(fields).unwrap(),
+        };
+        let scale = |n| report(&format!(r#"{{"meter":{{"scale":{n}}}}}"#));
+        let saved = order.save_layout(&path, scale(1.2)).unwrap();
+        assert!(saved.error.is_none());
+        // Block the atomic write without changing permissions or the saved file.
+        let temporary = dir.join(format!("{FILE_NAME}.tmp"));
+        fs::create_dir(&temporary).unwrap();
+        let failed = order.save_layout(&path, scale(1.3)).unwrap();
+        let wire = serde_json::to_value(&failed).unwrap();
+        assert_eq!(wire["error"]["kind"], "writeSettings");
+        assert_eq!(wire["layout"], serde_json::json!({"meter":{"scale":1.3}}));
+        fs::remove_dir(&temporary).unwrap();
+        let dock = order
+            .save_layout(&path, report(r#"{"meter":{"dock":2,"dockY":0.4}}"#))
+            .unwrap();
+        assert!(dock.error.is_none());
+        assert!(dock.layout["meter"].get("scale").is_none());
+        let meter = &load(&path).unwrap().overlay["widgets"]["meter"];
+        assert_eq!(meter["scale"], 1.2);
+        assert_eq!(meter["dock"], 2);
+        let retry = order.save_layout(&path, scale(1.3)).unwrap();
+        assert!(retry.error.is_none());
+        assert!(
+            saved.sequence < failed.sequence
+                && failed.sequence < dock.sequence
+                && dock.sequence < retry.sequence
+        );
+        assert_eq!(
+            load(&path).unwrap().overlay["widgets"]["meter"]["scale"],
+            1.3
+        );
+        fs::write(&path, b"bad json").unwrap();
+        let unreadable = order.save_layout(&path, scale(1.4)).unwrap();
+        assert!(matches!(unreadable.error, Some(Error::ReadSettings { .. })));
+        assert_eq!(fs::read(&path).unwrap(), b"bad json");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn undo_checks_persisted_drag_even_at_the_reset_revision() {
         let dir = scratch("undo-after-drag");
         let path = dir.join(FILE_NAME);
@@ -433,7 +525,7 @@ mod tests {
         let mut form = Settings::default();
         form.merge_layout(serde_json::from_str(r#"{"meter":{"dock":0,"dockY":-1}}"#).unwrap());
         let scope = Some(RestoreScope::Overlay);
-        let (_, revision, id) = order
+        let (_, revision, id, _) = order
             .save_form(&path, &mut form, &OverlayConfig::new(), scope, None)
             .unwrap();
         let report = LayoutReport {
@@ -490,10 +582,10 @@ mod tests {
         let mut order = LayoutOrder::default();
         let scope = Some(RestoreScope::Overlay);
         let empty = OverlayConfig::new();
-        let (_, _, id) = order
+        let (_, _, id, _) = order
             .save_form(&path, &mut form, &empty, scope, None)
             .unwrap();
-        let (update, _, _) = order
+        let (update, _, _, _) = order
             .save_form(&path, &mut form, &empty, scope, Some(id))
             .unwrap();
         assert_eq!(load(&path).unwrap(), disk);
@@ -528,12 +620,12 @@ mod tests {
         );
         let scope = Some(RestoreScope::Overlay);
         let empty = OverlayConfig::new();
-        let (_, rev, id) = order
+        let (_, rev, id, _) = order
             .save_form(&path, &mut form, &empty, scope, None)
             .unwrap();
         form.language = Language::English;
         save(&path, &form).unwrap();
-        let (update, _, _) = order
+        let (update, _, _, _) = order
             .save_form(&path, &mut form, &empty, scope, Some(id))
             .unwrap();
         assert_eq!(load(&path).unwrap().overlay, disk.overlay);

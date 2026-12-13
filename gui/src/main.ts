@@ -2,7 +2,7 @@ import { listen } from '@tauri-apps/api/event';
 import { createPinia } from 'pinia';
 import { createApp } from 'vue';
 import App from './App.vue';
-import type { CommandError, LayoutNotice } from './api';
+import type { LayoutFailure, LayoutNotice } from './api';
 import { i18n, loadSystemLanguages } from './i18n';
 import { vuetify } from './plugins/vuetify';
 import { useSettingsStore } from './stores/settings';
@@ -19,9 +19,12 @@ app.onUnmount(
   ),
 );
 app.onUnmount(
-  await listen<CommandError>('overlay-layout-error', ({ payload }) =>
-    settings.layoutError(payload),
+  await listen<LayoutFailure>('overlay-layout-error', ({ payload }) =>
+    settings.layoutError(payload.error, payload.layout, payload.sequence),
   ),
+);
+app.onUnmount(
+  await listen<number>('overlay-layout-started', ({ payload }) => settings.layoutStarted(payload)),
 );
 await settings.load();
 await useLiveStore(pinia).load();

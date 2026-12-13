@@ -5,6 +5,7 @@ import { useLiveSorting, useRetention } from '../src/liveControls';
 import {
   dockModes,
   fillOverlay,
+  layoutKeys,
   overlayDefaults,
   positionedIds,
   widgetLayout,
@@ -109,7 +110,7 @@ const customized = {
 };
 
 function receipt(args, sequence, overlay = args.settings.overlay, deliveryError = null) {
-  return { sequence, settings: { ...args.settings, overlay }, deliveryError };
+  return { sequence, settings: { ...args.settings, overlay }, layout: {}, deliveryError };
 }
 
 test('the control page resets only coordinates and docking, including after a delayed layout report', async () => {
@@ -301,7 +302,7 @@ for (const queued of [false, true]) {
 test('a skipped layout notice cannot dismiss a newer save failure', () => {
   const store = freshSettings();
   store.applyLayout({ meter: { scale: 1.2 } }, 2);
-  store.layoutError(new Error('failed to save 1.3'));
+  store.layoutError(new Error('failed to save 1.3'), { meter: { scale: 1.3 } }, 3);
   for (const [layout, sequence] of [
     [{ meter: { scale: 1.1 } }, 1],
     [{ meter: { scale: 1.2 } }, 2],
@@ -316,6 +317,81 @@ test('a skipped layout notice cannot dismiss a newer save failure', () => {
   expect(store.error).toBeNull();
   expect(store.saved.overlay.widgets.meter.scale).toBe(1.3);
   expect(store.dirty).toBe(false);
+});
+
+test('docking and form saves never acknowledge a failed scale change', async () => {
+  const store = freshSettings();
+  store.applyLayout({ meter: { scale: 1.2 } }, 1);
+  const failed = { meter: { scale: 1.3 } };
+  store.layoutError(new Error('scale failure'), failed, 2);
+  store.applyLayout({ meter: { dock: dockModes.right, dockY: 0.4 } }, 3);
+  expect(store.saved.overlay.widgets.meter.dock).toBe(dockModes.right);
+  expect(store.error).toBe('scale failure');
+  store.applyLayout({ status: { scale: 1.1 } }, 4);
+  onSave = (args) => ({ ...receipt(args, 5), layout: {} });
+  const document = globalThis.document;
+  try {
+    globalThis.document ??= { documentElement: {} };
+    expect(await store.setLanguage('en')).toBe(true);
+  } finally {
+    if (!document) delete globalThis.document;
+  }
+  expect(store.error).toBe('scale failure');
+  expect(store.saved.overlay.widgets.meter.scale).toBe(1.2);
+  expect(store.draft.overlay.widgets.meter.scale).toBe(1.2);
+  store.applyLayout(failed, 6);
+  expect(store.error).toBeNull();
+  store.layoutError(new Error('late error'), failed, 2);
+  expect(store.error).toBeNull();
+  expect(store.draft.overlay.widgets.meter.scale).toBe(1.3);
+});
+
+test('independent layout failures clear only after each affected field is reconciled', async () => {
+  const store = freshSettings();
+  store.layoutError(new Error('meter failure'), { meter: { scale: 1.3, dock: 1 } }, 2);
+  store.layoutError(new Error('status failure'), { status: { x: 0.2 } }, 3);
+  store.applyLayout({ meter: { dock: 1 } }, 4);
+  expect(store.error).toBe('status failure');
+  store.applyLayout({ status: { x: 0.2 } }, 5);
+  expect(store.error).toBe('meter failure');
+  store.draft.overlay.widgets.meter.scale = 1.4;
+  onSave = (args) => ({ ...receipt(args, 6), layout: { meter: { scale: 1.4 } } });
+  await store.save();
+  expect(store.error).toBeNull();
+});
+
+test('only a later acknowledgement of the same widget field clears its warning', () => {
+  const fields = positionedIds.flatMap((id) =>
+    layoutKeys.map((key) => ({ [id]: { [key]: key === 'dock' ? 2 : 0.6 } })),
+  );
+  for (const failed of fields) {
+    for (const unrelated of fields) {
+      if (unrelated === failed) continue;
+      for (const delayed of [false, true]) {
+        const store = freshSettings();
+        const fail = () => store.layoutError(new Error('save failed'), failed, 2);
+        if (!delayed) fail();
+        store.applyLayout(unrelated, 3);
+        if (delayed) fail();
+        store.applyLayout(failed, 1);
+        expect(store.error).toBe('save failed');
+        store.applyLayout(failed, 4);
+        expect(store.error).toBeNull();
+      }
+    }
+  }
+});
+
+test('a delayed startup receipt only retires errors from the previous overlay', () => {
+  const store = freshSettings();
+  const scale = { meter: { scale: 1.2 } };
+  store.layoutError(new Error('previous'), scale, 2);
+  store.layoutError(new Error('current'), { status: { x: 0.3 } }, 4);
+  store.layoutStarted(3);
+  expect(store.error).toBe('current');
+  store.applyLayout({ status: { x: 0.5 } }, 5);
+  store.layoutError(new Error('late'), scale, 2);
+  expect(store.error).toBeNull();
 });
 
 test('a refused stale undo leaves the new drag intact when its notification arrives', async () => {
