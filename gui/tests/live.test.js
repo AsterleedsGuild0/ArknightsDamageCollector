@@ -1206,6 +1206,71 @@ test('settlement trims old chart points on the display and in archive-only updat
     }
 });
 
+test('a roster amendment before settlement drops only the invalid team peaks', async () => {
+  for (const archiveOnly of [true, false]) {
+    const { live, tick } = await liveReplay();
+    tick(1, 1, 100, null);
+    tick(1, 2, 600, 500);
+    const row = (id, total, healing) => ({ id, total, healing, recentDps: null, recentHps: null });
+    tick(1, 2, 620, null, {
+      archiveOnly: true,
+      phase: 'waitingBattle',
+      groupState: 'lastObserved',
+      rows: [row('a', 600, 150), row('b', 20, 5)],
+    });
+    tick(1, 3, 680, null, {
+      archiveOnly,
+      phase: 'waitingBattle',
+      groupState: 'ended',
+      totalHealing: 155,
+      rows: [row('a', 650, 150), row('b', 30, 5)],
+    });
+    tick(2, 1, 10, null);
+    expect(live.history).toHaveLength(1);
+    expect(live.history[0]).toMatchObject({
+      peakDps: null,
+      peakHps: null,
+      operatorPeaks: { a: { dps: 500, hps: 125 } },
+      snapshot: { total: 680, totalHealing: 155, groupState: 'ended' },
+    });
+  }
+});
+
+test('offsetting corrections change operator peaks independently of team peaks', async () => {
+  for (const archiveOnly of [true, false])
+    for (const change of ['damage', 'healing', 'roster']) {
+      const { live, tick } = await liveReplay();
+      const row = (id, total, healing, recentDps = null, recentHps = null) => ({
+        id,
+        total,
+        healing,
+        recentDps,
+        recentHps,
+      });
+      tick(1, 1, 120, null, { rows: [row('a', 100, 25), row('b', 20, 5)] });
+      tick(1, 2, 720, 600, {
+        rows: [row('a', 600, 150, 500, 125), row('b', 120, 30, 100, 25)],
+      });
+      const d = change === 'damage' ? 5 : 0;
+      const h = change === 'healing' ? 5 : 0;
+      tick(1, 2, 720, null, {
+        archiveOnly,
+        phase: 'waitingBattle',
+        groupState: 'ended',
+        rows: [row('a', 600 + d, 150 + h), row(change === 'roster' ? 'c' : 'b', 120 - d, 30 - h)],
+      });
+      tick(2, 1, 10, null);
+      const record = live.history[0];
+      const team = change === 'roster' ? [null, null] : [600, 150];
+      expect([record.peakDps, record.peakHps]).toEqual(team);
+      const point = record.trend.at(-1);
+      expect([point.recentDps, point.recentHps]).toEqual(team);
+      expect(record.operatorPeaks.a).toEqual({ dps: d ? null : 500, hps: h ? null : 125 });
+      if (change === 'roster') expect(record.operatorPeaks.b).toBeUndefined();
+      else expect(record.operatorPeaks.b).toEqual({ dps: d ? null : 100, hps: h ? null : 25 });
+    }
+});
+
 test('last observations apply roster replacements without erasing unchanged operator rates', async () => {
   for (const archiveOnly of [true, false])
     for (const add of [true, false]) {

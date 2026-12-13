@@ -29,19 +29,20 @@ interface TickCheckpoint {
 // Changes of damage type or label do not change a DPS or HPS baseline.
 function counterChanges({ measured }: TickCheckpoint, next: LiveSnapshot) {
   const rows = new Map(next.rows.map((row) => [row.id, row]));
-  const rosterChanged = measured.rows.length !== rows.size;
-  let dps = rosterChanged || measured.total !== next.total;
-  let hps = rosterChanged || measured.totalHealing !== next.totalHealing;
+  let rosterChanged = measured.rows.length !== rows.size;
   const operators = new Map<string, { dps: boolean; hps: boolean }>();
   for (const old of measured.rows) {
     const row = rows.get(old.id);
+    if (!row) rosterChanged = true;
     const damage = !row || old.total !== row.total;
     const healing = !row || old.healing !== row.healing;
     if (damage || healing) operators.set(old.id, { dps: damage, hps: healing });
-    dps ||= damage;
-    hps ||= healing;
   }
-  return dps || hps ? { dps, hps, operators } : null;
+  // With the same roster, corrections can redistribute counters without
+  // changing the team's rate. The individual series still need rollback.
+  const dps = rosterChanged || measured.total !== next.total;
+  const hps = rosterChanged || measured.totalHealing !== next.totalHealing;
+  return dps || hps || operators.size ? { dps, hps, operators } : null;
 }
 
 export interface LiveRoundRecord {

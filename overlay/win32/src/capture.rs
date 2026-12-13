@@ -257,6 +257,9 @@ pub struct Board {
     last_record: Position,
     archive_only: bool,
     unpublished: bool,
+    // A replacement of the GUI's last live measurement must reach its peak
+    // checkpoint even when the file and the round markers arrive out of order.
+    published_tick: Option<(u64, f64)>,
     prior: VecDeque<PriorRound>,
     pending: VecDeque<PendingRound>,
     visible_from: Position,
@@ -290,6 +293,7 @@ impl Board {
             last_record: (0, 0),
             archive_only: false,
             unpublished: false,
+            published_tick: None,
             prior: VecDeque::new(),
             pending: VecDeque::new(),
             visible_from: (0, 0),
@@ -406,10 +410,13 @@ impl Board {
                 self.pending.pop_back();
             }
         }
-        if self.ended
+        if entry.ended
             && self.unpublished
-            && self.samples.back().is_some_and(|last| !last.carried)
-            && entry.ended
+            && let Some(last) = self.samples.back()
+            && !last.carried
+            && (self.ended
+                || self.published_tick == Some((self.display_round, last.seconds))
+                    && (entry.counters_carried_forward || entry.game_seconds != last.seconds))
             && let Some(endpoint) = self.endpoint(round)
         {
             self.queue_endpoint(self.display_round, endpoint);
@@ -508,9 +515,11 @@ impl Board {
         {
             let earlier = std::mem::replace(&mut group.latest, endpoint);
             if group.correction.is_none()
-                && earlier.0.ended
+                && (earlier.0.ended
+                    || self.published_tick == Some((number, earlier.0.game_seconds)))
                 && !earlier.0.counters_carried_forward
-                && earlier.0.game_seconds != group.latest.0.game_seconds
+                && (group.latest.0.counters_carried_forward
+                    || earlier.0.game_seconds != group.latest.0.game_seconds)
             {
                 group.correction = Some(earlier);
             }
@@ -555,14 +564,20 @@ impl Board {
         {
             self.queue_endpoint(self.display_round, endpoint);
         }
-        let results = self.take_prior();
         self.unpublished = unfinished;
-        results
+        self.drain_pending()
     }
 
     /// Only file progress can close a marker's window for late rows.
     pub fn take_prior(&mut self) -> Vec<Self> {
+        if self.unpublished && !self.ended {
+            self.published_tick = self.seconds().map(|seconds| (self.display_round, seconds));
+        }
         self.unpublished = false;
+        self.drain_pending()
+    }
+
+    fn drain_pending(&mut self) -> Vec<Self> {
         self.prior.retain(|prior| self.last_record < prior.before);
         let mut results = Vec::new();
         for group in self.pending.drain(..) {
@@ -2204,6 +2219,67 @@ mod tests {
         assert_eq!(resumed.len(), 1);
         assert_eq!(resumed[0]["archiveOnly"], false);
         assert_eq!(resumed[0]["total"], 15.);
+    }
+
+    #[test]
+    fn a_live_roster_correction_precedes_settlement_even_on_immediate_rollover() {
+        for rollover in ["none", "file", "event"] {
+            let now = Instant::now();
+            let mut board = Board::new(None);
+            let mut output = LiveOutput::default();
+            let mut poll = |board: &mut Board| {
+                let mut frames = Vec::new();
+                output.emit(
+                    board,
+                    None,
+                    (board.live_phase(true), None),
+                    str::to_owned,
+                    |line| {
+                        frames.push(
+                            serde_json::from_str::<serde_json::Value>(
+                                line.strip_prefix("live ").unwrap(),
+                            )
+                            .unwrap(),
+                        );
+                    },
+                );
+                frames
+            };
+            observe(&mut board, live(1, 1), 1., 100., now);
+            poll(&mut board);
+            observe(&mut board, live(2, 1), 2., 600., now);
+            assert_eq!(poll(&mut board)[0]["recentDps"], 500.);
+            let next = live(5, 2);
+            if rollover == "event" {
+                board.follow(next, now);
+            }
+            for (event, seconds, a, b) in [
+                (live(3, 1), 2., 600., 20.),
+                (event(4, 1, Phase::Settling), 3., 650., 30.),
+            ] {
+                let mut entry = frame(event, seconds, a);
+                entry["operators"][KEY]["healing"] = 150.into();
+                entry["operators"]["char_b"] = frame(event, seconds, b)["operators"][KEY].clone();
+                entry["operators"]["char_b"]["healing"] = 5.into();
+                board.observe(serde_json::from_value(entry).unwrap(), now);
+            }
+            if rollover != "none" {
+                observe(&mut board, next, 1., 10., now);
+            }
+            let frames = poll(&mut board);
+            assert_eq!(frames[0]["total"], 620., "{rollover}");
+            assert_eq!(frames[0]["archiveOnly"], true);
+            assert_eq!(frames[0]["groupState"], "lastObserved");
+            assert!(frames[0]["board"].is_null() && frames[0]["recentDps"].is_null());
+            assert_eq!(frames[1]["groupState"], "ended");
+            assert_eq!(frames[1]["total"], 680.);
+            assert_eq!(frames[1]["totalHealing"], 155.);
+            assert_eq!(
+                frames.last().unwrap()["round"],
+                if rollover == "none" { 1 } else { 2 }
+            );
+            assert!(poll(&mut board).is_empty());
+        }
     }
 
     #[test]
