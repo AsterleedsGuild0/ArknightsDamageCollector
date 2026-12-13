@@ -97,6 +97,11 @@ private func overlayNiceCeiling(_ maximum: Double) -> Double {
     return factor * magnitude
 }
 
+// Real bridge presentations have a group state. Edit-mode examples do not.
+private func attributionNote(_ sample: LivePresentation, chinese: Bool) -> String? {
+    sample.groupState == nil || sample.rows.isEmpty ? nil : overlayLabel("unverified", chinese: chinese)
+}
+
 private func overlayShare(_ row: LiveRow, useHealing: Bool, totalHealing: Double?) -> String {
     if useHealing {
         guard let healing = row.healing, let total = totalHealing else { return "—" }
@@ -189,7 +194,8 @@ func overlayMeter(_ snapshot: LivePresentation, widget: OverlayWidget, chinese: 
     let headingKey = hpsOnly
         ? (result ? "lastHealing" : "healing")
         : (result ? "lastBattle" : (bothModes ? "damageHealing" : "damage"))
-    let heading = overlayLabel(headingKey, chinese: chinese) + (snapshot.gameSeconds.map { String(format: " · %.1f", $0) + overlayLabel("seconds", chinese: chinese) } ?? "")
+    let prefix = attributionNote(snapshot, chinese: chinese).map { $0 + " · " } ?? ""
+    let heading = prefix + overlayLabel(headingKey, chinese: chinese) + (snapshot.gameSeconds.map { String(format: " · %.1f", $0) + overlayLabel("seconds", chinese: chinese) } ?? "")
 
     let teamSummary: String?
     if hpsOnly {
@@ -470,10 +476,12 @@ func overlayCurve(_ history: OverlayHistory, widget: OverlayWidget, chinese: Boo
     let durationWidth = title.width(durationText)
     let headerMinWidth = pad * 2 + title.width(titleText) + gap + durationWidth
 
+    let note = attributionNote(history.latest, chinese: chinese)
+    let noteHeight = note == nil ? 0 : axis.line
     let topTickHalf = axis.line / 2
-    let axisTitleY = pad + title.line + 1 * scale
+    let axisTitleY = pad + title.line + noteHeight + 1 * scale
     let axisHeaderHeight = dualAxis ? (baseAxisTitle.line + topTickHalf + 3 * scale) : (topTickHalf + 3 * scale)
-    let plotTop = pad + title.line + axisHeaderHeight
+    let plotTop = pad + title.line + noteHeight + axisHeaderHeight
     let showTimeAxis = plotWidth >= 140 * scale
     let timeTickOffset = axis.line * 0.55
     let belowPlotHeight = showTimeAxis ? (timeTickOffset + axis.line) : topTickHalf
@@ -482,6 +490,12 @@ func overlayCurve(_ history: OverlayHistory, widget: OverlayWidget, chinese: Boo
     let totalWidth = max(headerMinWidth, bodyWidth)
     var picture = OverlayPicture(size: NSSize(width: totalWidth, height: plotTop + contentHeight + pad))
 
+    if let note = note {
+        let width = max(1, totalWidth - 2 * pad)
+        let size = axis.font.pointSize * min(1, width / max(1, axis.width(note)))
+        let style = OverlayTextStyle(font: NSFontManager.shared.convert(axis.font, toSize: size), color: axis.color)
+        picture.text(note, NSRect(x: pad, y: pad + title.line, width: width, height: noteHeight), style)
+    }
     let plot = NSRect(x: pad + leftAxisWidth + yAxisGap, y: plotTop, width: plotWidth, height: plotHeight)
     for step in 0...4 {
         let alpha: CGFloat = step == 4 ? 0.30 : 0.14

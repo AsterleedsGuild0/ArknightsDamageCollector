@@ -123,6 +123,27 @@ do {
                corrected.latest.rows.first?.recentDps == nil && corrected.latest.rows.first?.recentHps == nil,
                "A same-clock correction invalidates rolling rates based on superseded totals")
 
+    for chinese in [false, true] {
+        for example in [false, true] {
+            let widgets = OverlayHistory()
+            for time in [1.0, 2.0] {
+                var value = LivePresentation(phase: "live", gameSeconds: time, round: 1)
+                value.groupState = example ? nil : "active"
+                value.rows = [row("char_guard", damage: time * 100, healing: 20, rate: 100)]
+                widgets.observe(value, now: time)
+            }
+            let warning = chinese ? "归属未验证" : "Attribution unknown"
+            for picture in [overlayMeter(widgets.latest, widget: config.widget("meter"), chinese: chinese),
+                            overlayCurve(widgets, widget: config.widget("curve"), chinese: chinese)] {
+                let labelled = picture.operations.contains { op in
+                    if case let .text(value, _, _, _) = op { return value.contains(warning) }
+                    return false
+                }
+                try expect(labelled != example, "Each real numeric widget discloses unknown attribution, excluding examples")
+            }
+        }
+    }
+
     let retained = OverlayHistory()
     var result = LivePresentation(phase: "live", gameSeconds: 10, round: 1)
     result.rows = [row("char_guard", damage: 500, healing: 0, rate: 100),

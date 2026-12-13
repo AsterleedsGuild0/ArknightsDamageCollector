@@ -36,6 +36,18 @@ pub fn live_phase(
     (phase, detail)
 }
 
+/// Diagnostics stay current while their qualifier follows the visible totals.
+pub fn display_notice(
+    visible: &Board,
+    paused: bool,
+    problem: Option<&str>,
+    notice: Option<&str>,
+) -> Option<String> {
+    let line = problem
+        .or_else(|| paused.then(|| notice.map(text::collector_line).unwrap_or(text::paused())))?;
+    Some(text::qualify(line, visible.estimated()).into_owned())
+}
+
 enum Line {
     State(Event),
     Other(String),
@@ -201,6 +213,29 @@ mod tests {
                 (expected, problem)
             );
         }
+    }
+
+    #[test]
+    fn status_notices_follow_the_visible_boards_quality() {
+        let mut board = Board::new(None);
+        let now = Instant::now();
+        observe(&mut board, event(1, 1, Phase::Capturing), 1.0, 50.0, now);
+        let frozen = board.freeze();
+        let mut next = event(2, 2, Phase::Capturing);
+        next.estimated = true;
+        observe(&mut board, next, 1.0, 200.0, now);
+        assert_eq!(
+            display_notice(&board, false, Some("read failed"), None).unwrap(),
+            text::qualify("read failed", true)
+        );
+        assert_eq!(
+            display_notice(&frozen, true, None, Some("new warning")).as_deref(),
+            Some("new warning")
+        );
+        assert_eq!(
+            display_notice(&board.freeze(), true, None, None).unwrap(),
+            text::qualify(text::paused(), true)
+        );
     }
 
     fn wire(event: Event) -> String {

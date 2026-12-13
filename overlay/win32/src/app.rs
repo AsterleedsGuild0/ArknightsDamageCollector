@@ -410,14 +410,15 @@ impl App {
                 let _ = writeln!(out, "{line}").and_then(|()| out.flush());
             }
         };
-        if let Some(paused) = &self.paused {
-            publish(paused, phase, detail);
-            return;
-        }
-        for prior in self.board.take_prior() {
+        let archives = if self.paused.is_some() {
+            self.board.take_paused()
+        } else {
+            self.board.take_prior()
+        };
+        for prior in archives {
             publish(&prior, "waitingBattle", None);
         }
-        publish(&self.board, phase, detail);
+        publish(self.paused.as_ref().unwrap_or(&self.board), phase, detail);
     }
 
     /// Edit mode: a press starts a drag, the pointer moves the widget until release, and the
@@ -566,13 +567,13 @@ impl App {
         if self.rebuild || base != self.base {
             self.rebuild = false;
             self.base = base;
-            let status = self.problem.clone().unwrap_or_else(|| {
-                if self.paused.is_some() && self.collector.notice(&self.board).is_none() {
-                    text::paused().to_owned()
-                } else {
-                    self.collector.status(&self.board).into_owned()
-                }
-            });
+            let status = crate::status::display_notice(
+                board,
+                self.paused.is_some(),
+                self.problem.as_deref(),
+                self.collector.notice(&self.board),
+            )
+            .unwrap_or_else(|| self.collector.status(&self.board).into_owned());
             let status_dot = Some(match phase {
                 _ if self.problem.is_some() => config::Rgba::rgb(255, 107, 107),
                 "live" => config::Rgba::rgb(46, 229, 157),

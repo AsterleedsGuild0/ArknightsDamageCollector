@@ -75,6 +75,7 @@ do {
     let english = DPSApp(chinese: false)
     try checked(english.startButton.title == "Launch game" && english.status.stringValue == "Ready", "English launch labels")
     try english.accept(sample)
+    try checked(english.totals.stringValue.contains("Attribution unknown"), "English totals disclose unverified attribution")
     try checked(english.totals.stringValue.contains("Group 1") && english.totals.stringValue.contains("Avg. DPS"),
                 "The AppKit summary uses the selected language")
     english.toggleMonitoring()
@@ -84,6 +85,7 @@ do {
     try checked(ignored == nil && app.history.current == nil && app.sourceStatus == "waiting",
                 "Preparation rows must not start a round in the fallback UI")
     try app.accept(sample)
+    try checked(app.totals.stringValue.contains("归属未验证"), "Chinese totals disclose unverified attribution")
     try checked(app.totals.stringValue.contains("200.00") && app.totals.stringValue.contains("100.00"), "Real-time rendering uses cumulative damage and game-time DPS")
     try checked(app.sortedIDs == ["char_example"], "Live rows are displayed")
     var ended = sample; ended.ended = 1

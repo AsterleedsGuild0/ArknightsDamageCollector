@@ -70,6 +70,17 @@ export interface LiveRoundRecord {
 
 const MAX_HISTORY_ROUNDS = 19;
 
+// The launcher can reissue the frozen display with a newer revision while
+// stopping or restarting. These messages contain no new counter observation.
+function statusOnly(value: LiveSnapshot) {
+  return ['paused', 'stopped', 'starting', 'error'].includes(value.phase);
+}
+
+function recentPoints(points: LiveTrendPoint[], value: LiveSnapshot) {
+  const end = value.gameSeconds;
+  return end === null ? points : points.filter((p) => p.seconds >= end - 60 && p.seconds <= end);
+}
+
 export const useLiveStore = defineStore('live', () => {
   const nativeStats = ref(false);
   const autoStart = ref(false);
@@ -187,10 +198,14 @@ export const useLiveStore = defineStore('live', () => {
         )
       : undefined;
     if (held) {
+      if (statusOnly(next)) return;
       history.value = history.value.filter((entry) => entry !== held);
-      // A frozen display may never have received the intervening empty board.
-      // In that case the active series is newer than the archived endpoint.
-      if (prev.round === null && held.snapshot.estimated === next.estimated) {
+      // The archive can include an earlier same-poll settlement that already
+      // invalidated the peak on the visible board.
+      if (
+        held.snapshot.estimated === next.estimated &&
+        (prev.round === null || next.groupState === 'ended' || next.groupState === 'carriedForward')
+      ) {
         peakDps.value = held.peakDps;
         peakHps.value = held.peakHps;
         operatorPeaks.value = held.operatorPeaks;
@@ -208,7 +223,10 @@ export const useLiveStore = defineStore('live', () => {
       operatorPeaks.value = undo.operators;
       beforeTick = null;
     }
-    if (next.phase !== 'live' || next.rows.length === 0) return;
+    if (next.phase !== 'live' || next.rows.length === 0) {
+      if (trend.value.length) trend.value = recentPoints(trend.value, next);
+      return;
+    }
     if (next.gameSeconds === null) {
       updatePeaks(next);
       return;
@@ -283,13 +301,15 @@ export const useLiveStore = defineStore('live', () => {
     const old = entries[index];
     // A poll can post several archive amendments before replacing the board.
     // That final switch must not overwrite an already amended record.
-    if (old && old.snapshot.revision > value.revision) return;
+    if (
+      old &&
+      (old.snapshot.revision > value.revision || (!value.archiveOnly && statusOnly(value)))
+    )
+      return;
     const current = snapshot.value;
     const fromDisplay =
       !value.archiveOnly ||
-      (current.sessionId === value.sessionId &&
-        current.round === value.round &&
-        (!old || current.revision > old.snapshot.revision));
+      (current.sessionId === value.sessionId && current.round === value.round && !old);
     const source = fromDisplay
       ? {
           snapshot: value.archiveOnly ? current : value,
@@ -314,10 +334,12 @@ export const useLiveStore = defineStore('live', () => {
         recentHps: null,
         rows: value.rows.map((row) => ({ ...row, recentDps: null, recentHps: null })),
       },
-      trend:
+      trend: recentPoints(
         (undo && retained?.trend.at(-1)?.seconds === value.gameSeconds
           ? retained.trend.slice(0, -1)
           : retained?.trend) ?? [],
+        value,
+      ),
       peakDps: undo ? undo.dps : (retained?.peakDps ?? null),
       peakHps: undo ? undo.hps : (retained?.peakHps ?? null),
       operatorPeaks: undo ? undo.operators : (retained?.operatorPeaks ?? {}),

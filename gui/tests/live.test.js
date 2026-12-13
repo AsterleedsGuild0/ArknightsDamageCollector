@@ -531,6 +531,64 @@ test('a measured end only supersedes changed counters, including after visible e
   }
 });
 
+test('frozen snapshots and status transitions cannot overwrite a settled archive on Stop', async () => {
+  for (const phase of ['stopped', 'error']) {
+    const { live, tick } = await liveReplay();
+    tick(1, 1, 100, null);
+    tick(1, 1, 100, null, { phase: 'paused' });
+    tick(1, 2, 120, null, { archiveOnly: true, phase: 'waitingBattle', groupState: 'ended' });
+    for (const state of ['paused', phase, 'starting']) {
+      tick(1, 1, 100, null, { phase: state, groupState: 'lastObserved' });
+      expect(live.snapshot.total).toBe(100);
+      expect(live.history[0].snapshot).toMatchObject({ total: 120, groupState: 'ended' });
+    }
+    tick(2, 1, 10, null, { sessionId: 9 });
+    expect(live.history).toHaveLength(1);
+    expect(live.history[0].snapshot).toMatchObject({ total: 120, groupState: 'ended' });
+  }
+});
+
+test('intermediate settlement amendments preserve the same peak rollback as separate delivery', async () => {
+  for (const first of [true, false])
+    for (const second of [true, false]) {
+      const { live, tick } = await liveReplay();
+      tick(1, 1, 100, null);
+      tick(1, 2, 600, 500);
+      tick(1, 2, 150, null, { phase: 'ended', groupState: 'ended', archiveOnly: first });
+      tick(1, 3, 160, null, { phase: 'ended', groupState: 'ended', archiveOnly: second });
+      tick(2, 1, 9, null);
+      expect(live.history[0]).toMatchObject({
+        peakDps: null,
+        peakHps: null,
+        operatorPeaks: {},
+        snapshot: { total: 160, groupState: 'ended' },
+      });
+      expect(live.history[0].trend.map((p) => p.seconds)).toEqual([1]);
+    }
+});
+
+test('settlement trims old chart points on the display and in archive-only updates', async () => {
+  for (const archiveOnly of [true, false])
+    for (const endpoint of [62, 70]) {
+      const { live, tick } = await liveReplay();
+      tick(1, 1, 100, null);
+      tick(1, 2, 600, 500);
+      tick(1, 3, 650, 50);
+      tick(1, 3, 650, null, { phase: 'spectating', groupState: 'lastObserved' });
+      tick(1, endpoint, 700, null, {
+        phase: 'ended',
+        groupState: 'ended',
+        rateSegment: 3,
+        archiveOnly,
+      });
+      const expected = endpoint === 62 ? [2, 3] : [];
+      if (!archiveOnly) expect(live.trend.map((p) => p.seconds)).toEqual(expected);
+      tick(2, 1, 9, null);
+      expect(live.history[0].trend.map((p) => p.seconds)).toEqual(expected);
+      expect(live.history[0].peakDps).toBe(500);
+    }
+});
+
 test('a roster change at a paused tick rolls back the team peak independently of the chart', async () => {
   for (const paused of [false, true]) {
     const { live, tick } = await liveReplay();

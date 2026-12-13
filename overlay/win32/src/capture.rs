@@ -209,13 +209,23 @@ struct Retention {
 }
 
 // Status events can announce the next round before the file reader reaches
-// the preceding round's last line. Keep only that endpoint until GUI publication.
+// the preceding round's last line. Markers without rows cost no history slots.
 #[derive(Clone)]
 struct PriorRound {
     id: Position,
     number: u64,
     before: Position,
-    endpoint: Option<(Entry, Option<f64>)>,
+}
+
+type Endpoint = (Entry, Option<f64>);
+
+#[derive(Clone)]
+struct PendingRound {
+    number: u64,
+    // Preserve the measured replacement of the last visible tick even if
+    // a later settlement arrives in the very same poll.
+    correction: Option<Endpoint>,
+    latest: Endpoint,
 }
 
 /// One Board belongs to one capture file (and hence one capture_id). A local round, the latest
@@ -237,6 +247,8 @@ pub struct Board {
     archive_only: bool,
     unpublished: bool,
     prior: VecDeque<PriorRound>,
+    pending: VecDeque<PendingRound>,
+    visible_from: Position,
     /// Minimum file position required for live rates and active status.
     fresh_from: Position,
     samples: VecDeque<Sample>,
@@ -268,6 +280,8 @@ impl Board {
             archive_only: false,
             unpublished: false,
             prior: VecDeque::new(),
+            pending: VecDeque::new(),
+            visible_from: (0, 0),
             fresh_from: (0, 0),
             samples: VecDeque::new(),
             placement: None,
@@ -327,12 +341,16 @@ impl Board {
         }
         if self.round.is_some_and(|current| round < current) {
             // Never roll back the visible board, its clock or its retention timer.
-            if let Some(prior) = self.prior.iter_mut().find(|r| r.id == round)
+            if let Some(prior) = self.prior.iter().find(|r| r.id == round)
                 && position < prior.before
             {
                 self.last_record = position;
-                prior.endpoint = Some((entry, observed_ms()));
+                self.queue_endpoint(prior.number, (entry, observed_ms()));
             }
+            return;
+        }
+        if self.round == Some(round) && position < self.visible_from {
+            self.last_record = position;
             return;
         }
         // A snapshot is itself evidence of a local frame, even before its stderr event arrives.
@@ -360,8 +378,8 @@ impl Board {
         }
         if self.retention.as_ref().is_some_and(|hold| hold.expired) {
             // A late file correction belongs to history. It must not restart the widget.
-            if let Some(group) = self.prior.back_mut().filter(|g| g.id == round) {
-                group.endpoint = Some((entry, observed_ms()));
+            if let Some(group) = self.prior.back().filter(|g| g.id == round) {
+                self.queue_endpoint(group.number, (entry, observed_ms()));
             }
             return;
         }
@@ -369,6 +387,21 @@ impl Board {
         // marker. Do not discard other retired rounds or a late archive-only correction.
         if self.prior.back().is_some_and(|prior| prior.id == round) {
             self.prior.pop_back();
+            if self
+                .pending
+                .back()
+                .is_some_and(|group| group.number == self.display_round && !group.latest.0.ended)
+            {
+                self.pending.pop_back();
+            }
+        }
+        if self.ended
+            && self.unpublished
+            && self.samples.back().is_some_and(|last| !last.carried)
+            && entry.ended
+            && let Some(endpoint) = self.endpoint(round)
+        {
+            self.queue_endpoint(self.display_round, endpoint);
         }
         // A skipped poll may be a duplicate or an interruption whose status is
         // still in the pipe. A carried total is not a baseline for a correction.
@@ -436,14 +469,10 @@ impl Board {
         }
     }
 
-    fn retire(&mut self, id: Position, before: Position) {
-        // File-first order: salvage the last unreported totals without copying
-        // the chart or retaining tiles. An event-first correction may replace them.
-        let endpoint = self
-            .samples
-            .back()
-            .filter(|_| self.unpublished)
-            .map(|last| Entry {
+    fn endpoint(&self, id: Position) -> Option<Endpoint> {
+        let last = self.samples.back().filter(|_| self.unpublished)?;
+        Some((
+            Entry {
                 schema_version: SCHEMA_VERSION,
                 stream_id: id.0,
                 sequence: last.sequence,
@@ -452,51 +481,90 @@ impl Board {
                 ended: self.ended,
                 counters_carried_forward: last.carried,
                 estimated: last.estimated,
-                operators: std::mem::take(&mut self.latest_breakdown),
+                operators: self.latest_breakdown.clone(),
                 board: None,
-            })
-            .map(|entry| (entry, self.observed_at_ms));
+            },
+            self.observed_at_ms,
+        ))
+    }
+
+    fn queue_endpoint(&mut self, number: u64, mut endpoint: Endpoint) {
+        endpoint.0.board = None;
+        if let Some(group) = self
+            .pending
+            .back_mut()
+            .filter(|group| group.number == number)
+        {
+            let earlier = std::mem::replace(&mut group.latest, endpoint);
+            if group.correction.is_none()
+                && earlier.0.ended
+                && !earlier.0.counters_carried_forward
+                && earlier.0.game_seconds != group.latest.0.game_seconds
+            {
+                group.correction = Some(earlier);
+            }
+            return;
+        }
+        self.pending.push_back(PendingRound {
+            number,
+            correction: None,
+            latest: endpoint,
+        });
+        if self.pending.len() > 19 {
+            self.pending.pop_front();
+        }
+    }
+
+    fn retire(&mut self, id: Position, before: Position) {
+        if let Some(endpoint) = self.endpoint(id) {
+            self.queue_endpoint(self.display_round, endpoint);
+        }
         self.unpublished = false;
-        // An expired marker can still receive a final correction before the next
-        // marker reaches the tail. Close its sequence range without duplicating it.
         if let Some(group) = self.prior.back_mut().filter(|g| g.id == id) {
             group.before = before;
-            if endpoint.is_some() {
-                group.endpoint = endpoint;
-            }
             return;
         }
         self.prior.push_back(PriorRound {
             id,
             number: self.display_round,
             before,
-            endpoint,
         });
-        // The live page holds at most 19 previous rounds, including during a display pause.
-        if self.prior.len() > 19 {
+        // Bound metadata even if an entire stream of markers arrives without a file.
+        if self.prior.len() > 1024 {
             self.prior.pop_front();
         }
     }
 
-    /// Publish completed groups in capture order before the current snapshot.
-    /// An unmarked endpoint stays "last observed", never a fabricated settlement.
+    /// A paused display may be stopped without Resume. Forward completed groups
+    /// immediately, leaving an unfinished observation available for retirement.
+    pub fn take_paused(&mut self) -> Vec<Self> {
+        let unfinished = self.unpublished && !self.ended;
+        if self.ended
+            && let Some(endpoint) = self.round.and_then(|id| self.endpoint(id))
+        {
+            self.queue_endpoint(self.display_round, endpoint);
+        }
+        let results = self.take_prior();
+        self.unpublished = unfinished;
+        results
+    }
+
+    /// Only file progress can close a marker's window for late rows.
     pub fn take_prior(&mut self) -> Vec<Self> {
         self.unpublished = false;
+        self.prior.retain(|prior| self.last_record < prior.before);
         let mut results = Vec::new();
-        for prior in &mut self.prior {
-            if let Some((entry, observed)) = prior.endpoint.take() {
+        for group in self.pending.drain(..) {
+            for (entry, observed) in group.correction.into_iter().chain([group.latest]) {
                 let mut result = Self::new(None);
                 result.observe(entry, Instant::now());
                 result.archive_only = true;
                 result.placement = None;
                 result.observed_at_ms = observed;
-                result.display_round = prior.number;
+                result.display_round = group.number;
                 results.push(result);
             }
         }
-        // A previous line may still be missing its newline. Once the file has
-        // reached the next round, older lines are rejected by last_record.
-        self.prior.retain(|prior| self.last_record < prior.before);
         results
     }
 
@@ -558,7 +626,7 @@ impl Board {
             if !new_round && self.retention.as_ref().is_some_and(|hold| hold.expired) {
                 // Reopening this marker requires fresh rows; never resurrect a pre-gap row
                 // still buffered in the file after the resumption event.
-                self.last_record = self.last_record.max((event.stream_id, event.sequence - 1));
+                self.visible_from = position;
             }
             self.retention = None;
         } else if new_round
@@ -1950,6 +2018,109 @@ mod tests {
         assert!(history[0].archive_only);
         assert_eq!(history[0].total_damage(), 321.0);
         assert!(board.is_empty());
+    }
+
+    #[test]
+    fn pausing_keeps_the_board_frozen_but_publishes_completed_groups_before_stop() {
+        let mut board = Board::new(None);
+        let now = Instant::now();
+        observe(&mut board, live(1, 1), 1., 100., now);
+        assert!(board.take_prior().is_empty());
+        let frozen = board.freeze();
+        observe(&mut board, event(2, 1, Phase::Settling), 2., 120., now);
+        let updates = board.take_paused();
+        assert_eq!(updates.len(), 1);
+        assert!(updates[0].archive_only && updates[0].ended);
+        assert_eq!(updates[0].total_damage(), 120.);
+        assert_eq!(frozen.total_damage(), 100.);
+        observe(&mut board, live(3, 2), 1., 15., now);
+        assert!(board.take_paused().is_empty());
+        board.follow(live(4, 3), now);
+        let retired = board.take_paused();
+        assert_eq!(retired.len(), 1);
+        assert_eq!(retired[0].total_damage(), 15.);
+        assert!(board.take_paused().is_empty());
+    }
+
+    #[test]
+    fn same_poll_measured_corrections_reach_the_gui_in_order() {
+        for event_first in [false, true] {
+            let mut board = Board::new(None);
+            let now = Instant::now();
+            observe(&mut board, live(1, 1), 1., 100., now);
+            observe(&mut board, live(2, 1), 2., 600., now);
+            board.take_prior();
+            if event_first {
+                board.follow(live(5, 2), now);
+            }
+            observe(&mut board, event(3, 1, Phase::Settling), 2., 150., now);
+            observe(&mut board, event(4, 1, Phase::Settling), 3., 160., now);
+            observe(&mut board, live(5, 2), 1., 30., now);
+            let amendments = board.take_prior();
+            assert_eq!(
+                amendments
+                    .iter()
+                    .map(Board::total_damage)
+                    .collect::<Vec<_>>(),
+                [150., 160.]
+            );
+            assert!(
+                amendments
+                    .iter()
+                    .all(|value| value.ended && value.archive_only && value.display_round == 1)
+            );
+            assert!(board.take_prior().is_empty());
+        }
+    }
+
+    #[test]
+    fn an_empty_marker_does_not_evict_a_measured_group() {
+        let mut board = Board::new(None);
+        let now = Instant::now();
+        observe(&mut board, live(1, 1), 1., 100., now);
+        board.take_prior();
+        observe(&mut board, event(2, 1, Phase::Settling), 2., 120., now);
+        board.follow(event(3, 2, Phase::Starting), now);
+        for n in 3..=21 {
+            observe(&mut board, live(n + 1, n), 1., n as f64, now);
+        }
+        let previous = board.take_prior();
+        assert_eq!(previous.len(), 19);
+        assert_eq!(
+            (previous[0].display_round, previous[0].total_damage()),
+            (1, 120.)
+        );
+        assert_eq!(previous[1].display_round, 3);
+        assert_eq!(previous.last().unwrap().display_round, 20);
+    }
+
+    #[test]
+    fn resuming_a_later_marker_does_not_advance_file_progress() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(2);
+        let mut board = Board::new(Some(Duration::from_secs(1)));
+        observe(&mut board, live(1, 1), 1., 100., now);
+        let mut carry = frame(event(2, 1, Phase::Settling), 2., 100.);
+        carry["counters_carried_forward"] = true.into();
+        board.observe(serde_json::from_value(carry).unwrap(), now);
+        board.take_prior();
+        board.follow(live(4, 2), now);
+        board.follow(event(5, 0, Phase::Spectating), now);
+        assert!(board.expire(later));
+        board.follow(live(6, 2), later);
+        assert!(board.take_prior().is_empty());
+        observe(&mut board, event(3, 1, Phase::Settling), 2., 120., later);
+        observe(&mut board, live(4, 2), 1., 50., later);
+        assert!(board.is_empty());
+        let result = board.take_prior();
+        assert_eq!(result.len(), 1);
+        assert_eq!(
+            (result[0].display_round, result[0].total_damage()),
+            (1, 120.)
+        );
+        observe(&mut board, live(6, 2), 3., 75., later);
+        assert_eq!(board.total_damage(), 75.);
+        assert_eq!(board.recent_dps(), None);
     }
 
     #[test]

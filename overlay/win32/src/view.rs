@@ -346,6 +346,8 @@ fn list(
     scale: f32,
     measure: &mut impl Measure,
 ) -> Picture {
+    let healing_value = Rgba::or(&value.color, HEALING_TEXT);
+    let healing_header = Rgba::or(&title.color, HEALING_TEXT);
     let colors = [title, name, value].map(|style| Rgba::or(&style.color, TEXT));
     let [title, name, value] = [title, name, value].map(|style| Font::of(style, scale));
     let header = Font {
@@ -473,7 +475,7 @@ fn list(
     );
     if let Some(summary) = summary {
         let summary_color = if hps_only {
-            HEALING_TEXT
+            healing_value
         } else {
             with_alpha(colors[2], 210)
         };
@@ -496,7 +498,7 @@ fn list(
         let top = pad + title_height;
         for (column, &(left, right)) in columns.iter().zip(&column_x) {
             let header_color = if column.healing {
-                with_alpha(HEALING_TEXT, 220)
+                with_alpha(healing_header, 220)
             } else {
                 colors[0]
             };
@@ -526,7 +528,7 @@ fn list(
             let cell_color = if is_muted_cell(cell) {
                 muted_value
             } else if column.healing {
-                HEALING_TEXT
+                healing_value
             } else {
                 colors[2]
             };
@@ -669,7 +671,7 @@ pub fn head(
         let value_color = if is_muted_cell(&value) {
             muted_color
         } else if is_healing {
-            HEALING_TEXT
+            Rgba::or(&cfg.text.color, HEALING_TEXT)
         } else {
             color
         };
@@ -843,15 +845,7 @@ pub fn curve(board: &Board, cfg: &Curve, scale: f32, measure: &mut impl Measure)
             .enumerate()
             .map(|(index, (label, points))| CurveEntry {
                 label,
-                color: if total_mode {
-                    if cfg.metric == Metric::Hps {
-                        HPS_ACCENT
-                    } else {
-                        DPS_ACCENT
-                    }
-                } else {
-                    palette[index % palette.len()]
-                },
+                color: palette[index % palette.len()],
                 right_axis: false,
                 points,
             })
@@ -1353,6 +1347,8 @@ mod tests {
         let board = Board::sample();
         let mut meter = Config::default().widgets.meter;
         meter.max_rows = 2;
+        meter.value.color = "#000000".into();
+        meter.title.color = "#000000".into();
         meter.columns = Columns {
             damage: false,
             dps: false,
@@ -1364,6 +1360,17 @@ mod tests {
         // Title, summary, three headers (Healing, HPS, Share), then name + 3 cells for 2 healers.
         assert_eq!(shown.len(), 2 + 3 + 2 * 4);
         assert_eq!(&shown[2..5], [text::healing(), "HPS", text::share()]);
+        let rate = per_second(
+            board
+                .rows()
+                .iter()
+                .find(|row| row.key == "char_128_plosis")
+                .unwrap()
+                .hps,
+        );
+        assert!(picture.ops.iter().any(|op| {
+            matches!(op, Op::Text { text, color, .. } if *text == rate && *color == Rgba::rgb(0, 0, 0))
+        }));
         // In HPS-only mode, the top healer (plosis) is ranked first ahead of skadi2.
         assert_eq!(shown[5], text::operator("char_128_plosis"));
         assert_eq!(shown[9], text::operator("char_1012_skadi2"));
@@ -1599,6 +1606,8 @@ mod tests {
         let mut curve = Config::default().widgets.curve;
         curve.series = Series::Total;
         curve.metric = Metric::Damage;
+        curve.dual_axis = false;
+        curve.palette[0] = "#FF0000".into();
         let board = Board::sample();
         let picture = super::curve(&board, &curve, 1.0, &mut Fixed);
         let drawn = lines(&picture);
@@ -1613,9 +1622,37 @@ mod tests {
             .unwrap();
         assert_eq!(drawn[0].first().unwrap().0, grid_rect.left);
         assert_eq!(drawn[0].last().unwrap().0, grid_rect.right - 1);
+        assert!(
+            picture.ops.iter().any(|op| {
+                matches!(op, Op::Line { color, .. } if *color == Rgba::rgb(255, 0, 0))
+            })
+        );
         // Cumulative damage only rises, so y (downwards) never grows.
         assert!(drawn[0].windows(2).all(|pair| pair[1].1 <= pair[0].1));
         assert!(texts(&picture).contains(&text::total()));
+    }
+
+    #[test]
+    fn explicit_text_color_wins_over_the_healing_accent() {
+        let board = Board::sample();
+        let mut heads = Config::default().widgets.heads;
+        heads.text.color = "#000000".into();
+        heads.fields = Columns {
+            damage: false,
+            dps: false,
+            hps: true,
+            share: false,
+        };
+        let row = board
+            .rows()
+            .into_iter()
+            .find(|r| r.hps.is_some_and(|v| v > 0.))
+            .unwrap();
+        let rate = per_second(row.hps);
+        let head = super::head(&row, &heads, 1.0, 1, &mut Fixed).unwrap();
+        assert!(head.ops.iter().any(|op| {
+            matches!(op, Op::Text { text, color, .. } if *text == rate && *color == Rgba::rgb(0, 0, 0))
+        }));
     }
 
     #[test]

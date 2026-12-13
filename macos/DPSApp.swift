@@ -346,7 +346,7 @@ final class DPSApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTa
                 ? self.label("上次观测", "Last observed")
                 : self.label("本回合", "Current round")
         }
-        let label = self.label("第 \(round.number) 组 · \(state)", "Group \(round.number) · \(state)")
+        let label = self.label("归属未验证 · 第 \(round.number) 组 · \(state)", "Attribution unknown · Group \(round.number) · \(state)")
         let duration = String(format: "%.1f", seconds)
         let damage = number(total)
         let average = round.average(total).map(number) ?? "—"

@@ -122,6 +122,7 @@ func overlayLabel(_ key: String, chinese: Bool) -> String {
         "copies": ("combined", "合并"),
         "damageShare": ("Dmg %", "伤占比"), "healingShare": ("Heal %", "疗占比"),
         "share": ("Share", "占比"), "total": ("Total", "总计"),
+        "unverified": ("Attribution unknown", "归属未验证"),
         "starting": ("Starting…", "正在启动…"), "waitingGame": ("Waiting for the game", "等待游戏"),
         "waitingBattle": ("Waiting for a battle", "等待战斗"), "waitingDamage": ("Waiting for damage", "等待伤害"),
         "syncing": ("Rechecking data", "重新校验数据"), "live": ("Collecting", "正在采集"),
