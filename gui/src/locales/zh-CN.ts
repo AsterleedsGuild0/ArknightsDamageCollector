@@ -54,6 +54,9 @@ const zhCN: Messages = {
     dpsShort: '5秒 DPS',
     hpsShort: '5秒 HPS',
     boardDeployed: '棋盘 · {count} 人',
+    boardUnavailable: '棋盘 · 未知',
+    teamRateHint:
+      '按最近约 5 个游戏秒的连续读数计算。名单变化后，连续观测满 1 个游戏秒即可恢复团队速率。',
     boardTile: '格子 ({col}, {row})',
     highGround: '高台',
     lowGround: '地面',

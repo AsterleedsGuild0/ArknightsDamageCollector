@@ -262,42 +262,38 @@ final class DamageHistory {
         return round.average(round.last.operators?[id]?.total)
     }
     func recentDPS(for id: String? = nil) -> Double? {
-        guard current != nil, let first = recent.first, let last = recent.last,
-              let t0 = first.game_seconds, let t1 = last.game_seconds, t1 - t0 >= 1,
-              let startRows = first.operators, let endRows = last.operators else { return nil }
-        if let id = id {
-            guard let end = endRows[id], let start = startRows[id], end.contains(start) else { return nil }
-            return (end.total - start.total) / (t1 - t0)
-        }
-        // A newly appearing operator needs its own observed baseline before contributing.
-        guard !endRows.isEmpty, Set(startRows.keys) == Set(endRows.keys) else { return nil }
-        let start = startRows.values.reduce(0) { $0 + $1.total }
-        let end = endRows.values.reduce(0) { $0 + $1.total }
-        guard end >= start else { return nil }
-        return (end - start) / (t1 - t0)
+        recentRate(for: id, healing: false)
     }
 
     func recentHPS(for id: String? = nil) -> Double? {
-        guard current != nil, let last = recent.last, let endRows = last.operators,
-              let t1 = last.game_seconds else { return nil }
-        // Legacy samples can lose healing alone. Use only the continuous suffix
-        // for this metric, keeping damage and other operators' histories intact.
-        let missing = recent.lastIndex { sample in
-            guard let rows = sample.operators else { return true }
-            if let id = id { return rows[id].map { $0.healing == nil } ?? false }
-            return rows.values.contains { $0.healing == nil }
+        recentRate(for: id, healing: true)
+    }
+
+    private func recentRate(for id: String?, healing: Bool) -> Double? {
+        guard current != nil, let last = recent.last, let end = last.operators,
+              !end.isEmpty, let seconds = last.game_seconds else { return nil }
+        // Each rate needs a continuous measured baseline. A new counter changes
+        // the team's window, but existing operators keep their own history.
+        func measured(_ rows: [String: Damage]) -> Bool {
+            if let id = id {
+                guard let row = rows[id] else { return false }
+                return !healing || row.healing != nil
+            }
+            return rows.keys == end.keys && (!healing || rows.values.allSatisfy { $0.healing != nil })
         }
-        let startIndex = missing.map { $0 + 1 } ?? 0
-        guard startIndex < recent.count, let t0 = recent[startIndex].game_seconds,
-              t1 - t0 >= 1, let startRows = recent[startIndex].operators else { return nil }
-        if let id = id {
-            guard let start = startRows[id]?.healing, let end = endRows[id]?.healing, end >= start else { return nil }
-            return (end - start) / (t1 - t0)
+        guard measured(end) else { return nil }
+        var base = last
+        for earlier in recent.dropLast().reversed() {
+            guard let rows = earlier.operators, measured(rows) else { break }
+            base = earlier
         }
-        // A newly appearing operator needs its own observed baseline before contributing.
-        guard Set(startRows.keys) == Set(endRows.keys),
-              let start = totalHealing(startRows), let end = totalHealing(endRows), end >= start else { return nil }
-        return (end - start) / (t1 - t0)
+        guard let start = base.operators, let time = base.game_seconds, seconds - time >= 1 else { return nil }
+        func value(_ rows: [String: Damage]) -> Double? {
+            if let id = id { return healing ? rows[id]?.healing : rows[id]?.total }
+            return healing ? totalHealing(rows) : rows.values.reduce(0) { $0 + $1.total }
+        }
+        guard let a = value(start), let b = value(end), b >= a else { return nil }
+        return (b - a) / (seconds - time)
     }
 }
 

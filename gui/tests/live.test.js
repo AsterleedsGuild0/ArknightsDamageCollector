@@ -543,6 +543,122 @@ test('a corrected live tick replaces the same chart point and its peaks without 
   expect(live.operatorPeaks.char_test).toEqual({ dps: 45, hps: 25 });
 });
 
+for (const os of ['windows', 'macos']) {
+  test(
+    os + ' archives the corrected endpoint and clears live-only fields on a direct switch',
+    async () => {
+      platform = os;
+      setActivePinia(createPinia());
+      const live = useLiveStore();
+      await live.load();
+      await live.connect();
+      const active = {
+        ...live.snapshot,
+        sessionId: 1,
+        round: 1,
+        phase: 'live',
+        groupState: 'active',
+        gameSeconds: 10,
+        total: 1000,
+        totalHealing: 250,
+        recentDps: 100,
+        recentHps: 25,
+        rows: [{ id: 'char_test', recentDps: 100, recentHps: 25 }],
+        board: { units: [{ key: 'char_test' }] },
+      };
+      deliver({ ...active, revision: 1 });
+      deliver({
+        ...active,
+        revision: 2,
+        phase: 'waitingBattle',
+        gameSeconds: 12,
+        groupState: 'carriedForward',
+        recentDps: null,
+        recentHps: null,
+        board: null,
+      });
+      deliver({
+        ...active,
+        revision: 3,
+        phase: 'waitingBattle',
+        gameSeconds: 11,
+        groupState: 'ended',
+        total: 1300,
+        totalHealing: 325,
+        recentDps: null,
+        recentHps: null,
+        board: null,
+      });
+      expect(live.history).toHaveLength(0);
+      deliver({ ...active, revision: 4, round: 2 });
+      deliver({ ...active, revision: 5, round: 3 });
+      expect(live.history).toHaveLength(2);
+      const [unmarked, confirmed] = live.history;
+      expect(confirmed.snapshot).toMatchObject({
+        groupState: 'ended',
+        total: 1300,
+        totalHealing: 325,
+      });
+      expect(unmarked.snapshot).toMatchObject({
+        groupState: 'lastObserved',
+        total: 1000,
+        board: null,
+        recentDps: null,
+        recentHps: null,
+      });
+      expect(unmarked.snapshot.rows[0]).toMatchObject({ recentDps: null, recentHps: null });
+      expect([unmarked.peakDps, unmarked.peakHps]).toEqual([100, 25]);
+      expect(live.snapshot.rows[0].recentDps).toBe(100);
+    },
+  );
+}
+
+test('a late measured settlement keeps earlier points and invalidates only the corrected tick', async () => {
+  platform = 'windows';
+  setActivePinia(createPinia());
+  const live = useLiveStore();
+  await live.load();
+  await live.connect();
+  const empty = { ...live.snapshot, sessionId: 1, phase: 'waitingBattle' };
+  const active = {
+    ...empty,
+    phase: 'live',
+    groupState: 'active',
+    round: 1,
+    gameSeconds: 10,
+    total: 1000,
+    recentDps: 100,
+    rows: [{ id: 'char_test', total: 1000, healing: null, recentDps: 100, recentHps: null }],
+  };
+  deliver({
+    ...active,
+    revision: 0,
+    gameSeconds: 9,
+    total: 900,
+    recentDps: 80,
+    rows: [{ id: 'char_test', total: 900, healing: null, recentDps: 80, recentHps: null }],
+  });
+  deliver({ ...active, revision: 1 });
+  deliver({ ...empty, revision: 2 });
+  expect(live.history).toHaveLength(1);
+  deliver({
+    ...active,
+    revision: 3,
+    phase: 'ended',
+    groupState: 'ended',
+    total: 1300,
+    recentDps: null,
+    rows: [{ id: 'char_test', total: 1300, healing: null, recentDps: null, recentHps: null }],
+  });
+  deliver({ ...active, revision: 4, round: 2 });
+  expect(live.history).toHaveLength(1);
+  expect(live.history[0].snapshot.total).toBe(1300);
+  expect(live.history[0].snapshot.rows[0].total).toBe(1300);
+  expect(live.history[0].trend.map((point) => point.recentDps)).toEqual([80]);
+  expect(live.history[0].peakDps).toBe(80);
+  expect(live.history[0].operatorPeaks.char_test.dps).toBe(80);
+});
+
 test('a restarted producer can reuse round 1 without inheriting the old trend or peaks', async () => {
   platform = 'macos';
   setActivePinia(createPinia());

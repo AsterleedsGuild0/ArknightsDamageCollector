@@ -56,6 +56,9 @@ const en = {
     dpsShort: '5 s DPS',
     hpsShort: '5 s HPS',
     boardDeployed: 'Board · {count}',
+    boardUnavailable: 'Board · —',
+    teamRateHint:
+      'Uses a rolling window of about 5 game seconds. Team rates resume after one measured second with the same set of counters.',
     boardTile: 'Tile ({col}, {row})',
     highGround: 'High',
     lowGround: 'Ground',

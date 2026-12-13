@@ -155,10 +155,25 @@ pub fn rate_for(
     if now.carried {
         return None;
     }
+    let values: fn(&Sample) -> &Totals = if healing {
+        |s| &s.healing
+    } else {
+        |s| &s.damage
+    };
+    // Never infer a new operator's initial counters. Restart only the affected
+    // window at the first comparable sample, leaving other operators intact.
+    let measured = |s: &Sample| match key {
+        Some(id) => values(s).contains_key(id),
+        None => !now.damage.is_empty() && values(s).keys().eq(now.damage.keys()),
+    };
+    if !measured(now) {
+        return None;
+    }
     let mut base = now;
     for earlier in samples.range(..at).rev() {
         if earlier.carried
             || !(0.0..=MAX_SAMPLE_GAP_SECONDS).contains(&(base.seconds - earlier.seconds))
+            || !measured(earlier)
         {
             break;
         }
@@ -171,15 +186,11 @@ pub fn rate_for(
     if span < 1.0 {
         return None;
     }
-    let value = |s: &Sample| {
-        let values = if healing { &s.healing } else { &s.damage };
-        match key {
-            Some(id) => values.get(id).copied(),
-            None if values.keys().eq(now.damage.keys()) => Some(values.values().sum::<f64>()),
-            None => None,
-        }
+    let value = |s: &Sample| match key {
+        Some(id) => values(s)[id],
+        None => values(s).values().sum::<f64>(),
     };
-    let difference = value(now)? - value(base)?;
+    let difference = value(now) - value(base);
     (difference >= 0.0).then_some(difference / span)
 }
 
@@ -2014,6 +2025,30 @@ mod tests {
         let row = value.rows.iter().find(|r| r.id == "char_added").unwrap();
         assert!(row.recent_dps.is_none() && row.recent_hps.is_none());
     }
+
+    #[test]
+    fn a_roster_change_restarts_only_the_affected_windows() {
+        let now = Instant::now();
+        let mut board = Board::new(None);
+        observe(&mut board, live(1, 1), 1.0, 100.0, now);
+        for (seq, seconds, extra) in [(2, 2.0, 500.0), (3, 2.5, 520.0), (4, 3.0, 550.0)] {
+            let mut pair = frame(live(seq, 1), seconds, 300.0);
+            pair["operators"]["char_added"] =
+                frame(live(seq, 1), seconds, extra)["operators"][KEY].clone();
+            board.observe(serde_json::from_value(pair).unwrap(), now);
+            if seconds < 3.0 {
+                assert_eq!((board.recent_dps(), board.recent_hps()), (None, None));
+                assert_eq!(board.recent_rate(Some("char_added"), false), None);
+            }
+        }
+        assert_eq!(
+            (board.recent_dps(), board.recent_hps()),
+            (Some(50.0), Some(12.5))
+        );
+        assert_eq!(board.recent_rate(Some(KEY), false), Some(100.0));
+        assert_eq!(board.recent_rate(Some("char_added"), true), Some(12.5));
+    }
+
     #[test]
     fn same_poll_corrections_reach_history_before_the_next_round_in_either_order() {
         let now = Instant::now();
