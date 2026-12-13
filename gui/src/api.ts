@@ -158,6 +158,8 @@ export interface LiveRow {
 }
 
 export interface LiveSnapshot {
+  /** Correct a retired group without displaying it again. */
+  archiveOnly?: boolean;
   sessionId: number;
   phase: LivePhase;
   detail: string | null;

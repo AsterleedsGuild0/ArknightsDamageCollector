@@ -18,5 +18,5 @@ do {
     let delegate = DPSApp(); application.delegate = delegate
     withExtendedLifetime(delegate) { application.run() }
 } catch {
-    fputs("\(error.localizedDescription)\n", stderr); exit(1)
+    fputs("\(LiveDiagnostic.consoleMessage(error))\n", stderr); exit(1)
 }

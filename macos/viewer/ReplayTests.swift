@@ -44,6 +44,17 @@ func runReplayTests() throws {
     let settlement = try load(data([first, entry(frame: 60, seconds: 2, ended: true, carried: true),
                                    entry(frame: 60, seconds: 2, damage: 150, ended: true)]))
     try expect(settlement.groups.count == 1 && settlement.groups[0].last.total == 170 && !settlement.groups[0].last.counters_carried_forward, "Real settlement corrects carried counters")
+    let held = try load(data([first, entry(frame: 60, seconds: 2, ended: true, carried: true)])).groups[0].last
+    try expect(held.total == 120 && held.averageDPS == nil && held.average(held.operators["char_example"]?.total) == nil,
+               "Carried totals never create team or operator averages")
+    try expect(settlement.groups[0].last.averageDPS == 85, "A measured correction restores averages")
+    do {
+        _ = try load(Data("invalid".utf8))
+        try expect(false, "Invalid data must be rejected")
+    } catch let error as ReplayError {
+        try expect(error.message(chinese: true).contains("第 1 行") && error.message(chinese: false).contains("Line 1"),
+                   "Line diagnostics are localized independently of the CLI")
+    }
     let noNewline = try load(encoder.encode(first))
     try expect(noNewline.observations == 1, "A complete last line needs no newline")
     var crlf = Data("\r\n \t\r\n".utf8); crlf.append(try encoder.encode(first)); crlf.append(contentsOf: [13, 10])

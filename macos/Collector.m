@@ -67,20 +67,24 @@ typedef struct {
     uint64_t capacity;
 } ResourceList;
 
-static ResourceList read_list(uint64_t object, unsigned limit) {
+typedef enum { CharacterRows, DamageCounters } ListKind;
+
+static ResourceList read_list(uint64_t object, ListKind kind) {
     require(pointer(object), @"invalid list object");
     ResourceList list = {0}; read_bytes(object + 16, &list, 16);
-    require(list.count <= limit, @"list count exceeds bound");
+    require(list.count <= (kind == DamageCounters ? 6 : 128), @"list count exceeds bound");
     if (list.items || list.count) {
         require(pointer(list.items), @"invalid list array");
+        if (kind == DamageCounters) check_object(list.items, "Single[]", "System");
+        else check_object(list.items, "KeyValuePair`2[]", "System.Collections.Generic");
         list.capacity = ptr(list.items + 24);
     }
     require(list.count <= list.capacity && list.capacity <= 65536, @"invalid list capacity");
     return list;
 }
 
-static void same_list(uint64_t object, ResourceList list) {
-    ResourceList current = read_list(object, 128);
+static void same_list(uint64_t object, ResourceList list, ListKind kind) {
+    ResourceList current = read_list(object, kind);
     require(!memcmp(&list, &current, sizeof(list)), @"list changed during snapshot");
 }
 
@@ -111,10 +115,17 @@ static NSData *board_array(uint64_t array, size_t bytes) {
     return data;
 }
 
+// A missing tile is harmless. An observed interruption also invalidates the
+// next rate interval, even though the preceding counters are still valid.
+static BOOL same_activity(uint32_t observed, uint32_t expected, BOOL *interrupted) {
+    if (observed != expected && interrupted) *interrupted = YES;
+    return observed == expected;
+}
+
 // Optional placement follows the upstream 2.8.01 board contract. Every managed type, extent,
 // ownership and stable reference is checked; unsupported placement never invalidates damage.
-static NSDictionary *board_snapshot(uint64_t controller) {
-    if (u32(controller + 24) != 1) return nil;
+static NSDictionary *board_snapshot(uint64_t controller, BOOL *interrupted) {
+    if (!same_activity(u32(controller + 24), 1, interrupted)) return nil;
     uint64_t level = ptr(controller + 720);
     if (!level) return nil;
     NSString *identifier = board_string(level, 160);
@@ -170,17 +181,17 @@ static NSDictionary *board_snapshot(uint64_t controller) {
     require([slots isEqualToData:board_array(items, count * 8)] && ptr(controller + 704) == manager &&
             ptr(manager + 24) == characters && ptr(characters + 16) == items && u32(characters + 32) == count &&
             ptr(controller + 360) == map && ptr(map + 16) == grid && ptr(map + 24) == tiles &&
-            ptr(controller + 720) == level && u32(controller + 24) == 1, @"board changed during read");
+            ptr(controller + 720) == level && same_activity(u32(controller + 24), 1, interrupted), @"board changed during read");
     return @{@"level": identifier, @"width": @(cols), @"height": @(rows), @"units": units};
 }
 
 static void same_battle(const uint64_t identities[][2], size_t count, uint64_t controller,
-                        uint64_t statics, const uint8_t tick[12], uint32_t state, uint32_t side) {
+                        uint64_t statics, const uint8_t tick[12], uint32_t state, uint32_t side, BOOL *interrupted) {
     for (size_t i = 0; i < count; i++)
         require(ptr(identities[i][0]) == identities[i][1], @"battle identity changed");
     uint8_t current[12]; read_bytes(statics + 20, current, sizeof(current));
     require(!memcmp(tick, current, sizeof(current)) && u32(controller + 552) == state &&
-            u32(controller + 24) == side, @"battle advanced during snapshot");
+            same_activity(u32(controller + 24), side, interrupted), @"battle advanced during snapshot");
 }
 
 static NSDictionary *snapshot(void) {
@@ -222,7 +233,7 @@ static NSDictionary *snapshot(void) {
     uint32_t side = u32(controller + 24);
     require(side <= 1, @"invalid player side");
     require(state <= 3 && fixed_time >= 0 && fixed_time < 259200LL * (1LL << 32), @"invalid battle clock or state");
-    ResourceList list = read_list(rows, 128);
+    ResourceList list = read_list(rows, CharacterRows);
     uint64_t entries[256] = {0}, current_entries[256] = {0};
     if (list.count) read_bytes(list.items + 32, entries, list.count * 16);
     NSMutableDictionary *operators = [NSMutableDictionary dictionary];
@@ -245,7 +256,7 @@ static NSDictionary *snapshot(void) {
         check_object(row, "CharAdvancedStats", "");
         uint64_t damage = ptr(row + 56);
         check_object(damage, "List`1", "System.Collections.Generic");
-        ResourceList damage_list = read_list(damage, 6);
+        ResourceList damage_list = read_list(damage, DamageCounters);
         require(damage_list.count == 6, @"expected six damage slots");
         float values[6]; read_bytes(damage_list.items + 32, values, sizeof(values));
         unsigned indices[5] = {1, 2, 3, 4, 5};
@@ -256,25 +267,26 @@ static NSDictionary *snapshot(void) {
                                  @"true_damage": @(values[3]), @"elemental": @(values[5]),
                                  @"healing": @(values[4])};
         require(ptr(row + 56) == damage, @"damage array changed");
-        same_list(damage, damage_list);
+        same_list(damage, damage_list, DamageCounters);
     }
     if (list.count) {
         read_bytes(list.items + 32, current_entries, list.count * 16);
         require(!memcmp(entries, current_entries, list.count * 16), @"character rows changed");
     }
-    same_list(rows, list);
+    same_list(rows, list, CharacterRows);
     const uint64_t identities[][2] = {{root, klass}, {klass + 88, parent}, {parent + 184, singleton},
         {singleton, controller}, {controller, klass}, {controller + 376, mode}, {controller + 16, native},
         {controller + 224, logger}, {logger + 24, controller}, {logger + 48, stats}, {controller + 352, level},
         {stats + 48, rows}, {klass + 184, statics}};
     const size_t identity_count = sizeof(identities) / sizeof(identities[0]);
     // Validate the counters first. A later race in optional placement cannot discard them.
-    same_battle(identities, identity_count, controller, statics, tick, state, side);
+    same_battle(identities, identity_count, controller, statics, tick, state, side, NULL);
+    BOOL interrupted = NO;
     NSDictionary *board = nil;
     if (state != 3 && side == 1) {
         @try {
-            NSDictionary *candidate = board_snapshot(controller);
-            if (candidate) same_battle(identities, identity_count, controller, statics, tick, state, side);
+            NSDictionary *candidate = board_snapshot(controller, &interrupted);
+            if (candidate) same_battle(identities, identity_count, controller, statics, tick, state, side, &interrupted);
             board = candidate;
         }
         @catch (NSException *error) { (void)error; /* Placement remains unavailable; damage stays valid. */ }
@@ -284,6 +296,7 @@ static NSDictionary *snapshot(void) {
              @"game_seconds": @(fixed_time / 4294967296.0), @"ended": @(state == 3),
              @"operators": operators, @"battle_active": [NSNumber numberWithBool:side == 1], @"source": @"read_only_process_memory"} mutableCopy];
     if (board) result[@"board"] = board;
+    if (interrupted) result[@"interrupted_after"] = @YES;
     return result;
 }
 

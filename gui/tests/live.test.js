@@ -356,3 +356,148 @@ test('a short display pause breaks the plotted line without dropping the local r
   expect([live.peakDps, live.peakHps]).toEqual([120, 120]);
   expect(live.history).toHaveLength(0);
 });
+
+test('archive corrections do not reopen a cleared widget or replace the next battle', async () => {
+  for (const nextRound of [null, 2]) {
+    for (const total of [600, 601]) {
+      platform = 'windows';
+      setActivePinia(createPinia());
+      const live = useLiveStore();
+      await live.load();
+      await live.connect();
+      const empty = { ...live.snapshot, sessionId: 42, phase: 'waitingBattle' };
+      const end = {
+        ...empty,
+        round: 1,
+        groupState: 'ended',
+        gameSeconds: 2,
+        estimated: false,
+        total: 600,
+        totalHealing: 150,
+        rows: [{ id: 'a', total: 600, healing: 150 }],
+      };
+      deliver({ ...end, revision: 1 });
+      const active = nextRound
+        ? { ...end, round: 2, groupState: 'active', total: 9, phase: 'live' }
+        : empty;
+      deliver({ ...active, revision: 2 });
+      const id = live.history[0].id;
+      deliver({
+        ...end,
+        revision: 3,
+        archiveOnly: true,
+        total,
+        totalHealing: total / 4,
+        estimated: true,
+        rows: [{ id: 'a', total, healing: total / 4 }],
+      });
+      deliver({ ...end, revision: 2, archiveOnly: true });
+      expect(live.snapshot.round).toBe(nextRound);
+      expect(live.snapshot.total).toBe(active.total);
+      expect(live.history).toHaveLength(1);
+      expect(live.history[0].id).toBe(id);
+      expect(live.history[0].snapshot).toMatchObject({
+        total,
+        totalHealing: total / 4,
+        estimated: true,
+      });
+    }
+  }
+});
+
+test('carried settlement retains real points, measured replacement rolls back all same-tick peaks', async () => {
+  for (const expired of [true, false]) {
+    setActivePinia(createPinia());
+    const live = useLiveStore();
+    await live.load();
+    await live.connect();
+    const empty = { ...live.snapshot, sessionId: 3, phase: 'waitingBattle' };
+    const tick = (revision, gameSeconds, dps, groupState, archiveOnly = false) =>
+      deliver({
+        ...empty,
+        revision,
+        gameSeconds,
+        round: 1,
+        groupState,
+        archiveOnly,
+        phase: groupState === 'active' ? 'live' : 'waitingBattle',
+        recentDps: dps,
+        recentHps: dps === null ? null : dps / 4,
+        rows: [{ id: 'a', recentDps: dps, recentHps: dps === null ? null : dps / 4 }],
+      });
+    tick(1, 1, 10, 'active');
+    tick(2, 2, 500, 'active');
+    tick(3, 2, null, 'carriedForward');
+    expect(live.peakDps).toBe(500);
+    expect(live.trend).toHaveLength(2);
+    if (expired) deliver({ ...empty, revision: 4 });
+    tick(5, 2, null, 'ended', expired);
+    if (!expired) deliver({ ...empty, revision: 6 });
+    const record = live.history[0];
+    expect(record.trend.map((p) => p.seconds)).toEqual([1]);
+    expect([record.peakDps, record.peakHps]).toEqual([10, 2.5]);
+    expect(record.operatorPeaks.a).toEqual({ dps: 10, hps: 2.5 });
+  }
+});
+
+test('silent macOS startup failures use the copied exit and the selected language', () => {
+  for (const locale of ['zh-CN', 'en']) {
+    i18n.global.locale.value = locale;
+    for (const [code, key] of [
+      [74, 'appLockAccess'],
+      [75, 'appBusy'],
+      [78, 'invalidDefaults'],
+    ]) {
+      const exit = {
+        code,
+        os: 'macos',
+        message: null,
+        args: [],
+        collector: 'c',
+        program: 'p',
+        version: '1',
+      };
+      const diagnosis = i18n.global.t('live.diagnostics.' + key);
+      expect(i18n.global.te('live.diagnostics.' + key, locale)).toBe(true);
+      expect(reportText(exit)).toContain(diagnosis);
+      expect(reportText(exit)).not.toContain(i18n.global.t('report.noMessage'));
+      expect(reportText({ ...exit, os: 'windows' })).not.toContain(diagnosis);
+    }
+  }
+});
+
+test('batched endpoints are archived in order without flashing on the live board', async () => {
+  platform = 'windows';
+  setActivePinia(createPinia());
+  const live = useLiveStore();
+  await live.load();
+  await live.connect();
+  const row = {
+    ...live.snapshot,
+    sessionId: 2,
+    phase: 'live',
+    round: 1,
+    groupState: 'active',
+    total: 100,
+    rows: [{ id: 'a', total: 100 }],
+  };
+  deliver({ ...row, revision: 1 });
+  for (const round of [1, 2]) {
+    deliver({
+      ...row,
+      archiveOnly: true,
+      revision: round + 1,
+      phase: 'waitingBattle',
+      round,
+      groupState: 'ended',
+      total: 120 * round,
+    });
+    expect(live.snapshot.total).toBe(100);
+  }
+  deliver({ ...row, round: 3, revision: 4, total: 9 });
+  expect(live.history.map((r) => [r.round, r.snapshot.total])).toEqual([
+    [2, 240],
+    [1, 120],
+  ]);
+  expect(live.snapshot.total).toBe(9);
+});

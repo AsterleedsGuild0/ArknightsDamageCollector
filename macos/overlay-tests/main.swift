@@ -5,6 +5,16 @@ do {
     NSApplication.shared.setActivationPolicy(.accessory)
     var checks = 0
     func expect(_ value: Bool, _ message: String) throws { checks += 1; try checked(value, message) }
+    let badDefaults = Data(#"{"defaults":{"widgets":{"meter":{},"status":{},"curve":{}}},"ranges":{}}"#.utf8)
+    for invalid in [badDefaults, Data("broken".utf8)] {
+        do {
+            _ = try OverlayConfiguration(data: invalid)
+            try expect(false, "Invalid defaults must be rejected")
+        } catch LiveDiagnostic.invalidDefaults {
+            try expect(LiveDiagnostic.invalidDefaults.message(chinese: true) != LiveDiagnostic.invalidDefaults.message(chinese: false),
+                       "Invalid shared defaults have a bilingual diagnostic")
+        }
+    }
     let config = try OverlayConfiguration(data: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])))
     try expect(config.widget("meter").enabled && !config.widget("curve").enabled, "Shared defaults are consumed without a second schema")
     config.replace(["widgets": ["meter": ["scale": 99, "opacity": -3, "maxRows": 2, "background": "invalid"],
@@ -178,6 +188,10 @@ do {
     partial.phase = "waitingDamage"; partial.groupState = "active"; partial.rateSegment = 1
     partial.rows[0].recentDps = nil; partial.rows[0].recentHps = nil
     interruption.observe(partial, now: 2)
+    let activeText = overlayMeter(interruption.latest, widget: config.widget("meter"), chinese: false).operations.compactMap { op -> String? in
+        if case let .text(value, _, _, _) = op { return value }; return nil
+    }
+    try expect(!activeText.contains(where: { $0.contains("Last battle") }), "Missing current counters must not label a previous battle")
     try expect(interruption.points.isEmpty && interruption.latest.rows[0].recentDps == nil,
                "A missing table cannot resurrect the previous rate")
     try expect(interruption.visible(keepSeconds: 1, now: 8),

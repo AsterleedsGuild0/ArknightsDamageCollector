@@ -5,9 +5,11 @@
 #undef main
 
 static uint64_t race_address, race_clock;
+static BOOL switch_to_inactive;
 void collector_test_after_read(uint64_t address) {
     if (address == race_address && race_clock) {
-        (*(uint32_t *)(uintptr_t)race_clock)++;
+        uint32_t *value = (uint32_t *)(uintptr_t)race_clock;
+        *value = switch_to_inactive ? 0 : *value + 1;
         race_address = 0;
     }
 }
@@ -23,6 +25,7 @@ static uint64_t object(const char *name, const char *space, size_t size) {
 }
 static uint64_t list(uint64_t object, unsigned count, unsigned width) {
     uint64_t items = area(32 + width * (count + 1));
+    qword(items, width == 4 ? type("Single[]", "System") : type("KeyValuePair`2[]", "System.Collections.Generic"));
     qword(object+16, items); word(object+24, count); qword(items+24, count); return items;
 }
 static unsigned assertions;
@@ -91,6 +94,22 @@ int main(void) {
         expect([counters[@"physical"] doubleValue] == (double)slots[1] && [counters[@"arts"] doubleValue] == 200 &&
                [counters[@"true_damage"] doubleValue] == 30 && [counters[@"elemental"] doubleValue] == 40 &&
                [counters[@"healing"] doubleValue] == 750, "Damage and healing stay separate; unused slot is ignored");
+        uint64_t originalValues = ptr(values), originalRows = ptr(entries);
+        qword(values, type("Int32[]", "System"));
+        expect(rejected(), "A different six-slot array must not be accepted as counters");
+        qword(values, originalValues);
+        qword(entries, type("KeyValuePair`2[]", "Other"));
+        expect(rejected(), "A mismatched character table namespace is rejected");
+        qword(entries, originalRows);
+        @try {
+            ResourceList baseline = read_list(damage, DamageCounters);
+            qword(values, type("Int32[]", "System"));
+            same_list(damage, baseline, DamageCounters);
+            expect(NO, "Revalidation must detect an in-place type change");
+        } @catch (NSException *exception) {
+            expect([exception.name isEqual:@"RejectedSnapshot"], "Array type is revalidated after use");
+        }
+        qword(values, originalValues);
         slots[4] = NAN; expect(rejected(), "NaN healing is rejected");
         slots[4] = -1; expect(rejected(), "Negative healing is rejected");
         slots[4] = INFINITY; expect(rejected(), "Infinite healing is rejected");
@@ -151,6 +170,14 @@ int main(void) {
         expect(sample[@"board"] == nil && [sample[@"operators"][@"char_test"][@"healing"] doubleValue] == 750,
                "A clock tick during placement preserves previously validated damage and healing");
         uint32_t savedSide = u32(controller+24);
+        expect(sample[@"interrupted_after"] == nil, "A clock tick alone does not invalidate activity");
+        switch_to_inactive = YES;
+        race_address = local+976; race_clock = controller+24; sample = get_snapshot(); race_clock = 0;
+        switch_to_inactive = NO;
+        expect([sample[@"interrupted_after"] boolValue] && sample[@"board"] == nil &&
+               [sample[@"operators"][@"char_test"][@"healing"] doubleValue] == 750,
+               "An observed inactive interval keeps the accepted counters but breaks rates");
+        word(controller+24, savedSide);
         race_address = local+976; race_clock = controller+24; sample = get_snapshot(); race_clock = 0;
         expect(sample[@"board"] == nil && [sample[@"status"] isEqual:@"live"],
                "A phase change during placement omits labels without losing the accepted counters");

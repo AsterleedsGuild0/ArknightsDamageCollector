@@ -114,6 +114,7 @@ const zhCN: Messages = {
       streamOversized: '实时数据消息超过大小限制。',
       streamInvalid: '实时数据消息无效。',
       streamRead: '无法读取实时数据流。',
+      invalidDefaults: '悬浮窗默认配置无效。',
       appBusy: '另一个统计程序正在运行，请先关闭后再试。',
       appLockAccess: '无法访问统计程序的锁文件。',
       missingClient: '未找到已验证的游戏副本。此版本不会创建或修改客户端。',

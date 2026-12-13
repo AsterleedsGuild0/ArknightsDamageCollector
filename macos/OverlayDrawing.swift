@@ -184,7 +184,8 @@ func overlayMeter(_ snapshot: LivePresentation, widget: OverlayWidget, chinese: 
                     rows.map { value.width(overlayCell($0, field, useHealingShare: hpsOnly, totalHealing: teamHealing)) }.max() ?? 0))
     }
 
-    let result = ["waitingBattle", "waitingDamage", "ended"].contains(snapshot.phase) && !snapshot.rows.isEmpty
+    let result = snapshot.groupState != "active" && !snapshot.rows.isEmpty &&
+        ["waitingBattle", "waitingDamage", "ended"].contains(snapshot.phase)
     let headingKey = hpsOnly
         ? (result ? "lastHealing" : "healing")
         : (result ? "lastBattle" : (bothModes ? "damageHealing" : "damage"))

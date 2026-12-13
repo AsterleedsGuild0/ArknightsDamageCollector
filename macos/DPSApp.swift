@@ -317,6 +317,8 @@ final class DPSApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTa
                 ? self.label("本回合已结束 · 等待下一回合", "Round ended · Waiting for the next round")
                 : self.label("等待有效伤害 · 保留最后读数", "Waiting for damage · Showing the last reading")
         } else if let advance = lastAdvance, now - advance > 3 {
+            history.suspendRecent()
+            table.reloadData()
             status.stringValue = self.label("采集连接正常 · 游戏战斗计时未推进", "Connected · Battle clock stopped")
         } else { status.stringValue = self.label("实时采集中 · 每 0.5 秒采集", "Live · Every 0.5 s") }
     }

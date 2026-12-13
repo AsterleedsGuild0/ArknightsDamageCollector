@@ -118,6 +118,7 @@ const en = {
       streamOversized: 'A live data message exceeded the size limit.',
       streamInvalid: 'The live data message was invalid.',
       streamRead: 'Could not read the live data stream.',
+      invalidDefaults: 'Invalid overlay defaults.',
       appBusy: 'Another statistics app is running. Close it and try again.',
       appLockAccess: 'Cannot access the statistics app lock.',
       missingClient: 'The verified game copy is missing. This version cannot create or modify it.',

@@ -19,6 +19,16 @@ function code(text: string) {
 export function reportText(exit: OverlayExit): string {
   const { t } = i18n.global;
   const mac = exit.os === 'macos';
+  // The live feed may already belong to another process when the user copies this exit.
+  const startupErrors: Record<number, string> = {
+    74: 'appLockAccess',
+    75: 'appBusy',
+    78: 'invalidDefaults',
+  };
+  const key = mac && exit.code != null ? startupErrors[exit.code] : undefined;
+  const message = [key ? t('live.diagnostics.' + key) : null, exit.message]
+    .filter(Boolean)
+    .join(' ');
   return [
     `# ${t('report.title')}`,
     '',
@@ -31,7 +41,7 @@ export function reportText(exit: OverlayExit): string {
     `- ${t(mac ? 'report.launchMacos' : 'report.launch')}`,
     `- ${t(mac ? 'report.collectorMacos' : 'report.collector', { path: code(exit.collector) })}`,
     `- ${t('report.code', { code: exit.code ?? t('report.unknown') })}`,
-    `- ${t('report.message', { message: exit.message ?? t('report.noMessage') })}`,
+    `- ${t('report.message', { message: message || t('report.noMessage') })}`,
     `- ${t('report.program', { program: code(exit.program) })}`,
     `- ${t('report.args')}`,
     ...exit.args.map((arg, index) => `  ${index + 1}. ${code(arg)}`),

@@ -3,11 +3,12 @@ import Foundation
 enum LiveDiagnostic: String, Codable, LocalizedError {
     case missingClient, clientPath, clientIdentifier, clientVersion, clientChanged, collectorChanged, signature
     case multipleClients, clientExited, clientInvalid, readUnavailable, lockAccess, collectorBusy
-    case appBusy, appLockAccess
+    case appBusy, appLockAccess, invalidDefaults
     case disconnected, frameSize, truncated, invalidFrame
 
     func message(chinese: Bool) -> String {
         switch self {
+        case .invalidDefaults: return chinese ? "悬浮窗默认配置无效。" : "Invalid overlay defaults."
         case .appBusy: return chinese ? "另一个统计程序正在运行，请先关闭后再试。" : "Another statistics app is running. Close it and try again."
         case .appLockAccess: return chinese ? "无法访问统计程序的锁文件。" : "Cannot access the statistics app lock."
         case .missingClient: return chinese ? "未找到已验证的游戏副本。此版本不会创建或修改客户端。" : "The verified game copy is missing. This version cannot create or modify it."
@@ -28,6 +29,10 @@ enum LiveDiagnostic: String, Codable, LocalizedError {
         case .truncated: return chinese ? "采集器停止时数据帧不完整。" : "The collector stopped with an incomplete frame."
         case .invalidFrame: return chinese ? "战斗数据帧无效。" : "Invalid battle data frame."
         }
+    }
+
+    static func consoleMessage(_ error: Error) -> String {
+        (error as? LiveDiagnostic)?.message(chinese: false) ?? error.localizedDescription
     }
 
     var errorDescription: String? {

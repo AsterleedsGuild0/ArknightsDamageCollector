@@ -17,6 +17,8 @@ pub struct Snapshot {
     // Assigned by the GUI. A producer's first round may repeat a prior round ID.
     #[serde(skip_deserializing)]
     session_id: u64,
+    #[serde(default)]
+    pub archive_only: bool,
     pub phase: String,
     pub detail: Option<String>,
     pub diagnostic: Option<String>,
@@ -448,8 +450,20 @@ impl Feed {
         // Revisions belong to the GUI session, so restarting the bridge cannot move them back.
         snapshot.revision = state.snapshot.revision;
         snapshot.session_id = generation;
-        state.snapshot = snapshot;
-        state.notify();
+        if snapshot.archive_only {
+            // Forward the archive amendment, but never cache it as the current
+            // board for a new subscriber, a restart or an exit transition.
+            state.snapshot.revision += 1;
+            snapshot.revision = state.snapshot.revision;
+            if let Some(channel) = &state.channel
+                && channel.send(snapshot).is_err()
+            {
+                state.channel = None;
+            }
+        } else {
+            state.snapshot = snapshot;
+            state.notify();
+        }
     }
 
     pub fn stop(&self, generation: u64, failure: Option<String>) {
@@ -479,6 +493,33 @@ impl Feed {
 mod tests {
     use super::*;
     use std::io::BufReader;
+
+    #[test]
+    fn archive_only_updates_never_become_the_current_snapshot() {
+        let feed = Feed::default();
+        let generation = feed.begin();
+        feed.publish(
+            generation,
+            Snapshot {
+                phase: "waitingBattle".into(),
+                ..Default::default()
+            },
+        );
+        let revision = feed.0.lock().unwrap().snapshot.revision;
+        feed.publish(
+            generation,
+            Snapshot {
+                archive_only: true,
+                phase: "waitingBattle".into(),
+                round: Some(1),
+                total: Some(601.0),
+                ..Default::default()
+            },
+        );
+        let s = feed.0.lock().unwrap();
+        assert_eq!(s.snapshot.revision, revision + 1);
+        assert!(s.snapshot.round.is_none() && !s.snapshot.archive_only);
+    }
 
     #[test]
     fn stderr_is_bounded_per_line_even_when_the_tail_spans_buffers() {

@@ -1,11 +1,14 @@
 import AppKit
 import UniformTypeIdentifiers
 
+private let useChinese = Locale.preferredLanguages.first?.hasPrefix("zh") == true
+private func label(_ zh: String, _ en: String) -> String { useChinese ? zh : en }
+
 final class ReplayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate {
     private var window: NSWindow!
-    private let status = NSTextField(wrappingLabelWithString: "打开 JSONL 记录，查看每组的最后一次观测。")
-    private let totals = NSTextField(labelWithString: "等待导入记录")
-    private let detail = NSTextField(wrappingLabelWithString: "平均 DPS = 累计伤害 ÷ 游戏战斗时间。记录分组不等同于游戏 HUD 回合号。")
+    private let status = NSTextField(wrappingLabelWithString: label("打开 JSONL 记录，查看每组的最后一次观测。", "Open a JSONL file to view the last observation in each group."))
+    private let totals = NSTextField(labelWithString: label("等待导入记录", "No file loaded"))
+    private let detail = NSTextField(wrappingLabelWithString: label("平均 DPS = 累计伤害 ÷ 游戏战斗时间。记录分组不等同于游戏 HUD 回合号。", "Average DPS uses in-game battle time. Group numbers can differ from the in-game round."))
     private let source = NSTextField(wrappingLabelWithString: "")
     private let picker = NSPopUpButton(frame: .zero, pullsDown: false)
     private let table = NSTableView()
@@ -22,14 +25,14 @@ final class ReplayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         let menu = NSMenu(), appItem = NSMenuItem(), appMenu = NSMenu()
-        appMenu.addItem(withTitle: "退出 DPS 记录", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: label("退出 DPS 记录", "Quit DPS Viewer"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu; menu.addItem(appItem)
-        let fileItem = NSMenuItem(), fileMenu = NSMenu(title: "文件")
-        let open = fileMenu.addItem(withTitle: "打开记录…", action: #selector(openFile), keyEquivalent: "o"); open.target = self
+        let fileItem = NSMenuItem(), fileMenu = NSMenu(title: label("文件", "File"))
+        let open = fileMenu.addItem(withTitle: label("打开记录…", "Open…"), action: #selector(openFile), keyEquivalent: "o"); open.target = self
         fileItem.submenu = fileMenu; menu.addItem(fileItem); NSApp.mainMenu = menu
         window = NSWindow(contentRect: NSRect(x: 70, y: 100, width: 1100, height: 640),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = "明日方舟 DPS 记录"; window.minSize = NSSize(width: 950, height: 500)
+        window.title = label("明日方舟 DPS 记录", "Arknights DPS Viewer"); window.minSize = NSSize(width: 950, height: 500)
         let root = NSStackView(); root.orientation = .vertical; root.alignment = .leading; root.spacing = 16
         root.edgeInsets = NSEdgeInsets(top: 24, left: 24, bottom: 24, right: 24)
         root.translatesAutoresizingMaskIntoConstraints = false
@@ -38,18 +41,18 @@ final class ReplayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
             root.topAnchor.constraint(equalTo: window.contentView!.topAnchor), root.bottomAnchor.constraint(equalTo: window.contentView!.bottomAnchor),
             root.leadingAnchor.constraint(equalTo: window.contentView!.leadingAnchor), root.trailingAnchor.constraint(equalTo: window.contentView!.trailingAnchor)
         ])
-        let title = NSTextField(labelWithString: "伤害记录"); title.font = .systemFont(ofSize: 26, weight: .semibold)
+        let title = NSTextField(labelWithString: label("伤害记录", "Damage history")); title.font = .systemFont(ofSize: 26, weight: .semibold)
         totals.font = .monospacedDigitSystemFont(ofSize: 20, weight: .medium)
         status.textColor = .secondaryLabelColor; detail.textColor = .secondaryLabelColor; source.textColor = .secondaryLabelColor
         root.addArrangedSubview(title); root.addArrangedSubview(status); root.addArrangedSubview(totals)
         let controls = NSStackView(); controls.orientation = .horizontal; controls.spacing = 12
-        let button = NSButton(title: "打开 JSONL 记录…", target: self, action: #selector(openFile)); button.bezelStyle = .rounded
+        let button = NSButton(title: label("打开 JSONL 记录…", "Open JSONL…"), target: self, action: #selector(openFile)); button.bezelStyle = .rounded
         controls.addArrangedSubview(button)
         picker.isEnabled = false; picker.target = self; picker.action = #selector(selectGroup)
         picker.widthAnchor.constraint(equalToConstant: 390).isActive = true
         controls.addArrangedSubview(picker); root.addArrangedSubview(controls)
-        for (id, title, width) in [("name", "干员", 180.0), ("total", "总伤害", 140), ("dps", "平均 DPS", 125),
-                                   ("physical", "物理", 130), ("arts", "法术", 130), ("true", "真实", 115), ("elemental", "元素", 115)] {
+        for (id, title, width) in [("name", label("干员", "Operator"), 180.0), ("total", label("总伤害", "Total damage"), 140), ("dps", label("平均 DPS", "Average DPS"), 125),
+                                   ("physical", label("物理", "Physical"), 130), ("arts", label("法术", "Arts"), 130), ("true", label("真实", "True"), 115), ("elemental", label("元素", "Elemental"), 115)] {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(id)); column.title = title; column.width = width
             table.addTableColumn(column)
         }
@@ -78,7 +81,7 @@ final class ReplayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
     }
     private func load(_ url: URL) {
         importOperation?.cancel()
-        let token = UUID(); generation = token; status.stringValue = "正在导入 \(url.lastPathComponent)…"
+        let token = UUID(); generation = token; status.stringValue = label("正在导入 \(url.lastPathComponent)…", "Importing \(url.lastPathComponent)…")
         let operation = BlockOperation(); importOperation = operation
         operation.addExecutionBlock { [weak self, weak operation] in
             guard let operation = operation else { return }
@@ -90,14 +93,16 @@ final class ReplayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
                     self.document = document
                     self.picker.removeAllItems()
                     for (index, group) in document.groups.enumerated() {
-                        self.picker.addItem(withTitle: "记录组 \(index + 1) · 流 \(group.last.stream_id) · 标记 \(group.last.round_marker)")
+                        self.picker.addItem(withTitle: label("记录组 \(index + 1) · 流 \(group.last.stream_id) · 标记 \(group.last.round_marker)", "Group \(index + 1) · Stream \(group.last.stream_id) · Marker \(group.last.round_marker)"))
                     }
                     self.picker.selectItem(at: document.groups.count - 1); self.picker.isEnabled = true
-                    self.status.stringValue = "已导入 \(document.observations) 条观测 · \(document.groups.count) 组 · \(url.lastPathComponent)"
+                    self.status.stringValue = label("已导入 \(document.observations) 条观测 · \(document.groups.count) 组 · \(url.lastPathComponent)", "\(document.observations) observations · \(document.groups.count) groups · \(url.lastPathComponent)")
                     self.status.toolTip = url.path
                     self.selectGroup()
                 case .failure(let error):
-                    self.status.stringValue = "导入失败：\(error.localizedDescription)" + (self.document == nil ? "" : "。下方仍显示上一份记录。")
+                    let reason = (error as? ReplayError)?.message(chinese: useChinese) ?? error.localizedDescription
+                    let previous = self.document == nil ? "" : label("。下方仍显示上一份记录。", ". The previous file is still shown.")
+                    self.status.stringValue = label("导入失败，", "Import failed. ") + reason + previous
                 }
             }
         }
@@ -114,10 +119,10 @@ final class ReplayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
             let a = entry.operators[$0]!.total, b = entry.operators[$1]!.total
             return a == b ? $0 < $1 : a > b
         }
-        totals.stringValue = "总伤害 \(number(entry.total))    平均 DPS \(number(entry.averageDPS))    战斗 \(String(format: "%.2f", entry.game_seconds)) 秒"
-        let observation = entry.counters_carried_forward ? "结束帧沿用之前的计数" : entry.ended ? "最后记录带有结束标记" : "最后观测，未记录结束标记"
-        detail.stringValue = "\(observation) · \(group.observations) 条观测 · 平均 DPS 按游戏战斗时间计算，不累加快照。"
-        source.stringValue = "来源 \(entry.source_layout) · 第 \(entry.frame) 帧 · 采集 \(entry.capture_id)"
+        totals.stringValue = label("总伤害 \(number(entry.total))    平均 DPS \(number(entry.averageDPS))    战斗 \(String(format: "%.2f", entry.game_seconds)) 秒", "Total damage \(number(entry.total))    Average DPS \(number(entry.averageDPS))    Battle time \(String(format: "%.2f", entry.game_seconds)) s")
+        let observation = entry.counters_carried_forward ? label("结束帧沿用之前的计数", "Last counters carried forward at settlement") : entry.ended ? label("最后记录带有结束标记", "Ended") : label("最后观测，未记录结束标记", "Last observation without an end marker")
+        detail.stringValue = label("\(observation) · \(group.observations) 条观测 · 平均 DPS 按游戏战斗时间计算，不累加快照。", "\(observation) · \(group.observations) observations · Average DPS uses in-game time and the last measured totals.")
+        source.stringValue = label("来源 \(entry.source_layout) · 第 \(entry.frame) 帧 · 采集 \(entry.capture_id)", "Source \(entry.source_layout) · Frame \(entry.frame) · Capture \(entry.capture_id)")
         table.reloadData()
     }
     private func number(_ value: Double?) -> String { value.map { String(format: "%.2f", $0) } ?? "—" }
@@ -126,9 +131,9 @@ final class ReplayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         guard ids.indices.contains(row), let group = group, let damage = group.last.operators[ids[row]] else { return nil }
         let id = column?.identifier.rawValue ?? "", text: String
         switch id {
-        case "name": text = operatorName(ids[row])
+        case "name": text = useChinese ? operatorName(ids[row]) : operatorCodename(ids[row])
         case "total": text = number(damage.total)
-        case "dps": text = number(group.last.game_seconds > 0 ? damage.total / group.last.game_seconds : nil)
+        case "dps": text = number(group.last.average(damage.total))
         case "physical": text = number(damage.physical)
         case "arts": text = number(damage.arts)
         case "true": text = number(damage.true_damage)

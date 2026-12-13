@@ -17,7 +17,14 @@ export interface OperatorPeak {
   hps: number | null;
 }
 
+interface PeakState {
+  dps: number | null;
+  hps: number | null;
+  operators: Record<string, OperatorPeak>;
+}
+
 export interface LiveRoundRecord {
+  beforeTick: PeakState | null;
   id: number;
   round: number;
   snapshot: LiveSnapshot;
@@ -73,11 +80,8 @@ export const useLiveStore = defineStore('live', () => {
   let plottedSegment: number | null = null;
   // A correction may lower the most recent peak. Keep only the peak state
   // before that tick, including peaks older than the visible chart window.
-  let beforeTick: {
-    dps: number | null;
-    hps: number | null;
-    operators: Record<string, OperatorPeak>;
-  } | null = null;
+  let beforeTick: PeakState | null = null;
+  let lastRevision = 0;
 
   async function load() {
     try {
@@ -125,19 +129,13 @@ export const useLiveStore = defineStore('live', () => {
     const changedRound = next.sessionId !== prev.sessionId || next.round !== prev.round;
     const clockReset =
       prev.gameSeconds !== null && next.gameSeconds !== null && next.gameSeconds < prev.gameSeconds;
-    const boundary = changedRound || clockReset;
-    if (boundary && prev.round !== null && prev.rows.length > 0) {
-      const entry: LiveRoundRecord = {
-        id: ++archiveSeq,
-        round: prev.round,
-        snapshot: prev.groupState === 'active' ? { ...prev, groupState: 'lastObserved' } : prev,
-        trend: trend.value,
-        peakDps: peakDps.value,
-        peakHps: peakHps.value,
-        operatorPeaks: operatorPeaks.value,
-      };
-      history.value = [entry, ...history.value].slice(0, MAX_HISTORY_ROUNDS);
-    }
+    // A measured correction can report an earlier endpoint than the carried
+    // counters. Only the same producer's same round is eligible for replacement.
+    const correction =
+      next.groupState === 'ended' &&
+      (prev.groupState === 'carriedForward' || prev.groupState === 'ended');
+    const boundary = changedRound || (clockReset && !correction);
+    if (boundary) saveRound(prev);
     const attributionChanged = next.estimated !== prev.estimated;
     if (boundary || next.rows.length === 0 || attributionChanged) {
       plottedSegment = null;
@@ -162,7 +160,24 @@ export const useLiveStore = defineStore('live', () => {
         peakDps.value = held.peakDps;
         peakHps.value = held.peakHps;
         operatorPeaks.value = held.operatorPeaks;
+        if (next.groupState === 'ended' || next.groupState === 'carriedForward') {
+          trend.value = held.trend;
+          beforeTick = held.beforeTick;
+        }
       }
+    }
+    if (
+      next.groupState === 'ended' &&
+      beforeTick &&
+      trend.value.at(-1)?.seconds === next.gameSeconds
+    ) {
+      // A carried end retains the measured point. A measured end supersedes it
+      // without contributing a new recent rate or a peak.
+      trend.value = trend.value.slice(0, -1);
+      peakDps.value = beforeTick.dps;
+      peakHps.value = beforeTick.hps;
+      operatorPeaks.value = beforeTick.operators;
+      beforeTick = null;
     }
     if (next.phase !== 'live' || next.rows.length === 0) return;
     if (next.gameSeconds === null) {
@@ -214,15 +229,69 @@ export const useLiveStore = defineStore('live', () => {
     trend.value = updated.length > 130 ? updated.slice(updated.length - 130) : updated;
   }
 
+  function saveRound(value: LiveSnapshot) {
+    if (value.round === null || !value.rows.length) return;
+    const entries = [...history.value];
+    const index = entries.findIndex(
+      (item) => item.snapshot.sessionId === value.sessionId && item.round === value.round,
+    );
+    const old = entries[index];
+    // A poll can post several archive amendments before replacing the board.
+    // That final switch must not overwrite an already amended record.
+    if (old && old.snapshot.revision > value.revision) return;
+    const current = snapshot.value;
+    const fromDisplay =
+      !value.archiveOnly ||
+      (current.sessionId === value.sessionId && current.round === value.round && !old);
+    const source = fromDisplay
+      ? {
+          snapshot: value.archiveOnly ? current : value,
+          trend: trend.value,
+          peakDps: peakDps.value,
+          peakHps: peakHps.value,
+          operatorPeaks: operatorPeaks.value,
+          beforeTick,
+        }
+      : old;
+    const retained = source?.snapshot.estimated === value.estimated ? source : null;
+    const undo =
+      value.groupState === 'ended' && retained?.trend.at(-1)?.seconds === value.gameSeconds
+        ? retained?.beforeTick
+        : null;
+    const item: LiveRoundRecord = {
+      id: old?.id ?? ++archiveSeq,
+      round: value.round,
+      snapshot: {
+        ...value,
+        phase: value.phase === 'live' ? 'waitingBattle' : value.phase,
+        groupState: value.groupState === 'active' ? 'lastObserved' : value.groupState,
+        board: null,
+        recentDps: null,
+        recentHps: null,
+        rows: value.rows.map((row) => ({ ...row, recentDps: null, recentHps: null })),
+      },
+      trend: (undo ? retained?.trend.slice(0, -1) : retained?.trend) ?? [],
+      peakDps: undo ? undo.dps : (retained?.peakDps ?? null),
+      peakHps: undo ? undo.hps : (retained?.peakHps ?? null),
+      operatorPeaks: undo ? undo.operators : (retained?.operatorPeaks ?? {}),
+      beforeTick: undo ? null : (retained?.beforeTick ?? null),
+    };
+    if (index >= 0) entries[index] = item;
+    else entries.unshift(item);
+    history.value = entries.slice(0, MAX_HISTORY_ROUNDS);
+  }
+
   async function ensureSubscribed(): Promise<boolean> {
     if (!nativeStats.value) return false;
     if (channel) return true;
     const next = new Channel<LiveSnapshot>((value) => {
-      if (
-        value.revision > snapshot.value.revision ||
-        (value.revision === 0 && snapshot.value.revision === 0)
-      ) {
+      if (value.revision > lastRevision || (value.revision === 0 && lastRevision === 0)) {
+        lastRevision = value.revision;
         const previous = snapshot.value;
+        if (value.archiveOnly) {
+          saveRound(value);
+          return;
+        }
         snapshot.value = value;
         recordTrend(previous, value);
       }

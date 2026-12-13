@@ -28,6 +28,8 @@ struct Sample: Codable {
     var observed_epoch: Double
     var board: OverlayPlacement? = nil
     var battle_active: Bool? = nil
+    // The optional placement check observed a break after the accepted counters.
+    var interrupted_after: Bool? = nil
     var positive: Bool {
         operators?.values.contains { $0.total > 0 || ($0.healing ?? 0) > 0 } == true
     }
@@ -111,6 +113,7 @@ final class DamageHistory {
             return false
         }
         guard sample.isValid else { return false }
+        defer { if sample.interrupted_after == true { suspendRecent() } }
         let hasCounters = sample.positive
         if sample.battle_active == false && sample.ended != 1 {
             if let old = previous, reset(sample, since: old) {
@@ -143,6 +146,7 @@ final class DamageHistory {
             if reset(sample, since: old) {
                 finish()
                 pendingNumber = nil
+                if sample.battle_active == true && sample.ended != 1 { awaitingCounters = true }
             } else if old.frame == sample.frame && old.game_seconds == sample.game_seconds &&
                         old.operators == sample.operators && old.ended == sample.ended &&
                         old.battle_active == sample.battle_active {
@@ -157,6 +161,14 @@ final class DamageHistory {
             // counters and their timestamp intact until observations resume.
             suspendRecent()
             current?.last.board = sample.board
+            return false
+        }
+        if sample.ended == 0 && !hasCounters {
+            // A populated all-zero table is a measured reset. Unlike an empty
+            // table it cannot carry counters or correct the preceding group.
+            finish()
+            pendingNumber = nil
+            awaitingCounters = true
             return false
         }
         let pending = completed.last.flatMap { $0.number == pendingNumber ? $0 : nil }
@@ -176,11 +188,7 @@ final class DamageHistory {
             return true
         }
         if pending?.last.ended == 1 { return false }
-        let measuredSettlement = sample.ended == 1 && current != nil && !sample.operators!.isEmpty
-        if !hasCounters && !carried && !measuredSettlement {
-            if let number = current?.number { pendingNumber = number; finish() }
-            return false
-        }
+        if !hasCounters && !carried && current == nil { return false }
         pendingNumber = nil
         if let old = current?.last, sample.ended != 1 {
             for (key, damage) in old.operators! {
@@ -284,4 +292,4 @@ func operatorCodename(_ id: String) -> String {
     let parts = id.split(separator: "_", maxSplits: 2, omittingEmptySubsequences: false)
     return parts.count == 3 && !parts[2].isEmpty ? String(parts[2]) : id
 }
-func operatorName(_ id: String) -> String { operatorNames[id] ?? id }
+func operatorName(_ id: String) -> String { operatorNames[id] ?? operatorCodename(id) }

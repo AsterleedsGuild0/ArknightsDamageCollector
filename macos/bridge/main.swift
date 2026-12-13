@@ -82,11 +82,13 @@ do {
     }
     session.start()
     withExtendedLifetime((instance, session, writer, overlay, term, interrupt)) { application.run() }
+} catch LiveDiagnostic.invalidDefaults {
+    exit(78)
 } catch LiveDiagnostic.appBusy {
     // The GUI translates these startup failures even before LiveSession exists.
     exit(75)
 } catch LiveDiagnostic.appLockAccess {
     exit(74)
 } catch {
-    fputs("\(error.localizedDescription)\n", stderr); exit(1)
+    fputs("\(LiveDiagnostic.consoleMessage(error))\n", stderr); exit(1)
 }

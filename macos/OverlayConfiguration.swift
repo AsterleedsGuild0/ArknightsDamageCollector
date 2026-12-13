@@ -46,12 +46,12 @@ final class OverlayConfiguration {
     private(set) var revision: UInt64 = 0
 
     init(data: Data) throws {
-        guard let source = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+        guard let source = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let defaults = source["defaults"] as? [String: Any],
               let widgets = defaults["widgets"] as? [String: Any],
               overlayWidgetIDs.allSatisfy({ widgets[$0] is [String: Any] }),
               let ranges = source["ranges"] as? [String: [String: Double]] else {
-            throw DPSFailure.message("Invalid shared overlay defaults")
+            throw LiveDiagnostic.invalidDefaults
         }
         self.defaults = defaults; self.ranges = ranges; value = defaults
     }

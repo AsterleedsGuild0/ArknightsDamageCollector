@@ -93,7 +93,22 @@ do {
     next.operators?["char_example"]?.physical = 50
     try app.accept(next)
     try checked(app.totals.stringValue.contains("第 2 组") && app.totals.stringValue.contains("50.00"), "Next round does not add the previous round")
-    print("UI controls: 22 assertions passed; no game client or memory reader used")
+    let stall = DPSApp(chinese: false)
+    stall.reader = game; stall.monitoring = true
+    try stall.accept(sample)
+    var second = sample; second.frame = 11; second.game_seconds = 3
+    second.operators?["char_example"]?.physical = 300
+    try stall.accept(second)
+    try checked(stall.history.recentDPS() == 100, "Measured rates before clock stall")
+    stall.lastAdvance = ProcessInfo.processInfo.systemUptime - 4
+    try stall.accept(second)
+    try checked(stall.history.recentDPS() == nil && stall.status.stringValue.contains("clock stopped"),
+                "Duplicate frames cannot keep stale rates alive")
+    second.frame = 12; second.game_seconds = 4; second.operators?["char_example"]?.physical = 400
+    try stall.accept(second)
+    try checked(stall.history.recentDPS() == nil, "The first resumed sample only establishes a baseline")
+    stall.reader = nil
+    print("UI controls: 25 assertions passed; no game client or memory reader used")
 } catch {
     fputs("UI control test failed: \(error.localizedDescription)\n", stderr)
     exit(1)

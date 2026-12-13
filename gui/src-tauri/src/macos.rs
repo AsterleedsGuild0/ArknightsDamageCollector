@@ -117,6 +117,7 @@ impl Overlay {
             return Ok(None);
         }
         match status.code() {
+            Some(78) => self.feed.fail(self.generation, "invalidDefaults", None),
             Some(75) => self.feed.fail(self.generation, "appBusy", None),
             Some(74) => self.feed.fail(self.generation, "appLockAccess", None),
             _ => {
@@ -244,8 +245,12 @@ printf 'layout {"revision":1,"layout":{"meter":{"x":0.42}}}\n'"#,
     }
 
     #[test]
-    fn bridge_lock_failures_reach_the_localized_live_page_without_stderr() {
-        for (code, key) in [(74, "appLockAccess"), (75, "appBusy")] {
+    fn bridge_startup_failures_reach_the_localized_live_page_without_stderr() {
+        for (code, key) in [
+            (74, "appLockAccess"),
+            (75, "appBusy"),
+            (78, "invalidDefaults"),
+        ] {
             let path = script(key, &format!("exit {code}"));
             let feed = Feed::default();
             let (mut overlay, input) =

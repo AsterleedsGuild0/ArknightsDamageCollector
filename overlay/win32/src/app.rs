@@ -409,16 +409,23 @@ impl App {
             return;
         }
         let (phase, detail) = self.live_phase();
-        let Some(line) = self.live_output.next(
-            self.paused.as_ref().unwrap_or(&self.board),
-            phase,
-            detail,
-            |id| text::operator(id).to_owned(),
-        ) else {
-            return;
+        let mut publish = |board: &Board, phase, detail| {
+            if let Some(line) = self
+                .live_output
+                .next(board, phase, detail, |id| text::operator(id).to_owned())
+            {
+                let mut out = io::stdout().lock();
+                let _ = writeln!(out, "{line}").and_then(|()| out.flush());
+            }
         };
-        let mut out = io::stdout().lock();
-        let _ = writeln!(out, "{line}").and_then(|()| out.flush());
+        if let Some(paused) = &self.paused {
+            publish(paused, phase, detail);
+            return;
+        }
+        for prior in self.board.take_prior() {
+            publish(&prior, "waitingBattle", None);
+        }
+        publish(&self.board, phase, detail);
     }
 
     /// Edit mode: a press starts a drag, the pointer moves the widget until release, and the
@@ -567,14 +574,15 @@ impl App {
         if self.rebuild || base != self.base {
             self.rebuild = false;
             self.base = base;
-            let status = if self.paused.is_some() {
-                text::paused().to_owned()
-            } else {
-                self.problem
-                    .clone()
-                    .unwrap_or_else(|| self.collector.status(&self.board).into_owned())
-            };
+            let status = self.problem.clone().unwrap_or_else(|| {
+                if self.paused.is_some() {
+                    text::paused().to_owned()
+                } else {
+                    self.collector.status(&self.board).into_owned()
+                }
+            });
             let status_dot = Some(match phase {
+                _ if self.problem.is_some() => config::Rgba::rgb(255, 107, 107),
                 "live" => config::Rgba::rgb(46, 229, 157),
                 "error" => config::Rgba::rgb(255, 107, 107),
                 "paused" | "battlePaused" | "spectating" | "uncertain" | "stalled" | "delayed" => {

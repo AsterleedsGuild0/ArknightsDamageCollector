@@ -438,7 +438,7 @@ const dpsSparkline = computed(() => buildSparkline(viewTrend.value, (point) => p
 const hpsSparkline = computed(() => buildSparkline(viewTrend.value, (point) => point.recentHps));
 const displayPeakDps = computed(() => viewPeakDps.value ?? dpsSparkline.value.peak);
 const displayPeakHps = computed(() => viewPeakHps.value ?? hpsSparkline.value.peak);
-const hasTrend = computed(
+const hasTeamTrend = computed(
   () => dpsSparkline.value.strokes.length > 0 || hpsSparkline.value.strokes.length > 0,
 );
 
@@ -454,7 +454,7 @@ const operatorPaletteDark = ['#8c9eff', '#ffb74d', '#ce93d8', '#4fc3f7', '#f0629
 const healerPaletteLight = ['#1b7f4b', '#00897b'];
 const healerPaletteDark = ['#4ade80', '#2dd4bf'];
 
-const trendChart = computed(() => {
+function buildTrendChart(mode: TrendMode) {
   const points = viewTrend.value;
   if (points.length < 2) return null;
   const start = points[0].seconds;
@@ -479,7 +479,7 @@ const trendChart = computed(() => {
   let rightAxisTitle: string | null = null;
   const rightAxisColor = hpsColor;
 
-  if (trendMode.value === 'team') {
+  if (mode === 'team') {
     const hasHps = points.some((p) => p.recentHps !== null && Number.isFinite(p.recentHps));
     defs = [
       {
@@ -655,7 +655,20 @@ const trendChart = computed(() => {
       Number((PLOT_LEFT + ((p.seconds - start) / span) * plotWidth).toFixed(1)),
     ),
   };
-});
+}
+
+const operatorChart = computed(() => buildTrendChart('operators'));
+const hasTrend = computed(
+  () => hasTeamTrend.value || operatorChart.value?.series.some((s) => s.strokes.length > 0),
+);
+const trendChart = computed(() =>
+  trendMode.value === 'team' ? buildTrendChart('team') : operatorChart.value,
+);
+
+function toggleTrend() {
+  if (!showTrend.value && !hasTeamTrend.value) trendMode.value = 'operators';
+  showTrend.value = !showTrend.value;
+}
 
 function onChartMove(event: MouseEvent) {
   const chart = trendChart.value;
@@ -1676,7 +1689,7 @@ const errorMessages = computed(() => {
             :variant="showTrend ? 'flat' : 'tonal'"
             :color="showTrend ? 'primary' : undefined"
             :disabled="!hasTrend"
-            @click="showTrend = !showTrend"
+            @click="toggleTrend"
             >{{ t('live.trendChart') }}</v-btn
           >
           <v-btn
