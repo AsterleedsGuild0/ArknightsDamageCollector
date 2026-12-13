@@ -49,6 +49,7 @@ pub enum Error {
     OverlayLanguage {
         detail: String,
     },
+    OverlayChanged,
     OverlayConfig {
         detail: String,
     },

@@ -86,14 +86,63 @@ impl TextStyle {
     }
 }
 
+/// Numeric IDs are shared with the GUI and the macOS layout reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "Value", into = "u8")]
+#[repr(u8)]
+pub enum Dock {
+    Inside = 0,
+    Left = 1,
+    Right = 2,
+    Auto = 3,
+}
+
+impl From<Dock> for u8 {
+    fn from(value: Dock) -> Self {
+        value as u8
+    }
+}
+
+impl From<Value> for Dock {
+    fn from(value: Value) -> Self {
+        match value.as_f64() {
+            Some(1.0) => Self::Left,
+            Some(2.0) => Self::Right,
+            Some(3.0) => Self::Auto,
+            _ => Self::Inside,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Position {
+    /// The last inside position, as fractions of the game client area.
+    pub x: f32,
+    pub y: f32,
+    pub dock: Dock,
+    /// Separate outside height. -1 follows the inside height until first dragged.
+    pub dock_y: f32,
+}
+
+impl Position {
+    pub fn inside(x: f32, y: f32) -> Self {
+        Self {
+            x,
+            y,
+            dock: Dock::Inside,
+            dock_y: -1.0,
+        }
+    }
+}
+
 /// Settings every placed widget has.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Common {
     pub enabled: bool,
-    /// The widget's top-left corner as fractions of the game client area.
-    pub x: f32,
-    pub y: f32,
+    #[serde(flatten)]
+    pub position: Position,
     /// Multiplied with the scale derived from the game height.
     pub scale: f32,
     pub opacity: f32,
@@ -104,8 +153,7 @@ impl Common {
     fn new(enabled: bool, x: f32, y: f32) -> Self {
         Self {
             enabled,
-            x,
-            y,
+            position: Position::inside(x, y),
             scale: 1.0,
             opacity: 1.0,
             background: BACKGROUND.into(),
@@ -113,8 +161,12 @@ impl Common {
     }
 
     fn clamp(&mut self) {
-        self.x = finite(self.x, 0.0).clamp(0.0, 1.0);
-        self.y = finite(self.y, 0.0).clamp(0.0, 1.0);
+        let p = &mut self.position;
+        p.x = finite(p.x, 0.0).clamp(0.0, 1.0);
+        p.y = finite(p.y, 0.0).clamp(0.0, 1.0);
+        if !(0.0..=1.0).contains(&p.dock_y) {
+            p.dock_y = -1.0;
+        }
         self.scale = finite(self.scale, 1.0).clamp(SCALE.0, SCALE.1);
         self.opacity = finite(self.opacity, 1.0).clamp(0.1, 1.0);
     }
@@ -371,7 +423,7 @@ impl Config {
 pub struct Update {
     pub revision: u64,
     config: Config,
-    coordinates: [[bool; 3]; WidgetId::PLACED.len()],
+    coordinates: [[bool; 5]; WidgetId::PLACED.len()],
 }
 
 impl Update {
@@ -388,7 +440,7 @@ impl Update {
         }
         let coordinates = WidgetId::PLACED.map(|id| {
             let widget = &config["widgets"][id.key()];
-            ["x", "y", "scale"].map(|key| widget.get(key).is_some())
+            ["x", "y", "scale", "dock", "dockY"].map(|key| widget.get(key).is_some())
         });
         Ok(Self {
             revision,
@@ -402,28 +454,43 @@ impl Update {
     pub fn apply(
         mut self,
         current: &Config,
-        mut drag: Option<(WidgetId, &mut (f32, f32))>,
+        mut drag: Option<(WidgetId, &mut Position)>,
     ) -> Config {
-        for (id, [x, y, scale]) in WidgetId::PLACED.into_iter().zip(self.coordinates) {
+        for (id, [x, y, scale, dock, dock_y]) in WidgetId::PLACED.into_iter().zip(self.coordinates)
+        {
             let previous = current.common(id);
             let next = self.config.common_mut(id);
-            if !x {
-                next.x = previous.x;
-            }
-            if !y {
-                next.y = previous.y;
-            }
             if !scale {
                 next.scale = previous.scale;
+            }
+            let before = previous.position;
+            let after = &mut next.position;
+            if !x {
+                after.x = before.x;
+            }
+            if !y {
+                after.y = before.y;
+            }
+            if !dock {
+                after.dock = before.dock;
+            }
+            if !dock_y {
+                after.dock_y = before.dock_y;
             }
             if let Some((dragged, baseline)) = &mut drag
                 && *dragged == id
             {
                 if x {
-                    baseline.0 = next.x;
+                    baseline.x = after.x;
                 }
                 if y {
-                    baseline.1 = next.y;
+                    baseline.y = after.y;
+                }
+                if dock {
+                    baseline.dock = after.dock;
+                }
+                if dock_y {
+                    baseline.dock_y = after.dock_y;
                 }
             }
         }
@@ -483,18 +550,18 @@ mod tests {
         .unwrap();
         let defaults = Config::default();
         assert_eq!(config.keep_seconds, 30);
-        assert_eq!(config.widgets.meter.common.x, 0.5);
+        assert_eq!(config.widgets.meter.common.position.x, 0.5);
         assert_eq!(
-            config.widgets.meter.common.y,
-            defaults.widgets.meter.common.y
+            config.widgets.meter.common.position.y,
+            defaults.widgets.meter.common.position.y
         );
         assert_eq!(config.widgets.meter.title.size, 20.0);
         assert!(config.widgets.meter.title.bold);
         assert!(config.widgets.curve.common.enabled);
         // The curve keeps its own position, not the meter's.
         assert_eq!(
-            config.widgets.curve.common.x,
-            defaults.widgets.curve.common.x
+            config.widgets.curve.common.position.x,
+            defaults.widgets.curve.common.position.x
         );
         assert_eq!(config.widgets.status, defaults.widgets.status);
     }
@@ -507,7 +574,10 @@ mod tests {
         .unwrap();
         let meter = &config.widgets.meter;
         assert_eq!(config.keep_seconds, 3600);
-        assert_eq!((meter.common.x, meter.common.y), (0.0, 1.0));
+        assert_eq!(
+            (meter.common.position.x, meter.common.position.y),
+            (0.0, 1.0)
+        );
         assert_eq!((meter.common.scale, meter.common.opacity), (4.0, 0.1));
         assert_eq!((meter.max_rows, meter.value.size), (1, 72.0));
         assert_eq!(config.widgets.curve.window_seconds, 10);
@@ -560,6 +630,34 @@ mod tests {
     }
 
     #[test]
+    fn restoring_positions_resets_both_anchors_without_changing_scale() {
+        let current = Config::parse(
+            r#"{"widgets":{
+            "meter":{"dock":2,"dockY":0.6,"scale":1.5,"x":0.7,"y":0.4},
+            "status":{"dock":1,"scale":0.8},
+            "curve":{"dock":3,"dockY":0.8}
+        }}"#,
+        )
+        .unwrap();
+        let saved = Update::parse(
+            r#"{"revision":5,"config":{"widgets":{
+            "meter":{"x":0.01,"y":0.2,"dock":0,"dockY":-1},
+            "status":{"x":0.01,"y":0.16,"dock":0,"dockY":-1},
+            "curve":{"x":0.7,"y":0.05,"dock":0,"dockY":-1}
+        }}}"#,
+        )
+        .unwrap()
+        .apply(&current, None);
+        for id in WidgetId::PLACED {
+            assert_eq!(
+                saved.common(id).position,
+                Config::default().common(id).position
+            );
+            assert_eq!(saved.common(id).scale, current.common(id).scale);
+        }
+    }
+
+    #[test]
     fn a_form_update_retains_a_pending_drag_and_changes_only_the_requested_layout() {
         let current =
             Config::parse(r#"{"widgets":{"meter":{"x":0.7,"y":0.4,"scale":1.5,"maxRows":8}}}"#)
@@ -570,7 +668,10 @@ mod tests {
         .unwrap()
         .apply(&current, None);
         let meter = saved.common(WidgetId::Meter);
-        assert_eq!((meter.x, meter.y, meter.scale), (0.7, 0.4, 2.0));
+        assert_eq!(
+            (meter.position.x, meter.position.y, meter.scale),
+            (0.7, 0.4, 2.0)
+        );
         assert_eq!(saved.widgets.meter.max_rows, 5);
         assert!(Update::parse(r#"{"revision":2,"config":[]}"#).is_err());
         assert!(

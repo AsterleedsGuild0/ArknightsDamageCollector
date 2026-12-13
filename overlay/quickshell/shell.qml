@@ -1,6 +1,7 @@
 // Experimental niri overlay: follows the Proton game window through niri IPC and shows
 // per-operator damage from the newest collector JSONL capture in ADC_CAPTURE_DIR.
-// Run inside a niri session: ADC_CAPTURE_DIR=<capture dir> qs -p overlay/quickshell/shell.qml
+// Keep DamageMeter.qml next to this file. Run inside a niri session with
+// ADC_CAPTURE_DIR=<capture dir> qs -p overlay/quickshell/shell.qml
 // The surface sits on the overlay layer, takes no keyboard focus and passes all clicks through.
 // Known gaps: it snaps to final positions during niri animations, and it reads only the
 // newest capture file present at startup.
@@ -16,12 +17,6 @@ ShellRoot {
     property var workspaces: ({})
     property bool overview: false
     property var game: null
-    property var operators: []
-    property real seconds: 0
-    property string group: ""
-    property double sequence: 0
-    property bool estimated: false
-    property var samples: []
     readonly property string captureDir: Quickshell.env("ADC_CAPTURE_DIR") ?? ""
     readonly property string gameTitle: "明日方舟"
 
@@ -83,33 +78,7 @@ ShellRoot {
         recompute();
     }
 
-    function onFrame(line) {
-        let f;
-        try { f = JSON.parse(line); } catch (err) { return; }
-        if (f.schema_version !== 3) return;
-        const nextGroup = `${f.capture_id}/${f.stream_id}/${f.round_marker}`;
-        if (nextGroup === group && f.sequence <= sequence) return;
-        if (nextGroup !== group || f.sequence !== sequence + 1 || f.estimated !== estimated
-                || f.game_seconds - seconds > 3 || f.counters_carried_forward)
-            samples = [];
-        group = nextGroup;
-        sequence = f.sequence;
-        estimated = f.estimated;
-        const totals = {};
-        for (const [name, d] of Object.entries(f.operators))
-            totals[name] = d.physical + d.arts + d.true_damage + d.elemental;
-        if (!f.counters_carried_forward)
-            samples.push({ t: f.game_seconds, totals: totals });
-        while (samples.length > 1 && f.game_seconds - samples[0].t > 5) samples.shift();
-        const base = samples[0];
-        const span = base ? f.game_seconds - base.t : 0;
-        operators = Object.entries(totals).map(([name, total]) => ({
-            name: name.replace(/^char_\d+_/, ""),
-            total: total,
-            dps: span >= 1 ? ((total - (base.totals[name] || 0)) / span).toFixed(0) + "/s" : "-"
-        })).sort((a, b) => b.total - a.total);
-        seconds = f.game_seconds;
-    }
+    DamageMeter { id: meter }
 
     Process {
         running: true
@@ -122,7 +91,7 @@ ShellRoot {
         command: ["sh", "-c",
             "until f=$(ls -t \"$1\"/*.jsonl 2>/dev/null | head -n 1) && [ -n \"$f\" ]; do sleep 1; done; "
             + "exec tail -n +1 -F \"$f\"", "sh", root.captureDir]
-        stdout: SplitParser { onRead: line => root.onFrame(line) }
+        stdout: SplitParser { onRead: line => meter.onFrame(line) }
     }
 
     Variants {
@@ -168,12 +137,12 @@ ShellRoot {
                         color: "#00e676"
                         font.pixelSize: 14
                         text: root.game
-                            ? `${root.estimated ? "估算 / Estimated" : `QS/niri ${root.game.x},${root.game.y} ${root.game.w}x${root.game.h}`}  t=${root.seconds.toFixed(1)}s`
+                            ? `${meter.estimated ? "估算 / Estimated" : `QS/niri ${root.game.x},${root.game.y} ${root.game.w}x${root.game.h}`}  t=${meter.seconds.toFixed(1)}s`
                             : ""
                     }
 
                     Repeater {
-                        model: root.operators
+                        model: meter.operators
 
                         Text {
                             required property var modelData

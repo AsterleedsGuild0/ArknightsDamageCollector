@@ -143,13 +143,18 @@ fn read_settings(path: &Path) -> Result<Settings, Error> {
     settings::load(path).map_err(|error| Error::read_settings(path, error))
 }
 
-fn write_settings(path: &Path, settings: &Settings) -> Result<(), Error> {
-    settings::save(path, settings).map_err(|error| Error::write_settings(path, error))
-}
-
 #[tauri::command]
 fn load_settings(app: AppHandle) -> Result<Settings, Error> {
     read_settings(&settings_path(&app)?)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedForm {
+    sequence: u64,
+    settings: Settings,
+    delivery_error: Option<Error>,
+    layout: OverlayConfig,
 }
 
 /// Saves the form. Only placed coordinates changed from `base` reach the running overlay.
@@ -159,46 +164,42 @@ async fn save_settings(
     session: State<'_, Session>,
     mut settings: Settings,
     base: OverlayConfig,
-) -> Result<(), Error> {
+    restore: Option<settings::RestoreScope>,
+    undo: Option<u64>,
+) -> Result<SavedForm, Error> {
     settings.validate()?;
     let path = settings_path(&app)?;
     let mut lifecycle = lock(&session.lifecycle);
-    let (update, revision) = {
-        let mut order = lock(&session.settings);
-        let (update, edits) = settings.prepare_save(&base, read_settings(&path)?);
-        write_settings(&path, &settings)?;
-        let revision = order.form_saved(&edits);
-        notify_layout(&app, &edits);
-        (update, revision)
-    };
-    session
+    let (update, revision, sequence, layout) =
+        lock(&session.settings).save_form(&path, &mut settings, &base, restore, undo)?;
+    // The form owner gets the committed snapshot directly. A failed live
+    // delivery does not undo a successful write or discard its Undo action.
+    let delivery_error = session
         .send(&mut lifecycle, |input| input.update(revision, &update))
-        .map(drop)
-        .map_err(|error| Error::OverlayConfig {
+        .err()
+        .map(|error| Error::OverlayConfig {
             detail: error.to_string(),
-        })
+        });
+    Ok(SavedForm {
+        sequence,
+        settings,
+        delivery_error,
+        layout,
+    })
 }
 
-fn record_layout(app: &AppHandle, path: &Path, report: LayoutReport) -> Result<(), Error> {
+fn record_layout(app: &AppHandle, path: &Path, report: LayoutReport) {
     let session = app.state::<Session>();
-    let order = lock(&session.settings);
-    let layout = order.accept(report);
-    if !layout.is_empty() {
-        let mut settings = read_settings(path)?;
-        let layout = settings.merge_layout(layout);
-        if !layout.is_empty() {
-            write_settings(path, &settings)?;
-            notify_layout(app, &layout);
+    let mut order = lock(&session.settings);
+    if let Some(result) = order.save_layout(path, report) {
+        let event = if result.error.is_some() {
+            "overlay-layout-error"
+        } else {
+            "overlay-layout"
+        };
+        if let Err(error) = app.emit(event, &result) {
+            eprintln!("Cannot notify the GUI of {event}: {error}");
         }
-    }
-    Ok(())
-}
-
-fn notify_layout(app: &AppHandle, layout: &OverlayConfig) {
-    if !layout.is_empty()
-        && let Err(error) = app.emit("overlay-layout", layout)
-    {
-        eprintln!("Cannot notify the GUI of the saved layout: {error}");
     }
 }
 
@@ -232,22 +233,17 @@ async fn start_overlay(
         .table
         .map(|table| table.path);
     let path = settings_path(&app)?;
-    let (settings, revision) = {
+    let (settings, revision, started) = {
         let mut order = lock(&session.settings);
         let settings = Settings {
             language: *lock(&session.language),
             ..read_settings(&path)?
         };
-        (settings, order.start())
+        (settings, order.start(), order.next_sequence())
     };
     settings.validate()?;
-    let on_layout = move |layout| {
-        if let Err(error) = record_layout(&app, &path, layout)
-            && let Err(notify) = app.emit("overlay-layout-error", &error)
-        {
-            eprintln!("Cannot report layout save failure {error:?}: {notify}");
-        }
-    };
+    let handle = app.clone();
+    let on_layout = move |layout| record_layout(&handle, &path, layout);
     let (overlay, mut input) = Overlay::start(
         // The initial layout revision uniquely identifies this overlay for exit reports.
         revision,
@@ -263,6 +259,9 @@ async fn start_overlay(
     }
     *lock(&session.overlay) = Some(overlay);
     *lifecycle = Some(input);
+    if let Err(error) = app.emit("overlay-layout-started", started) {
+        eprintln!("Cannot notify the GUI of the initial layout: {error}");
+    }
     Ok(())
 }
 

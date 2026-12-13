@@ -16,13 +16,13 @@ use windows_sys::Win32::{
     UI::{
         Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
         WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GetWindowLongPtrW,
-            HWND_TOPMOST, IDC_SIZEALL, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_HIDE,
-            SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor,
-            SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CAPTURECHANGED, WM_LBUTTONDOWN,
-            WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_SETCURSOR, WNDCLASSEXW,
-            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-            WS_POPUP,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GetMessagePos,
+            GetWindowLongPtrW, HWND_TOPMOST, IDC_SIZEALL, LoadCursorW, MA_NOACTIVATE,
+            RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_NOZORDER, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+            WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEWHEEL,
+            WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
         },
     },
 };
@@ -34,7 +34,7 @@ pub enum Input {
     /// A press on a widget, with where in the widget it landed, from its top-left corner.
     Press(HWND, (i32, i32)),
     /// The button went up or the widget lost the mouse.
-    Release,
+    Release(Option<(i32, i32)>),
     /// Wheel steps, 120 per notch, positive away from the user.
     Wheel(HWND, i32),
 }
@@ -83,13 +83,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             0
         }
         WM_LBUTTONUP => {
-            push(Input::Release);
+            // Capture the actual drop even if press and release arrive in the same tick.
+            // SAFETY: Reads the screen position of the message on this thread.
+            let at = unsafe { GetMessagePos() };
+            push(Input::Release(Some((
+                i32::from(at as i16),
+                i32::from((at >> 16) as i16),
+            ))));
             // SAFETY: Releases this thread's capture, if any.
             unsafe { ReleaseCapture() };
             0
         }
         WM_CAPTURECHANGED => {
-            push(Input::Release);
+            push(Input::Release(None));
             0
         }
         WM_MOUSEWHEEL => {
@@ -111,8 +117,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
 pub struct Window {
     hwnd: HWND,
     /// What the widget shows; `None` keeps it hidden.
-    content: Option<Picture>,
-    /// `content` is what the window holds.
+    pub natural: Option<Picture>,
+    pub compact: [Option<Picture>; 2],
+    use_compact: Option<usize>,
+    /// The selected picture is what the window holds.
     painted: bool,
     at: (i32, i32),
     shown: bool,
@@ -147,7 +155,9 @@ impl Window {
         }
         Ok(Self {
             hwnd,
-            content: None,
+            natural: None,
+            compact: [None, None],
+            use_compact: None,
             painted: false,
             at: (0, 0),
             shown: false,
@@ -169,19 +179,44 @@ impl Window {
 
     /// The size of the content, if there is any.
     pub fn size(&self) -> Option<(i32, i32)> {
-        self.content
-            .as_ref()
+        self.content()
             .map(|picture| (picture.width, picture.height))
     }
 
+    pub fn sizes(&self) -> Option<crate::placement::Sizes> {
+        let size = |p: &Picture| (p.width, p.height);
+        Some(crate::placement::Sizes {
+            natural: size(self.natural.as_ref()?),
+            compact: self
+                .compact
+                .each_ref()
+                .map(|picture| picture.as_ref().map(size)),
+        })
+    }
+
     pub fn content(&self) -> Option<&Picture> {
-        self.content.as_ref()
+        self.use_compact
+            .and_then(|side| self.compact[side].as_ref())
+            .or(self.natural.as_ref())
     }
 
     /// Sets what the widget shows; it is painted when shown, and only if it changed.
     pub fn set(&mut self, content: Option<Picture>) {
-        if content != self.content {
-            self.content = content;
+        self.set_layout(content, [None, None]);
+    }
+
+    pub fn set_layout(&mut self, natural: Option<Picture>, compact: [Option<Picture>; 2]) {
+        if natural != self.natural || compact != self.compact {
+            self.natural = natural;
+            self.compact = compact;
+            self.use_compact = None;
+            self.painted = false;
+        }
+    }
+
+    pub fn select_compact(&mut self, compact: Option<usize>) {
+        if compact != self.use_compact {
+            self.use_compact = compact;
             self.painted = false;
         }
     }
@@ -208,7 +243,11 @@ impl Window {
         at: (i32, i32),
         covered: &[Rect],
     ) -> io::Result<()> {
-        let Some(picture) = &self.content else {
+        let Some(picture) = self
+            .use_compact
+            .and_then(|side| self.compact[side].as_ref())
+            .or(self.natural.as_ref())
+        else {
             self.hide();
             return Ok(());
         };

@@ -165,8 +165,11 @@ const en = {
     unsaved: 'Settings have unsaved changes; the overlay uses the saved settings.',
     exited: 'The overlay exited: {message}',
     editMode: 'Edit mode',
+    restorePositions: 'Restore default positions',
+    positionsRestored:
+      'Widgets are back at their default positions. Scale and style are unchanged.',
     editHint:
-      'Drag a widget to move it or scroll over it to resize. Positions and sizes save automatically. Turn edit mode off when you’re done.',
+      'Drag past the left or right edge to dock outside. Drag back inside to undock. Scroll to resize. Changes save automatically. Turn off edit mode when done.',
     exitedSilently: 'The overlay exited without an error message.',
     start: 'Start',
     stop: 'Stop',
@@ -189,7 +192,10 @@ const en = {
     captureDirPlaceholder: 'Collector default',
     captureDirHint:
       'An absolute path; leave empty for the collector default. Under Proton, Linux paths are passed as Z: paths.',
-    revert: 'Revert',
+    restoreDefaults: 'Restore defaults',
+    defaultsRestored: 'Overlay defaults restored',
+    undo: 'Undo',
+    revert: 'Discard changes',
     save: 'Save',
     saved: 'Settings saved',
   },
@@ -208,6 +214,15 @@ const en = {
       'Overall widget opacity (combines with background alpha; minimum 10% to keep visible).',
     background: 'Background',
     resetPosition: 'Reset position and scale',
+    dock: 'Docking',
+    dockChoices: {
+      inside: 'Inside game window',
+      left: 'Outside left',
+      right: 'Outside right',
+      auto: 'Automatic side',
+    },
+    dockHint:
+      'When space is tight, widgets switch sides or use a compact layout. If neither side fits, they move back inside.',
     roles: { title: 'Title', name: 'Names', value: 'Values', text: 'Text', axis: 'Axis labels' },
     font: 'Font',
     defaultFont: 'Default for the display language',
@@ -303,6 +318,7 @@ const en = {
     stopTimedOut: 'The overlay or the collector did not exit.',
     overlayStatus: 'Cannot read the overlay status: {detail}',
     overlayLanguage: 'Cannot switch the overlay language: {detail}',
+    overlayChanged: 'The overlay changed after the reset. Your newer settings were kept.',
     overlayConfig: 'Settings were saved, but the running overlay could not be updated: {detail}',
     overlayEdit: 'Cannot switch overlay edit mode: {detail}',
     clipboard: 'Cannot copy to the clipboard: {detail}',

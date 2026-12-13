@@ -1,20 +1,38 @@
 import { defineStore } from 'pinia';
-import { computed, ref, toRaw, watch } from 'vue';
-import { type Language, type Settings, loadSettings, saveSettings } from '../api';
+import { computed, ref, shallowReactive, toRaw, watch } from 'vue';
+import {
+  type Language,
+  type Settings,
+  type LayoutNotice,
+  loadSettings,
+  saveSettings,
+} from '../api';
 import { applyLanguage, errorText } from '../i18n';
-import { fillOverlay, positionedIds, type Layout, type OverlayConfig } from '../overlayConfig';
+import {
+  fillOverlay,
+  layoutKeys,
+  overlayDefaults,
+  positionedIds,
+  widgetLayout,
+  type Layout,
+  type OverlayConfig,
+} from '../overlayConfig';
 
 type DisplaySettings = Omit<Settings, 'overlay'> & { overlay: OverlayConfig };
+type Restore =
+  | { scope: 'positions' }
+  | { scope: 'overlay'; undo?: { id: number; form: OverlayConfig; saved: OverlayConfig } };
+const positionKeys = ['x', 'y', 'dock', 'dockY'] as const;
 
-/** Saved and draft have the same filled shape (including the eight palette slots). Compare
- * their values without depending on IPC object key order or serializing the form on each edit. */
-function sameDisplay(left: unknown, right: unknown): boolean {
+/** Compare the fields present in left, independent of IPC key order. The two
+ * display models have the same filled shape. A layout notice is a partial patch. */
+function matchesFields(left: unknown, right: unknown): boolean {
   if (left === right) return true;
   if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object')
     return false;
   const a = left as Record<string, unknown>;
   const b = right as Record<string, unknown>;
-  for (const key in a) if (!sameDisplay(a[key], b[key])) return false;
+  for (const key in a) if (!matchesFields(a[key], b[key])) return false;
   return true;
 }
 
@@ -25,39 +43,106 @@ export const useSettingsStore = defineStore('settings', () => {
   const saved = ref<DisplaySettings | null>(null);
   const draft = ref<DisplaySettings | null>(null);
   const failure = ref<unknown>(null);
-  const layoutFailure = ref<unknown>(null);
+  // Keep one result per widget coordinate. A newer dock or language save
+  // cannot acknowledge an outstanding scale failure. At most 15 entries.
+  const outcomes = shallowReactive(new Map<string, { sequence: number; cause: unknown }>());
+  const startedThrough = ref(0);
   const saving = ref(false);
 
-  const dirty = computed(() => !sameDisplay(draft.value, saved.value));
+  const dirty = computed(() => !matchesFields(draft.value, saved.value));
+  const overlayAtDefaults = computed(
+    () =>
+      matchesFields(saved.value?.overlay, overlayDefaults) &&
+      matchesFields(draft.value?.overlay, overlayDefaults),
+  );
+  const resetSequence = ref<number | null>(null);
+  const canUndoOverlay = computed(() => resetSequence.value !== null && overlayAtDefaults.value);
   /** The last failure, in the current language. */
   const error = computed(() => {
-    const cause = failure.value ?? layoutFailure.value;
-    return cause == null ? null : errorText(cause);
+    if (failure.value != null) return errorText(failure.value);
+    let latest = startedThrough.value;
+    let message = null;
+    for (const { sequence, cause } of outcomes.values()) {
+      if (cause != null && sequence > latest) {
+        latest = sequence;
+        message = errorText(cause);
+      }
+    }
+    return message;
   });
   const language = computed<Language>(() => saved.value?.language ?? 'system');
   watch(language, applyLanguage, { immediate: true });
 
-  function applyLayout(layout: Layout) {
+  // A save result and drag events use separate IPC routes. The result already
+  // covers earlier events. Replay only drags committed after the save.
+  let savedThrough = 0;
+  // A drag and a zoom are partial updates. A newer scale says nothing about
+  // an earlier change to the dock, even on the same widget.
+  const fieldSequence = new Map<string, number>();
+  const pending: LayoutNotice[] = [];
+
+  function layoutStarted(sequence: number) {
+    startedThrough.value = Math.max(startedThrough.value, sequence);
+  }
+
+  function noteLayout(layout: Layout, sequence: number, cause: unknown = null) {
+    if (sequence <= startedThrough.value) return;
+    for (const id of positionedIds) {
+      const coords = layout[id];
+      if (!coords) continue;
+      for (const key of layoutKeys) {
+        if (coords[key] === undefined) continue;
+        const field = id + '.' + key;
+        if (sequence > (outcomes.get(field)?.sequence ?? 0))
+          outcomes.set(field, { sequence, cause });
+      }
+    }
+  }
+
+  function applyLayout(layout: Layout, sequence: number) {
+    noteLayout(layout, sequence);
+    // A post-reset drag consumes Undo even if a later event (or save
+    // receipt) has already put the same fields back at their defaults.
+    if (
+      resetSequence.value !== null &&
+      sequence > resetSequence.value &&
+      !matchesFields(layout, overlayDefaults.widgets)
+    )
+      resetSequence.value = null;
+    if (sequence <= savedThrough) return;
+    if (saving.value) {
+      pending.push({ layout, sequence });
+      return;
+    }
+    mergeLayout(layout, sequence);
+  }
+
+  function mergeLayout(layout: Layout, sequence?: number) {
     if (!saved.value || !draft.value) return;
     for (const id of positionedIds) {
       const coords = layout[id];
       if (!coords) continue;
       const current = saved.value.overlay.widgets[id];
       const form = draft.value.overlay.widgets[id];
-      for (const key of ['x', 'y', 'scale'] as const) {
+      for (const key of layoutKeys) {
         const next = coords[key];
         if (next === undefined) continue;
+        if (sequence !== undefined) {
+          const field = id + '.' + key;
+          if (sequence <= (fieldSequence.get(field) ?? savedThrough)) continue;
+          fieldSequence.set(field, sequence);
+        }
         if (form[key] === current[key]) form[key] = next;
         current[key] = next;
       }
     }
-    layoutFailure.value = null;
   }
 
   async function load() {
     try {
       const raw = await loadSettings();
       const settings = { ...raw, overlay: fillOverlay(raw.overlay) };
+      resetSequence.value = null;
       saved.value = settings;
       draft.value = structuredClone(settings);
       failure.value = null;
@@ -66,45 +151,105 @@ export const useSettingsStore = defineStore('settings', () => {
     }
   }
 
-  async function write(settings: DisplaySettings): Promise<boolean> {
+  async function write(settings: DisplaySettings, restore?: Restore) {
     if (saving.value || !saved.value) return false;
     saving.value = true;
     try {
       // Keep a detached snapshot; edits made while the file is being written stay in the draft.
       const sent = structuredClone(toRaw(settings));
-      const base: Layout = {};
-      for (const id of positionedIds) {
-        const { x, y, scale } = saved.value.overlay.widgets[id];
-        base[id] = { x, y, scale };
-      }
-      await saveSettings(sent, base);
-      // Layout comes only from the ordered overlay-layout events, even for form edits.
-      // Replacing the save snapshot must not discard events delivered while it was in flight.
       const current = saved.value.overlay.widgets;
+      const base: Layout = {};
+      // Omit the fields being reset from the comparison base so a late drag cannot
+      // undo the reset, even when a value was already at its default in the GUI.
       for (const id of positionedIds) {
-        const { x, y, scale } = current[id];
-        Object.assign(sent.overlay.widgets[id], { x, y, scale });
+        if (restore?.scope === 'positions') {
+          base[id] = { scale: current[id].scale };
+          for (const key of positionKeys) {
+            sent.overlay.widgets[id][key] = overlayDefaults.widgets[id][key];
+          }
+        } else if (!restore) base[id] = widgetLayout(current[id]);
       }
-      saved.value = sent;
-      failure.value = null;
-      return true;
+      const undo = restore?.scope === 'overlay' ? restore.undo : undefined;
+      const result = await saveSettings(sent, base, restore?.scope, undo?.id);
+      savedThrough = result.sequence;
+      fieldSequence.clear();
+      const overlay = fillOverlay(result.settings.overlay);
+      if (restore?.scope === 'overlay' && draft.value) {
+        const form = structuredClone(undo?.form ?? overlay);
+        // Only clean fields follow a drag committed before the reset but
+        // reported late. Unsaved edits may themselves equal the defaults.
+        if (undo) {
+          for (const id of positionedIds) {
+            for (const key of layoutKeys) {
+              if (form.widgets[id][key] === undo.saved.widgets[id][key])
+                form.widgets[id][key] = overlay.widgets[id][key];
+            }
+          }
+        }
+        draft.value.overlay = form;
+      } else {
+        const layout: Layout = {};
+        for (const id of positionedIds) {
+          layout[id] = widgetLayout(overlay.widgets[id]);
+          if (restore?.scope === 'positions' && draft.value) {
+            for (const key of positionKeys)
+              draft.value.overlay.widgets[id][key] = overlay.widgets[id][key];
+          }
+        }
+        mergeLayout(layout);
+      }
+      saved.value = { ...result.settings, overlay };
+      if (restore?.scope === 'overlay') resetSequence.value = undo ? null : result.sequence;
+      else if (!matchesFields(overlay, overlayDefaults)) resetSequence.value = null;
+      if (!result.deliveryError) noteLayout(result.layout, result.sequence);
+      failure.value = result.deliveryError;
+      return result;
     } catch (cause) {
+      // A disk change may be detected before its layout notice reaches us.
+      if (cause && typeof cause === 'object' && 'kind' in cause && cause.kind === 'overlayChanged')
+        resetSequence.value = null;
       failure.value = cause;
       return false;
     } finally {
       saving.value = false;
+      for (const event of pending.splice(0)) applyLayout(event.layout, event.sequence);
     }
   }
 
-  function save(): Promise<boolean> {
-    return draft.value ? write(draft.value) : Promise.resolve(false);
+  async function save(): Promise<boolean> {
+    const result = draft.value && (await write(draft.value));
+    return !!result && !result.deliveryError;
+  }
+
+  async function restorePositions() {
+    const result = saved.value && (await write(saved.value, { scope: 'positions' }));
+    return !!result && !result.deliveryError;
+  }
+
+  async function restoreOverlayDefaults() {
+    if (!saved.value || !draft.value || saving.value) return;
+    const previous = structuredClone(toRaw(saved.value.overlay));
+    const form = structuredClone(toRaw(draft.value.overlay));
+    const result = await write(
+      { ...toRaw(saved.value), overlay: overlayDefaults },
+      { scope: 'overlay' },
+    );
+    if (!result) return;
+    return async () => {
+      if (!saved.value || !canUndoOverlay.value || resetSequence.value !== result.sequence)
+        return false;
+      return !!(await write(saved.value, {
+        scope: 'overlay',
+        undo: { id: result.sequence, form, saved: previous },
+      }));
+    };
   }
 
   async function setLanguage(next: Language): Promise<boolean> {
     if (!saved.value) return false;
-    const written = await write({ ...toRaw(saved.value), language: next });
-    if (written && draft.value) draft.value.language = next;
-    return written;
+    const result = await write({ ...toRaw(saved.value), language: next });
+    if (result && draft.value) draft.value.language = next;
+    return !!result && !result.deliveryError;
   }
 
   function revert() {
@@ -117,14 +262,18 @@ export const useSettingsStore = defineStore('settings', () => {
     error,
     saving,
     dirty,
+    overlayAtDefaults,
+    canUndoOverlay,
     language,
     load,
     save,
+    restorePositions,
+    restoreOverlayDefaults,
     setLanguage,
     revert,
     applyLayout,
-    layoutError: (cause: unknown) => {
-      layoutFailure.value = cause;
-    },
+    layoutStarted,
+    layoutError: (cause: unknown, layout: Layout, sequence: number) =>
+      noteLayout(layout, sequence, cause),
   };
 });

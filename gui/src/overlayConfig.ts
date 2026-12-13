@@ -15,12 +15,16 @@ function style(size: number, bold: boolean, color: string): TextStyle {
 }
 
 const common = { enabled: true, scale: 1, opacity: 1, background: '#101418C8' };
+// The native layout protocol carries numeric fields only. Keep the wire IDs stable.
+export const dockModes = { inside: 0, left: 1, right: 2, auto: 3 } as const;
+// Until the first outside drag, anchor at the saved inside height.
+const positioned = { ...common, dock: Number(dockModes.inside), dockY: -1 };
 
 export const overlayDefaults = {
   keepSeconds: 0,
   widgets: {
     meter: {
-      ...common,
+      ...positioned,
       x: 0.01,
       y: 0.2,
       title: style(15, true, '#00E676'),
@@ -30,9 +34,9 @@ export const overlayDefaults = {
       maxRows: 12,
       columns: { damage: true, dps: true, hps: false, share: true },
     },
-    status: { ...common, x: 0.01, y: 0.16, text: style(13, false, '#A0A6AC') },
+    status: { ...positioned, x: 0.01, y: 0.16, text: style(13, false, '#A0A6AC') },
     curve: {
-      ...common,
+      ...positioned,
       enabled: false,
       x: 0.7,
       y: 0.05,
@@ -73,7 +77,15 @@ export type PositionedId = Exclude<WidgetId, 'heads'>;
 export const positionedIds = (Object.keys(overlayDefaults.widgets) as WidgetId[]).filter(
   (id) => id !== 'heads',
 );
-export type Layout = Partial<Record<PositionedId, { x?: number; y?: number; scale?: number }>>;
+export const layoutKeys = ['x', 'y', 'scale', 'dock', 'dockY'] as const;
+export type Layout = Partial<
+  Record<PositionedId, Partial<Record<(typeof layoutKeys)[number], number>>>
+>;
+
+export function widgetLayout(widget: OverlayConfig['widgets'][PositionedId]) {
+  const { x, y, scale, dock, dockY } = widget;
+  return { x, y, scale, dock, dockY };
+}
 
 /** Ranges also used by the controls. Retention accepts up to an hour in a file; the GUI offers 10 minutes. */
 export const ranges = {
@@ -108,6 +120,10 @@ function display(defaultValue: unknown, input: unknown, key: string): unknown {
   }
   if (typeof defaultValue !== typeof input) return defaultValue;
   if (typeof input === 'number') {
+    if (!Number.isFinite(input)) return defaultValue;
+    if (key === 'dock')
+      return Object.values(dockModes).some((id) => id === input) ? input : defaultValue;
+    if (key === 'dockY') return input >= 0 && input <= 1 ? input : defaultValue;
     if (Object.hasOwn(ranges, key)) {
       const { min, max, step } = ranges[key as keyof typeof ranges];
       return Math.min(max, Math.max(min, step === 1 ? Math.round(input) : input));

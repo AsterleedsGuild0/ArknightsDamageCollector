@@ -121,13 +121,13 @@ struct OverlayLayoutReport: Codable {
     let layout: [String: [String: Double]]
 }
 
-// At most nine fields. Coalescing must not stamp an old position with a newer form revision.
+// At most five fields per widget. Keep each change at its own form revision.
 struct PendingOverlayLayouts {
     private var fields: [String: [String: (revision: UInt64, value: Double)]] = [:]
 
     mutating func append(_ revision: UInt64, _ id: String, _ values: [String: Double]) {
         guard ["meter", "status", "curve"].contains(id) else { return }
-        for (key, value) in values where ["x", "y", "scale"].contains(key) && value.isFinite {
+        for (key, value) in values where ["x", "y", "scale", "dock", "dockY"].contains(key) && value.isFinite {
             fields[id, default: [:]][key] = (revision, value)
         }
     }

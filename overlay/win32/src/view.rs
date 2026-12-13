@@ -50,6 +50,18 @@ impl Font {
     fn line(&self) -> i32 {
         (self.px as f32 * 1.5).round() as i32
     }
+
+    fn fitted(&self, text: &str, width: i32, measure: &mut impl Measure) -> Self {
+        let mut font = self.clone();
+        let measured = measure.width(text, self);
+        if measured > width && measured > 0 {
+            font.px = (self.px * width / measured).max(1);
+            while font.px > 1 && measure.width(text, &font) > width {
+                font.px -= 1;
+            }
+        }
+        font
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +110,19 @@ impl Picture {
             opacity: 255,
             ops: Vec::new(),
         }
+    }
+
+    /// Keep the estimate readable in a dock even when the chart also needs a duration.
+    fn estimate_line(&mut self, pad: i32, title: &Font, color: Rgba, measure: &mut impl Measure) {
+        let label = text::estimated();
+        let font = title.fitted(label, self.width - 2 * pad, measure);
+        self.text(
+            rect(pad, pad, self.width - pad, pad + title.line()),
+            label.into(),
+            &font,
+            color,
+            Align::Left,
+        );
     }
 
     fn text(&mut self, rect: Rect, text: String, font: &Font, color: Rgba, align: Align) {
@@ -172,6 +197,16 @@ struct MeterRow {
 
 /// The operators of the round, supporting DPS-only, HPS-only, and simultaneous DPS + HPS modes.
 pub fn meter(board: &Board, cfg: &Meter, scale: f32, measure: &mut impl Measure) -> Picture {
+    fitted_meter(board, cfg, scale, None, measure)
+}
+
+pub fn fitted_meter(
+    board: &Board,
+    cfg: &Meter,
+    scale: f32,
+    max_width: Option<i32>,
+    measure: &mut impl Measure,
+) -> Picture {
     let Columns {
         damage,
         dps,
@@ -319,7 +354,8 @@ pub fn meter(board: &Board, cfg: &Meter, scale: f32, measure: &mut impl Measure)
         .collect();
 
     list(
-        &text::qualify(&heading, board.estimated()),
+        &text::qualify(&heading, board.estimated() && max_width.is_none()),
+        board.estimated() && max_width.is_some(),
         summary.as_deref(),
         meter_rows,
         columns,
@@ -328,6 +364,7 @@ pub fn meter(board: &Board, cfg: &Meter, scale: f32, measure: &mut impl Measure)
         hps_only,
         both_modes,
         scale,
+        max_width,
         measure,
     )
 }
@@ -336,6 +373,7 @@ pub fn meter(board: &Board, cfg: &Meter, scale: f32, measure: &mut impl Measure)
 #[allow(clippy::too_many_arguments)]
 fn list(
     heading: &str,
+    estimate_line: bool,
     summary: Option<&str>,
     rows: Vec<MeterRow>,
     columns: Vec<Column>,
@@ -344,6 +382,7 @@ fn list(
     hps_only: bool,
     both_modes: bool,
     scale: f32,
+    max_width: Option<i32>,
     measure: &mut impl Measure,
 ) -> Picture {
     let healing_value = Rgba::or(&value.color, HEALING_TEXT);
@@ -361,7 +400,8 @@ fn list(
         ..value.clone()
     };
     let (pad, inset, gap) = (px(10.0, scale), px(6.0, scale), (value.px * 3 / 4).max(1));
-    let title_height = title.line();
+    let badge_height = if estimate_line { title.line() } else { 0 };
+    let title_height = badge_height + title.line();
     let header_height = if rows.is_empty() || columns.is_empty() {
         0
     } else {
@@ -390,6 +430,39 @@ fn list(
     let summary_width = summary.map_or(0, |text| measure.width(text, &summary_font) + gap);
     let content = inset + name_width + widths.iter().map(|width| gap + width).sum::<i32>() + inset;
     let width = (2 * pad + content).max(2 * pad + measure.width(heading, &title) + summary_width);
+    let width = max_width.unwrap_or(width);
+    let compact = max_width.is_some();
+    let (rates, totals): (Vec<_>, Vec<_>) = columns
+        .iter()
+        .filter(|_| compact)
+        .partition(|col| matches!(col.header.as_str(), "DPS" | "HPS"));
+    let dense = rows.len() > 7 && !totals.is_empty();
+    let mut summaries = Vec::new();
+    if let Some(line) = summary.filter(|_| compact) {
+        if measure.width(line, &summary_font) > width - pad * 2
+            && let Some((total, rates)) = line.split_once(" · ").or_else(|| line.split_once(" | "))
+        {
+            summaries.extend([total, rates]);
+        } else {
+            summaries.push(line);
+        }
+    }
+    let header_height = if compact {
+        summaries.len() as i32 * summary_font.line()
+    } else {
+        header_height
+    };
+    let row_height = if compact {
+        let lines = i32::from(!dense && !totals.is_empty()) + i32::from(!rates.is_empty());
+        let name_height = if dense {
+            summary_font.line()
+        } else {
+            name.line()
+        };
+        name_height + lines * summary_font.line() + px(4.0, scale)
+    } else {
+        row_height
+    };
     let body = pad + title_height + header_height;
     let height = if rows.is_empty() {
         pad + title_height + pad
@@ -460,6 +533,114 @@ fn list(
                 }
             }
         }
+    }
+    if compact {
+        let left = pad + inset;
+        let right = width - left;
+        if estimate_line {
+            picture.estimate_line(pad, &title, colors[0], measure);
+        }
+        let title_font = title.fitted(heading, inner, measure);
+        picture.text(
+            rect(pad, pad + badge_height, width - pad, pad + title_height),
+            heading.into(),
+            &title_font,
+            colors[0],
+            Align::Left,
+        );
+        for (index, line) in summaries.into_iter().enumerate() {
+            let y = pad + title_height + index as i32 * summary_font.line();
+            let font = summary_font.fitted(line, inner, measure);
+            let color = if hps_only {
+                healing_value
+            } else {
+                with_alpha(colors[2], 210)
+            };
+            picture.text(
+                rect(pad, y, width - pad, y + summary_font.line()),
+                line.into(),
+                &font,
+                color,
+                Align::Left,
+            );
+        }
+        for (index, row) in rows.iter().enumerate() {
+            let mut y = body + row_height * index as i32;
+            let name_font = if dense { &summary_font } else { &name };
+            let total = totals
+                .iter()
+                .map(|col| col.cells[index].as_str())
+                .collect::<Vec<_>>()
+                .join("  ");
+            let total_width = if dense {
+                measure
+                    .width(&total, &summary_font)
+                    .min((right - left) * 72 / 100)
+            } else {
+                0
+            };
+            let name_end = if dense {
+                right - total_width - gap / 2
+            } else {
+                right
+            };
+            let color = if row.active {
+                colors[1]
+            } else {
+                with_alpha(colors[1], 132)
+            };
+            picture.text(
+                rect(left, y, name_end, y + name_font.line()),
+                row.name.clone(),
+                name_font,
+                color,
+                Align::Left,
+            );
+            if !dense {
+                y += name_font.line();
+            }
+            if !totals.is_empty() {
+                let x = if dense { right - total_width } else { left };
+                let font = summary_font.fitted(&total, right - x, measure);
+                let color = if hps_only { healing_value } else { colors[2] };
+                picture.text(
+                    rect(x, y, right, y + summary_font.line()),
+                    total,
+                    &font,
+                    color,
+                    Align::Left,
+                );
+                y += summary_font.line();
+            }
+            for (n, col) in rates.iter().enumerate() {
+                let rate = col.cells[index].split('/').next().unwrap_or("-");
+                let label = format!("{} {rate}", col.header);
+                let cell = if rates.len() == 1 {
+                    right - left
+                } else {
+                    (right - left - gap / 2) / 2
+                };
+                let font = summary_font.fitted(&label, cell, measure);
+                let (x, align) = if n == 0 {
+                    (left, Align::Left)
+                } else {
+                    (right - cell, Align::Right)
+                };
+                let color = if col.healing {
+                    healing_value
+                } else {
+                    colors[2]
+                };
+                picture.text(
+                    rect(x, y, x + cell, y + summary_font.line()),
+                    label,
+                    &font,
+                    color,
+                    align,
+                );
+            }
+        }
+        return picture;
     }
     picture.text(
         rect(
@@ -693,6 +874,7 @@ pub fn status(
     cfg: &Status,
     scale: f32,
     dot_color: Option<Rgba>,
+    max_width: Option<i32>,
     measure: &mut impl Measure,
 ) -> Picture {
     let font = Font::of(&cfg.text, scale);
@@ -709,7 +891,7 @@ pub fn status(
     };
     // A long error, such as one with a path, is cut rather than stretched across the game.
     let text_width = measure.width(line, &font).min(60 * font.px);
-    let width = text_width + dot + dot_gap + 2 * horizontal;
+    let width = max_width.unwrap_or(text_width + dot + dot_gap + 2 * horizontal);
     let height = font.line() + 2 * vertical;
     let mut picture = Picture::new(width, height);
     if let Some(color) = dot_color {
@@ -745,8 +927,18 @@ struct CurveEntry {
 }
 
 /// A line over time per series, edge-to-edge on observed time, with single or dual DPS/HPS Y-axes.
-pub fn curve(board: &Board, cfg: &Curve, scale: f32, measure: &mut impl Measure) -> Picture {
-    let (title, axis) = (Font::of(&cfg.title, scale), Font::of(&cfg.axis, scale));
+pub fn curve(
+    board: &Board,
+    cfg: &Curve,
+    scale: f32,
+    max_width: Option<i32>,
+    measure: &mut impl Measure,
+) -> Picture {
+    let (mut title, mut axis) = (Font::of(&cfg.title, scale), Font::of(&cfg.axis, scale));
+    if let Some(width) = max_width {
+        title.px = title.px.min(width / 9);
+        axis.px = axis.px.min(width / 12);
+    }
     let axis_title = Font {
         px: (axis.px * 9 / 10).max(8),
         bold: true,
@@ -883,14 +1075,34 @@ pub fn curve(board: &Board, cfg: &Curve, scale: f32, measure: &mut impl Measure)
         1.0
     };
 
-    let format_tick = |value: f64, is_rate: bool| {
+    // Reserve room for the plot even with large totals on both axes.
+    let axis_limit = max_width.map_or(i32::MAX, |width| {
+        (width - 2 * pad - 24) / if dual_active { 2 } else { 1 } - y_gap
+    });
+    let mut format_tick = |value: f64, is_rate: bool| {
         let num = grouped(value);
-        if is_rate { text::per_second(&num) } else { num }
+        let full = if is_rate {
+            text::per_second(&num)
+        } else {
+            num.clone()
+        };
+        if max_width.is_none() || measure.width(&full, &axis) <= axis_limit {
+            return full;
+        }
+        for (divisor, suffix) in [(1e9, "G"), (1e6, "M"), (1e3, "k")] {
+            if value >= divisor {
+                return format!("{}{suffix}", value / divisor);
+            }
+        }
+        num
     };
     let left_is_rate = metric != Metric::Damage;
     let left_top = format_tick(left_ceiling, left_is_rate);
     let left_mid = format_tick(left_ceiling / 2.0, left_is_rate);
     let left_zero = format_tick(0.0, left_is_rate);
+    let right_top = format_tick(right_ceiling, true);
+    let right_mid = format_tick(right_ceiling / 2.0, true);
+    let right_zero = format_tick(0.0, true);
     let left_axis_width = measure
         .width(&left_top, &axis)
         .max(measure.width(&left_mid, &axis))
@@ -899,17 +1111,15 @@ pub fn curve(board: &Board, cfg: &Curve, scale: f32, measure: &mut impl Measure)
             measure.width("DPS", &axis_title)
         } else {
             0
-        });
-
-    let right_top = format_tick(right_ceiling, true);
-    let right_mid = format_tick(right_ceiling / 2.0, true);
-    let right_zero = format_tick(0.0, true);
+        })
+        .min(axis_limit);
     let right_axis_width = if dual_active {
         measure
             .width(&right_top, &axis)
             .max(measure.width(&right_mid, &axis))
             .max(measure.width(&right_zero, &axis))
             .max(measure.width("HPS", &axis_title))
+            .min(axis_limit)
     } else {
         0
     };
@@ -937,7 +1147,9 @@ pub fn curve(board: &Board, cfg: &Curve, scale: f32, measure: &mut impl Measure)
         .map_or(0, |label| {
             gap + swatch + gap / 2 + tag_width + tag_gap + label.min(10 * axis.px)
         });
-    let title_height = title.line();
+    let estimate_line = max_width.is_some() && board.estimated();
+    let badge_height = if estimate_line { title.line() } else { 0 };
+    let title_height = badge_height + title.line();
     let top_tick_half = axis.line() / 2;
     let axis_header_height = if dual_active {
         axis_title.line() + top_tick_half + px(2.0, scale)
@@ -956,13 +1168,25 @@ pub fn curve(board: &Board, cfg: &Curve, scale: f32, measure: &mut impl Measure)
     } else {
         text::metric(metric)
     };
-    let title_text = text::qualify(title_text, board.estimated());
-    let duration_text = text::seconds(cfg.window_seconds);
+    let title_text = text::qualify(title_text, board.estimated() && !estimate_line);
+    let duration_text = if max_width.is_some_and(|w| w < 145) {
+        format!("{}s", cfg.window_seconds)
+    } else {
+        text::seconds(cfg.window_seconds)
+    };
     let header_min_width =
         2 * pad + measure.width(&title_text, &title) + gap + measure.width(&duration_text, &title);
     let width = (pad + left_axis_width + y_gap + plot_width + right_margin + legend_width + pad)
         .max(header_min_width);
-    let height = plot_top + (plot_height + top_tick_half).max(legend_height) + pad;
+    let width = max_width.unwrap_or(width);
+    let plot_width = max_width.map_or(plot_width, |w| {
+        (w - 2 * pad - left_axis_width - y_gap - right_margin).max(1)
+    });
+    let height = if max_width.is_some() {
+        plot_top + plot_height + top_tick_half + gap + legend_height + pad
+    } else {
+        plot_top + (plot_height + top_tick_half).max(legend_height) + pad
+    };
     let mut picture = Picture::new(width, height);
     let plot = rect(
         pad + left_axis_width + y_gap,
@@ -1047,15 +1271,28 @@ pub fn curve(board: &Board, cfg: &Curve, scale: f32, measure: &mut impl Measure)
     }
 
     let title_color = Rgba::or(&cfg.title.color, TEXT);
+    if estimate_line {
+        picture.estimate_line(pad, &title, title_color, measure);
+    }
+    let title_end = if max_width.is_some() {
+        (width - pad - gap - measure.width(&duration_text, &title)).max(pad + 1)
+    } else {
+        width - pad
+    };
+    let heading_font = if max_width.is_some() {
+        title.fitted(&title_text, title_end - pad, measure)
+    } else {
+        title.clone()
+    };
     picture.text(
-        rect(pad, pad, width - pad, pad + title_height),
+        rect(pad, pad + badge_height, title_end, pad + title_height),
         title_text.into_owned(),
-        &title,
+        &heading_font,
         title_color,
         Align::Left,
     );
     picture.text(
-        rect(pad, pad, width - pad, pad + title_height),
+        rect(pad, pad + badge_height, width - pad, pad + title_height),
         duration_text,
         &title,
         title_color,
@@ -1150,9 +1387,13 @@ pub fn curve(board: &Board, cfg: &Curve, scale: f32, measure: &mut impl Measure)
         }
     }
 
-    let legend = plot.right + right_margin + gap;
+    let (legend, legend_top) = if max_width.is_some() {
+        (pad, plot.bottom + top_tick_half + gap)
+    } else {
+        (plot.right + right_margin + gap, plot.top)
+    };
     for (index, entry) in entries.into_iter().enumerate() {
-        let top = plot.top + axis.line() * index as i32;
+        let top = legend_top + axis.line() * index as i32;
         let middle = top + (axis.line() - swatch) / 2;
         picture.ops.push(Op::Fill(
             rect(legend, middle, legend + swatch, middle + swatch),
@@ -1270,7 +1511,13 @@ fn nice(value: f64) -> f64 {
 }
 
 /// Marks a widget in edit mode: a border and its name in a tab at the top right.
-pub fn decorate(picture: &mut Picture, label: &str, scale: f32, measure: &mut impl Measure) {
+pub fn decorate(
+    picture: &mut Picture,
+    label: &str,
+    scale: f32,
+    compact: bool,
+    measure: &mut impl Measure,
+) {
     const MARK: Rgba = Rgba::rgb(0, 230, 118);
     let font = Font {
         face: text::font_face().into(),
@@ -1278,7 +1525,26 @@ pub fn decorate(picture: &mut Picture, label: &str, scale: f32, measure: &mut im
         bold: true,
     };
     let (padding, border) = (px(4.0, scale), px(2.0, scale).max(1));
-    let tab_width = measure.width(label, &font) + 2 * padding;
+    let mut tab_width = measure.width(label, &font) + 2 * padding;
+    if compact {
+        // Reserve a header in a narrow strip so the edit tab cannot cover the numbers.
+        tab_width = picture.width;
+        let dy = font.line();
+        picture.height += dy;
+        for op in &mut picture.ops {
+            match op {
+                Op::Text { rect, .. } | Op::Fill(rect, _) => {
+                    rect.top += dy;
+                    rect.bottom += dy;
+                }
+                Op::Line { points, .. } => {
+                    for (_, y) in points {
+                        *y += dy;
+                    }
+                }
+            }
+        }
+    }
     picture.width = picture.width.max(tab_width);
     let (width, height) = (picture.width, picture.height);
     let tab = rect(width - tab_width, 0, width, font.line());
@@ -1343,6 +1609,120 @@ mod tests {
     }
 
     #[test]
+    fn compact_healing_summary_totals_and_rates_follow_the_value_color() {
+        let board = Board::sample();
+        let mut cfg = Config::default().widgets.meter;
+        cfg.common.background = "#6EE7B7".into();
+        cfg.columns = Columns {
+            damage: false,
+            dps: false,
+            hps: true,
+            share: false,
+        };
+        let total = grouped(board.total_healing());
+        let healer = grouped(
+            board
+                .rows()
+                .iter()
+                .map(|row| row.healing)
+                .fold(0.0, f64::max),
+        );
+        for (color, expected) in [("#000000", Rgba::rgb(0, 0, 0)), ("", HEALING_TEXT)] {
+            cfg.value.color = color.into();
+            let picture = fitted_meter(&board, &cfg, 1.0, Some(96), &mut Fixed);
+            for label in [total.as_str(), healer.as_str(), "HPS "] {
+                assert!(picture.ops.iter().any(|op| {
+                    matches!(op, Op::Text { text, color, .. } if text.starts_with(label) && *color == expected)
+                }), "{label} should use {expected:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn compact_docks_keep_both_rates_and_the_chart_inside_the_margin() {
+        use crate::{
+            config::{Dock, Position, WidgetId},
+            placement::{self, Drag, Space},
+        };
+        let board = Board::sample();
+        let mut widgets = Config::default().widgets;
+        widgets.meter.columns.hps = true;
+        widgets.curve.dual_axis = true;
+        let inside = Position::inside(0.02, 0.45);
+        let normal = meter(&board, &widgets.meter, 0.827, &mut Fixed);
+        for width in [96, 110, 171] {
+            let frame = rect(55, 88, 1335, 844);
+            let client = rect(55, 116, 1335, 844);
+            let space = Space {
+                frame,
+                work: rect(0, 75, frame.right + 6 + width, 949),
+            };
+            let mut drag = Drag::new(WidgetId::Meter, inside, (79, 444), (20, 10));
+            let pos = drag
+                .move_to((1355, 420), (normal.width, normal.height), client, frame)
+                .unwrap();
+            assert_eq!(pos.dock, Dock::Right);
+            let limit = space.compact_widths(pos.dock, normal.width)[1];
+            assert_eq!(limit, Some(width));
+            let scale = (width as f32 / 200.0).clamp(0.68, 0.827);
+            let mut table = fitted_meter(&board, &widgets.meter, scale, limit, &mut Fixed);
+            let mut chart = curve(&board, &widgets.curve, scale, limit, &mut Fixed);
+            let status = status("Live", &widgets.status, scale, None, None, &mut Fixed);
+            decorate(
+                &mut table,
+                "Damage and healing statistics",
+                scale,
+                true,
+                &mut Fixed,
+            );
+            decorate(&mut chart, "Chart", scale, true, &mut Fixed);
+            let labels = texts(&table);
+            for rate in ["DPS ", "HPS "] {
+                assert!(labels.iter().any(|cell| cell.starts_with(rate)));
+            }
+            assert!(lines(&chart).len() >= 2);
+            for picture in [&table, &chart] {
+                assert_eq!(picture.width, width);
+                for op in &picture.ops {
+                    match op {
+                        Op::Text { rect, .. } | Op::Fill(rect, _) => {
+                            assert!(
+                                rect.left >= 0
+                                    && rect.left <= rect.right
+                                    && rect.right <= width
+                                    && rect.top >= 0
+                                    && rect.bottom <= picture.height,
+                                "{op:?}"
+                            );
+                        }
+                        Op::Line { points, .. } => {
+                            assert!(points.iter().all(|&(x, y)| (0..width).contains(&x)
+                                && (0..picture.height).contains(&y)))
+                        }
+                    }
+                }
+            }
+            let sizes = [&table, &status, &chart].map(|p| (p.width, p.height));
+            let items = WidgetId::PLACED
+                .into_iter()
+                .zip(sizes)
+                .map(|(id, size)| (id, pos, size.into()));
+            let at = placement::targets(client, Some(space), items);
+            let mut bottom = space.work.top;
+            for (point, (_, height)) in at.into_iter().zip(sizes) {
+                let (x, y) = point.unwrap().at;
+                assert_eq!(x, 1341);
+                assert!(y >= bottom && y + height <= space.work.bottom);
+                bottom = y + height + 6;
+            }
+            let mut back = Drag::new(WidgetId::Meter, pos, at[0].unwrap().at, (20, 10));
+            let released = back.move_to((680, 370), sizes[0], client, frame).unwrap();
+            assert_eq!(released.dock, Dock::Inside);
+            assert_eq!(space.compact_widths(released.dock, normal.width)[1], None);
+        }
+    }
+
+    #[test]
     fn the_meter_shows_the_chosen_columns_for_at_most_max_rows() {
         let board = Board::sample();
         let mut meter = Config::default().widgets.meter;
@@ -1388,6 +1768,55 @@ mod tests {
     }
 
     #[test]
+    fn docked_estimate_labels_fit_even_with_both_axes_and_no_status_widget() {
+        use crate::{
+            capture::fixture::{event, observe},
+            protocol::{Event, Phase},
+        };
+        let mut widgets = Config::default().widgets;
+        widgets.status.common.enabled = false;
+        widgets.meter.columns.hps = true;
+        widgets.curve.dual_axis = true;
+        let mut board = Board::new(None);
+        let now = std::time::Instant::now();
+        for seq in 1..=5 {
+            let frame = Event {
+                estimated: true,
+                ..event(seq, 1, Phase::Capturing)
+            };
+            observe(&mut board, frame, seq as f64, 100.0 * seq as f64, now);
+        }
+        for width in [96, 110, 171] {
+            let table = fitted_meter(&board, &widgets.meter, 0.68, Some(width), &mut Fixed);
+            let chart = curve(&board, &widgets.curve, 0.68, Some(width), &mut Fixed);
+            for picture in [&table, &chart] {
+                assert_eq!(picture.width, width);
+                let badge = picture
+                    .ops
+                    .iter()
+                    .find_map(|op| match op {
+                        Op::Text {
+                            rect, text, font, ..
+                        } if text.contains(text::estimated()) => Some((rect, text, font)),
+                        _ => None,
+                    })
+                    .expect("the estimate must remain visible without the status widget");
+                let (rect, label, font) = badge;
+                assert!(
+                    rect.left >= 0
+                        && rect.right <= width
+                        && Fixed.width(label, font) <= rect.right - rect.left
+                );
+                assert!(
+                    font.px >= 8,
+                    "estimate squeezed into {} px at dock width {width}",
+                    font.px
+                );
+            }
+        }
+    }
+
+    #[test]
     fn each_numeric_widget_labels_estimates_without_relying_on_the_status_widget() {
         use crate::{
             capture::fixture::{event, observe},
@@ -1405,7 +1834,7 @@ mod tests {
             };
             observe(&mut board, frame, 1.0, 15.0, now);
             let meters = meter(&board, &widgets.meter, 1.0, &mut Fixed);
-            let chart = curve(&board, &widgets.curve, 1.0, &mut Fixed);
+            let chart = curve(&board, &widgets.curve, 1.0, None, &mut Fixed);
             let label = head(&board.rows()[0], &widgets.heads, 1.0, 2, &mut Fixed).unwrap();
             for picture in [&meters, &chart, &label] {
                 assert_eq!(
@@ -1441,7 +1870,7 @@ mod tests {
         let mut cfg = Config::default().widgets.curve;
         for metric in [Metric::Dps, Metric::Hps, Metric::Damage] {
             cfg.metric = metric;
-            assert!(lines(&curve(&board, &cfg, 1.0, &mut Fixed)).is_empty());
+            assert!(lines(&curve(&board, &cfg, 1.0, None, &mut Fixed)).is_empty());
         }
 
         board.follow(event(3, 0, Phase::Spectating), now);
@@ -1513,7 +1942,7 @@ mod tests {
         let mut curve = Config::default().widgets.curve;
         curve.window_seconds = 30;
         curve.palette.truncate(3);
-        let picture = super::curve(&board, &curve, 1.0, &mut Fixed);
+        let picture = super::curve(&board, &curve, 1.0, None, &mut Fixed);
         let drawn = lines(&picture);
         // Three series, newest point at the right edge of the 360-pixel plot.
         assert_eq!(drawn.len(), 3);
@@ -1538,6 +1967,30 @@ mod tests {
     }
 
     #[test]
+    fn large_rate_labels_leave_a_visible_plot_in_the_smallest_dock() {
+        let mut board = Board::new(None);
+        for seconds in [1.0, 2.0, 3.0] {
+            board.push(Sample {
+                seconds,
+                damage: [("char_test".into(), 1_000_000.0 * seconds)].into(),
+                healing: [("char_test".into(), 500_000.0 * seconds)].into(),
+                ..Default::default()
+            });
+        }
+        let mut cfg = Config::default().widgets.curve;
+        cfg.dual_axis = true;
+        cfg.axis.size = 36.0;
+        let chart = super::curve(&board, &cfg, 0.68, Some(96), &mut Fixed);
+        assert!(texts(&chart).contains(&"1M"));
+        assert!(texts(&chart).contains(&"500k"));
+        assert!(chart.ops.iter().all(|op| match op {
+            Op::Text { rect, .. } | Op::Fill(rect, _) =>
+                rect.left >= 0 && rect.right <= 96 && rect.right >= rect.left,
+            Op::Line { points, .. } => points.iter().all(|&(x, _)| (0..96).contains(&x)),
+        }));
+    }
+
+    #[test]
     fn rate_charts_do_not_connect_across_a_gap_in_observations() {
         let mut board = Board::new(None);
         for seconds in [1.0, 2.0, 3.0, 12.0, 13.0, 14.0] {
@@ -1552,7 +2005,7 @@ mod tests {
             let mut cfg = Config::default().widgets.curve;
             cfg.series = series;
             cfg.dual_axis = true;
-            let picture = super::curve(&board, &cfg, 1.0, &mut Fixed);
+            let picture = super::curve(&board, &cfg, 1.0, None, &mut Fixed);
             let drawn = lines(&picture);
             assert_eq!(drawn.len(), 4);
             assert!(
@@ -1578,7 +2031,7 @@ mod tests {
         cfg.series = Series::Operators;
         cfg.dual_axis = true;
         cfg.metric = Metric::Damage;
-        let picture = super::curve(&board, &cfg, 1.0, &mut Fixed);
+        let picture = super::curve(&board, &cfg, 1.0, None, &mut Fixed);
         assert!(texts(&picture).contains(&"HPS"));
         assert!(!texts(&picture).contains(&"DPS"));
         assert!(!texts(&picture).contains(&text::dual_axis()));
@@ -1590,7 +2043,7 @@ mod tests {
         let mut curve = Config::default().widgets.curve;
         curve.dual_axis = true;
         curve.series = Series::Total;
-        let picture = super::curve(&board, &curve, 1.0, &mut Fixed);
+        let picture = super::curve(&board, &curve, 1.0, None, &mut Fixed);
         let drawn = lines(&picture);
         assert_eq!(drawn.len(), 2);
         let labels = texts(&picture);
@@ -1609,7 +2062,7 @@ mod tests {
         curve.dual_axis = false;
         curve.palette[0] = "#FF0000".into();
         let board = Board::sample();
-        let picture = super::curve(&board, &curve, 1.0, &mut Fixed);
+        let picture = super::curve(&board, &curve, 1.0, None, &mut Fixed);
         let drawn = lines(&picture);
         assert_eq!(drawn.len(), 1);
         let grid_rect = picture
@@ -1659,7 +2112,7 @@ mod tests {
     fn healing_curves_leave_out_operators_who_never_healed() {
         let mut curve = Config::default().widgets.curve;
         curve.metric = Metric::Hps;
-        let picture = super::curve(&Board::sample(), &curve, 1.0, &mut Fixed);
+        let picture = super::curve(&Board::sample(), &curve, 1.0, None, &mut Fixed);
         assert_eq!(lines(&picture).len(), 2);
     }
 
@@ -1676,9 +2129,9 @@ mod tests {
     #[test]
     fn edit_mode_widens_a_widget_to_fit_its_name() {
         let status = Config::default().widgets.status;
-        let mut picture = super::status("ok", &status, 1.0, None, &mut Fixed);
+        let mut picture = super::status("ok", &status, 1.0, None, None, &mut Fixed);
         let narrow = picture.width;
-        decorate(&mut picture, "A long widget name", 1.0, &mut Fixed);
+        decorate(&mut picture, "A long widget name", 1.0, false, &mut Fixed);
         assert!(picture.width > narrow);
         assert_eq!(texts(&picture).last(), Some(&"A long widget name"));
     }

@@ -10,6 +10,7 @@ use crate::{
     names,
     options::{self, Command},
     paint::Painter,
+    placement::{self, Drag},
     text,
     view::{self, Picture, Rect},
     wide,
@@ -199,29 +200,6 @@ struct Game {
     covered: Vec<Rect>,
 }
 
-/// A widget following the pointer in edit mode, held at `offset` from its top-left corner.
-/// Under Wine its window stays where it was pressed while a copy follows the pointer, and it
-/// moves once on release: Xwayland places the pointer at the window under it plus the
-/// pointer's place in that window, so a window moving under a held button moves the pointer
-/// it reports, and the widget ran far ahead of the mouse.
-struct Drag {
-    id: WidgetId,
-    offset: (i32, i32),
-    baseline: (f32, f32),
-}
-
-impl Drag {
-    fn changes(&self, config: &Config) -> impl Iterator<Item = (&'static str, f32)> {
-        let common = config.common(self.id);
-        [
-            ("x", self.baseline.0, common.x),
-            ("y", self.baseline.1, common.y),
-        ]
-        .into_iter()
-        .filter_map(|(key, before, after)| (before != after).then_some((key, after)))
-    }
-}
-
 struct App {
     commands: Receiver<Command>,
     wine: bool,
@@ -333,12 +311,7 @@ impl App {
             Command::Config(mut config) => {
                 // The widget being dragged stays under the pointer.
                 if let Some(drag) = &self.drag {
-                    let (x, y) = {
-                        let current = self.config.common(drag.id);
-                        (current.x, current.y)
-                    };
-                    let common = config.common_mut(drag.id);
-                    (common.x, common.y) = (x, y);
+                    config.common_mut(drag.id).position = self.config.common(drag.id).position;
                 }
                 self.board.set_keep(keep(&config));
                 self.config = *config;
@@ -351,8 +324,8 @@ impl App {
             }
             Command::Edit(on) => {
                 self.edit = on;
-                if !on {
-                    self.drag = None;
+                if !on && let Some(drag) = self.drag.take() {
+                    report(drag.id, self.layout_revision, drag.changes(&self.config));
                 }
                 if let Some(game) = &mut self.game {
                     for (_, window) in &mut game.widgets {
@@ -425,20 +398,37 @@ impl App {
                 .iter()
                 .find(|(_, window)| window.hwnd() == hwnd)
         };
+        let move_to = |drag: &mut Drag, point: (i32, i32), config: &mut Config| {
+            let size = game
+                .widgets
+                .iter()
+                .find(|(id, _)| *id == drag.id)
+                .and_then(|(_, window)| window.sizes());
+            if let (Some(client), Some(size)) = (game::client_rect(game.hwnd), size) {
+                let client = Rect::from(client);
+                let frame = game::visible_frame(game.hwnd).unwrap_or(client);
+                if let Some(position) = drag.move_to(point, size, client, frame) {
+                    config.common_mut(drag.id).position = position;
+                }
+            }
+        };
         for input in input {
             match input {
                 Input::Press(hwnd, offset) if self.edit => {
-                    if let Some((id, _)) = find(hwnd) {
-                        let common = self.config.common(*id);
-                        self.drag = Some(Drag {
-                            id: *id,
+                    if let Some((id, window)) = find(hwnd) {
+                        self.drag = Some(Drag::new(
+                            *id,
+                            self.config.common(*id).position,
+                            window.at(),
                             offset,
-                            baseline: (common.x, common.y),
-                        });
+                        ));
                     }
                 }
-                Input::Release => {
-                    if let Some(drag) = self.drag.take() {
+                Input::Release(point) => {
+                    if let Some(mut drag) = self.drag.take() {
+                        if let Some(point) = point {
+                            move_to(&mut drag, point, &mut self.config);
+                        }
                         report(drag.id, self.layout_revision, drag.changes(&self.config));
                     }
                 }
@@ -457,20 +447,10 @@ impl App {
                 Input::Press(..) | Input::Wheel(..) => {}
             }
         }
-        let Some(drag) = &self.drag else {
-            return;
-        };
-        let size = game
-            .widgets
-            .iter()
-            .find(|(id, _)| *id == drag.id)
-            .and_then(|(_, window)| window.size());
-        if let (Some(client), Some(cursor), Some((width, height))) =
-            (game::client_rect(game.hwnd), game::cursor(), size)
+        if let Some(drag) = &mut self.drag
+            && let Some(cursor) = game::cursor()
         {
-            let common = self.config.common_mut(drag.id);
-            common.x = fraction(cursor.x - drag.offset.0, client.left, client.right, width);
-            common.y = fraction(cursor.y - drag.offset.1, client.top, client.bottom, height);
+            move_to(drag, (cursor.x, cursor.y), &mut self.config);
         }
     }
 
@@ -556,7 +536,27 @@ impl App {
             return;
         };
         let base = ((client.bottom - client.top) as f32 / 1080.0).clamp(0.75, 3.0);
-        if self.rebuild || base != self.base {
+        let docked = WidgetId::PLACED.into_iter().any(|id| {
+            let common = self.config.common(id);
+            common.enabled && common.position.dock != config::Dock::Inside
+        });
+        let space = docked.then(|| game::dock_space(game.hwnd)).flatten();
+        let fit = |id, natural: Option<&Picture>| match (space, natural) {
+            (Some(area), Some(picture)) => {
+                area.compact_widths(self.config.common(id).position.dock, picture.width)
+            }
+            _ => [None; 2],
+        };
+        // A horizontal drag or a game window move may change the available width
+        // without changing the board. Repaint only when the layout actually changes.
+        let resized = game.widgets.iter().any(|(id, window)| {
+            fit(*id, window.natural.as_ref())
+                != window
+                    .compact
+                    .each_ref()
+                    .map(|p| p.as_ref().map(|p| p.width))
+        });
+        if self.rebuild || base != self.base || resized {
             self.rebuild = false;
             self.base = base;
             let status = crate::status::display_notice(
@@ -588,7 +588,11 @@ impl App {
                 status_dot,
             };
             for (id, window) in &mut game.widgets {
-                window.set(scene.picture(*id, base, &mut self.painter));
+                let natural = scene.picture(*id, base, None, &mut self.painter);
+                let compact = fit(*id, natural.as_ref()).map(|limit| {
+                    limit.and_then(|width| scene.picture(*id, base, Some(width), &mut self.painter))
+                });
+                window.set_layout(natural, compact);
             }
             let labels = scene.heads(base, &mut self.painter);
             while game.heads.len() < labels.len() {
@@ -607,18 +611,22 @@ impl App {
         // pointer last entered (else the last focused one), so a widget is mapped only with the
         // pointer on the game; once mapped it stays attached until it is hidden again.
         let may_map = !self.wine || game::cursor_in(&client);
+        let targets = placement::targets(
+            client.into(),
+            space,
+            game.widgets.iter().filter_map(|(id, window)| {
+                let sizes = window.sizes().filter(|_| window.is_shown() || may_map)?;
+                Some((*id, self.config.common(*id).position, sizes))
+            }),
+        );
         let mut preview = None;
         for (id, window) in &mut game.widgets {
-            let Some((width, height)) = window.size().filter(|_| window.is_shown() || may_map)
-            else {
+            let Some(target) = targets[*id as usize] else {
                 window.hide();
                 continue;
             };
-            let common = self.config.common(*id);
-            let target = (
-                span(client.left, client.right, common.x, width),
-                span(client.top, client.bottom, common.y, height),
-            );
+            window.select_compact(target.compact);
+            let target = target.at;
             let held = self.wine && self.drag.as_ref().is_some_and(|drag| drag.id == *id);
             let at = if held {
                 preview = window.content().cloned().map(|picture| (picture, target));
@@ -719,29 +727,48 @@ struct Scene<'a> {
 impl Scene<'_> {
     /// A widget's picture; `None` while it is off or has nothing to show. In edit mode every
     /// widget that is on shows, marked with its name.
-    fn picture(&self, id: WidgetId, base: f32, painter: &mut Painter) -> Option<Picture> {
+    fn picture(
+        &self,
+        id: WidgetId,
+        base: f32,
+        width: Option<i32>,
+        painter: &mut Painter,
+    ) -> Option<Picture> {
         let common = self.config.common(id);
         if !common.enabled {
             return None;
         }
         let scale = base * common.scale;
+        let scale = width.map_or(scale, |w| scale.min((w as f32 / 200.0).max(0.68)));
         let widgets = &self.config.widgets;
         let any = self.edit || !self.board.is_empty();
         let mut picture = match id {
-            WidgetId::Meter => any.then(|| view::meter(self.board, &widgets.meter, scale, painter)),
+            WidgetId::Meter => any.then(|| match width {
+                Some(_) => view::fitted_meter(self.board, &widgets.meter, scale, width, painter),
+                None => view::meter(self.board, &widgets.meter, scale, painter),
+            }),
             WidgetId::Status => Some(view::status(
                 self.status,
                 &widgets.status,
                 scale,
                 self.status_dot,
+                width,
                 painter,
             )),
-            WidgetId::Curve => any.then(|| view::curve(self.board, &widgets.curve, scale, painter)),
+            WidgetId::Curve => {
+                any.then(|| view::curve(self.board, &widgets.curve, scale, width, painter))
+            }
         }?;
         picture.background = config::Rgba::or(&common.background, config::Rgba::rgb(16, 20, 24));
         picture.opacity = (common.opacity * 255.0).round() as u8;
         if self.edit {
-            view::decorate(&mut picture, text::widget(id), scale, painter);
+            view::decorate(
+                &mut picture,
+                text::widget(id),
+                scale,
+                width.is_some(),
+                painter,
+            );
         }
         Some(picture)
     }
@@ -777,22 +804,6 @@ impl Scene<'_> {
             })
             .collect()
     }
-}
-
-/// The top-left coordinate placing a widget of `size` at `fraction` of `from..to`, kept inside.
-fn span(from: i32, to: i32, fraction: f32, size: i32) -> i32 {
-    from + (((to - from) as f32 * fraction).round() as i32)
-        .min(to - from - size)
-        .max(0)
-}
-
-/// The fraction of `from..to` that `span` turns into `at`, for a widget of `size` kept inside.
-fn fraction(at: i32, from: i32, to: i32, size: i32) -> f32 {
-    let length = to - from;
-    if length <= 0 {
-        return 0.0;
-    }
-    (at - from).clamp(0, (length - size).max(0)) as f32 / length as f32
 }
 
 /// Reports only what the gesture changed; nothing reads stdout when the overlay runs alone.
@@ -920,81 +931,4 @@ fn fail(text: &str) -> ! {
         message(text, MB_OK | MB_ICONERROR);
     }
     std::process::exit(1)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_dragged_position_maps_back_to_the_same_place() {
-        let (from, to, size) = (100, 1100, 200);
-        for at in [100, 101, 350, 899, 900] {
-            assert_eq!(span(from, to, fraction(at, from, to, size), size), at);
-        }
-        // Dragged past either edge, the widget stays inside.
-        assert_eq!(span(from, to, fraction(40, from, to, size), size), 100);
-        assert_eq!(span(from, to, fraction(1000, from, to, size), size), 900);
-    }
-
-    fn drag_update(drag: &mut Drag, config: &Config, line: &str) -> (u64, Config) {
-        let Some(Ok(Command::Update(update))) = options::command(line) else {
-            panic!("expected a live form update");
-        };
-        (
-            update.revision,
-            update.apply(config, Some((drag.id, &mut drag.baseline))),
-        )
-    }
-
-    #[test]
-    fn releasing_at_the_press_position_after_a_reset_reports_the_move_back() {
-        let id = WidgetId::Meter;
-        let mut config = Config::parse(r#"{"widgets":{"meter":{"x":0.4,"y":0.3}}}"#).unwrap();
-        let mut drag = Drag {
-            id,
-            offset: (0, 0),
-            baseline: (0.4, 0.3),
-        };
-        let common = config.common_mut(id);
-        (common.x, common.y) = (0.6, 0.5);
-
-        let (revision, mut config) = drag_update(
-            &mut drag,
-            &config,
-            r#"update {"revision":2,"config":{"widgets":{"meter":{"x":0.01}}}}"#,
-        );
-        assert_eq!(
-            config::layout_message(id, revision, drag.changes(&config)).as_deref(),
-            Some(r#"layout {"layout":{"meter":{"y":0.5}},"revision":2}"#)
-        );
-
-        let common = config.common_mut(id);
-        common.x = fraction(400, 0, 1000, 100);
-        common.y = fraction(300, 0, 1000, 100);
-        assert_eq!(
-            config::layout_message(id, revision, drag.changes(&config)).as_deref(),
-            Some(r#"layout {"layout":{"meter":{"x":0.4}},"revision":2}"#)
-        );
-    }
-
-    #[test]
-    fn scale_and_other_widget_edits_do_not_absorb_an_unsaved_drag() {
-        let id = WidgetId::Meter;
-        let config = Config::parse(r#"{"widgets":{"meter":{"x":0.6,"y":0.5}}}"#).unwrap();
-        let mut drag = Drag {
-            id,
-            offset: (0, 0),
-            baseline: (0.4, 0.3),
-        };
-        let (revision, config) = drag_update(
-            &mut drag,
-            &config,
-            r#"update {"revision":3,"config":{"widgets":{"meter":{"scale":2},"status":{"y":0.2}}}}"#,
-        );
-        assert_eq!(
-            config::layout_message(id, revision, drag.changes(&config)).as_deref(),
-            Some(r#"layout {"layout":{"meter":{"x":0.6,"y":0.5}},"revision":3}"#)
-        );
-    }
 }

@@ -136,7 +136,8 @@ func overlayLabel(_ key: String, chinese: Bool) -> String {
         "paused": ("Paused", "已暂停"), "stalled": ("Game clock paused", "游戏时间已暂停"),
         "delayed": ("Waiting for data", "等待数据"), "ended": ("Battle ended", "战斗已结束"),
         "stopped": ("Stopped", "已停止"), "error": ("Collection error", "采集出错"),
-        "preview": ("Example · edit mode", "示例 · 编辑模式"), "seconds": ("s", "秒"),
+        "preview": ("Example · edit mode", "示例 · 编辑模式"), "previewShort": ("Example", "示例"),
+        "seconds": ("s", "秒"),
         "lastBattle": ("Last battle", "上场结果")
     ]
     guard let pair = labels[key] else { return key }

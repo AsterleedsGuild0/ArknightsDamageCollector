@@ -6,7 +6,9 @@ import { useI18n } from 'vue-i18n';
 import {
   curveMetrics,
   curveSeries,
+  dockModes,
   overlayDefaults,
+  widgetLayout,
   type PositionedId,
   type StatFields as StatFieldsMap,
 } from '../overlayConfig';
@@ -42,6 +44,12 @@ const metrics = computed((): { value: CurveMetricChoice; title: string }[] => {
 });
 const series = computed(() =>
   curveSeries.map((value) => ({ value, title: t(`widgets.seriesChoices.${value}`) })),
+);
+const dockChoices = computed(() =>
+  Object.entries(dockModes).map(([key, value]) => ({
+    value,
+    title: t(`widgets.dockChoices.${key}`),
+  })),
 );
 const presets: { value: OverlayPreset; title: string }[] = [
   { value: 'dps', title: 'live.overlayPresetDps' },
@@ -86,8 +94,8 @@ function setCurveMetric(
 }
 
 function resetPosition(id: PositionedId) {
-  const { x, y, scale } = overlayDefaults.widgets[id];
-  if (config.value) Object.assign(config.value.widgets[id], { x, y, scale });
+  if (config.value)
+    Object.assign(config.value.widgets[id], widgetLayout(overlayDefaults.widgets[id]));
 }
 </script>
 
@@ -143,6 +151,15 @@ function resetPosition(id: PositionedId) {
             color="primary"
           />
           <div :class="{ 'widget-disabled-body': !widget.enabled }">
+            <v-select
+              v-if="'dock' in widget"
+              v-model="widget.dock"
+              :items="dockChoices"
+              :label="t('widgets.dock')"
+              :hint="t('widgets.dockHint')"
+              persistent-hint
+              class="mt-3 mb-2"
+            />
             <WidgetSlider v-model="widget.scale" field="scale" :label="t('widgets.scale')" />
             <WidgetSlider
               v-model="widget.opacity"

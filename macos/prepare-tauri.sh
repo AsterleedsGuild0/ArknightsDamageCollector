@@ -27,7 +27,7 @@ time /usr/bin/python3 -B "$MACOS_ROOT/build_bridge.py" "$NATIVE_OUT/NativeBridge
   -O -swift-version 5 -target arm64-apple-macos13 -framework AppKit -framework CryptoKit \
   "$MACOS_ROOT/RuntimeSupport.swift" "$MACOS_ROOT/LiveDiagnostic.swift" "$MACOS_ROOT/DamageModel.swift" "$MACOS_ROOT/CaptureRecorder.swift" \
   "$MACOS_ROOT/InstanceLock.swift" "$MACOS_ROOT/LivePresentation.swift" "$MACOS_ROOT/LiveSession.swift" \
-  "$MACOS_ROOT/OverlayConfiguration.swift" "$MACOS_ROOT/OverlayModel.swift" "$MACOS_ROOT/OverlayDrawing.swift" \
+  "$MACOS_ROOT/OverlayConfiguration.swift" "$MACOS_ROOT/OverlayPlacement.swift" "$MACOS_ROOT/OverlayModel.swift" "$MACOS_ROOT/OverlayDrawing.swift" \
   "$MACOS_ROOT/OverlayCamera.swift" "$MACOS_ROOT/OverlayWindows.swift" \
   "$MACOS_ROOT/bridge/main.swift"
 TIMEFORMAT='[package] Prepared runtime verification: %3R s'

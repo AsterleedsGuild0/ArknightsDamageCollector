@@ -2,11 +2,20 @@ import { expect, mock, test } from 'bun:test';
 import { createPinia, setActivePinia } from 'pinia';
 import { nextTick, ref } from 'vue';
 import { useLiveSorting, useRetention } from '../src/liveControls';
+import {
+  dockModes,
+  fillOverlay,
+  layoutKeys,
+  overlayDefaults,
+  positionedIds,
+  widgetLayout,
+} from '../src/overlayConfig';
 
 let platform;
 let deliver;
 let readStatus;
 let starts;
+let onSave;
 mock.module('@tauri-apps/api/core', () => ({
   Channel: class {
     constructor(callback) {
@@ -14,6 +23,8 @@ mock.module('@tauri-apps/api/core', () => ({
     }
   },
   invoke: async (command, args) => {
+    // Tauri serializes the command before the asynchronous layout event is delivered.
+    if (command === 'save_settings') return onSave(structuredClone(args));
     if (command === 'runtime_capabilities')
       return { nativeStats: true, autoStart: platform === 'macos', platform };
     if (command === 'subscribe_live') deliver = args.onEvent.onmessage;
@@ -22,9 +33,412 @@ mock.module('@tauri-apps/api/core', () => ({
   },
 }));
 const { useLiveStore } = await import('../src/stores/live');
+const { useSettingsStore } = await import('../src/stores/settings');
 const { reportText } = await import('../src/report');
 const { useOverlayStore } = await import('../src/stores/overlay');
 const { i18n, errorText } = await import('../src/i18n');
+
+test('docking is off for legacy layouts and omits operator labels', () => {
+  const { widgets } = fillOverlay({
+    widgets: {
+      meter: { x: 0.3, y: 0.6, scale: 1.5 },
+      curve: { dock: 8, dockY: 2 },
+      status: { dock: dockModes.auto, dockY: 0 },
+      heads: { dock: dockModes.left },
+    },
+  });
+  expect(widgetLayout(widgets.meter)).toEqual({ x: 0.3, y: 0.6, scale: 1.5, dock: 0, dockY: -1 });
+  expect(widgets.curve.dock).toBe(dockModes.inside);
+  expect(widgets.curve.dockY).toBe(-1);
+  expect(widgets.status.dock).toBe(dockModes.auto);
+  expect(widgets.status.dockY).toBe(0);
+  expect(widgets.heads).not.toHaveProperty('dock');
+  const invalid = fillOverlay({ widgets: { meter: { x: NaN, scale: Infinity } } });
+  expect(invalid.widgets.meter.x).toBe(0.01);
+  expect(invalid.widgets.meter.scale).toBe(1);
+});
+
+function freshSettings(overlay = {}) {
+  setActivePinia(createPinia());
+  // The immediate language watcher sets the root element's language on store creation.
+  const document = globalThis.document;
+  let settings;
+  try {
+    globalThis.document ??= { documentElement: {} };
+    settings = useSettingsStore();
+  } finally {
+    if (!document) delete globalThis.document;
+  }
+  const initial = {
+    language: 'system',
+    overlay: fillOverlay(overlay),
+    outputDir: '/captures',
+    autoUpdateOperators: false,
+    operatorsUrl: '',
+  };
+  settings.saved = initial;
+  settings.draft = structuredClone(initial);
+  return settings;
+}
+
+test('a drag updates saved docking without overwriting pending edits', () => {
+  const settings = freshSettings();
+  settings.applyLayout({ meter: { dock: dockModes.right, dockY: 0.6 } }, 1);
+  expect(settings.dirty).toBe(false);
+  settings.draft.overlay.widgets.meter.dock = dockModes.auto;
+  settings.applyLayout({ meter: { dock: dockModes.inside, x: 0.7 } }, 2);
+  expect(settings.saved.overlay.widgets.meter.dock).toBe(dockModes.inside);
+  expect(settings.draft.overlay.widgets.meter.dock).toBe(dockModes.auto);
+  expect(settings.draft.overlay.widgets.meter.x).toBe(0.7);
+  expect(settings.dirty).toBe(true);
+});
+
+const customized = {
+  keepSeconds: 180,
+  widgets: {
+    meter: {
+      x: 0.43,
+      y: 0.5,
+      scale: 1.8,
+      dock: 1,
+      dockY: 0.6,
+      maxRows: 17,
+      columns: { hps: true },
+    },
+    status: { x: 0.12, dock: 2, opacity: 0.4, text: { size: 32 } },
+    curve: { dock: 3, width: 600, dualAxis: true, enabled: true },
+    heads: { enabled: true, offsetY: 31, scale: 1.6 },
+  },
+};
+
+function receipt(args, sequence, overlay = args.settings.overlay, deliveryError = null) {
+  return { sequence, settings: { ...args.settings, overlay }, layout: {}, deliveryError };
+}
+
+test('the control page resets only coordinates and docking, including after a delayed layout report', async () => {
+  const store = freshSettings(customized);
+  store.draft.overlay.widgets.meter.scale = 2.1;
+  store.draft.overlay.widgets.curve.dock = 2;
+  store.draft.outputDir = '/pending';
+  let request;
+  onSave = (args) => {
+    request = args;
+    return receipt(args, 2);
+  };
+  expect(await store.restorePositions()).toBe(true);
+  const expected = fillOverlay(customized);
+  for (const id of positionedIds) {
+    expect(request.base[id]).toEqual({ scale: expected.widgets[id].scale });
+    const { x, y } = overlayDefaults.widgets[id];
+    Object.assign(expected.widgets[id], { x, y, dock: 0, dockY: -1 });
+  }
+  expect(request.settings.overlay).toEqual(expected);
+  expect(request.restore).toBe('positions');
+  expect(request.settings.outputDir).toBe('/captures');
+  store.applyLayout({ meter: { dock: 2, scale: 3 } }, 1);
+  expect(store.saved.overlay).toEqual(expected);
+  expect(store.draft.overlay.widgets.curve.dock).toBe(0);
+  expect(store.draft.overlay.widgets.meter.scale).toBe(2.1);
+  expect(store.draft.outputDir).toBe('/pending');
+  expect(store.dirty).toBe(true);
+});
+
+test('overlay defaults reset every widget and retention, with undo preserving unsaved edits', async () => {
+  const store = freshSettings(customized);
+  store.draft.outputDir = '/pending';
+  store.draft.overlay.widgets.curve.dock = 2;
+  store.draft.overlay.widgets.meter.opacity = 0.2;
+  const writes = [];
+  onSave = (args) => {
+    writes.push(args);
+    return receipt(args, writes.length, args.undo ? customized : overlayDefaults);
+  };
+  const undo = await store.restoreOverlayDefaults();
+  expect(writes[0].base).toEqual({});
+  expect(writes[0].restore).toBe('overlay');
+  expect(writes[0].settings.overlay).toEqual(overlayDefaults);
+  expect(store.saved.overlay).toEqual(overlayDefaults);
+  expect(store.overlayAtDefaults).toBe(true);
+  expect(store.saved.outputDir).toBe('/captures');
+  expect(store.saved.autoUpdateOperators).toBe(false);
+  expect(store.draft.outputDir).toBe('/pending');
+  expect(await undo()).toBe(true);
+  expect(writes[1].undo).toBe(1);
+  expect(store.saved.overlay).toEqual(fillOverlay(customized));
+  expect(store.draft.overlay.widgets.curve.dock).toBe(2);
+  expect(store.draft.overlay.widgets.meter.opacity).toBe(0.2);
+  expect(store.draft.outputDir).toBe('/pending');
+  expect(store.dirty).toBe(true);
+  const staleUndo = await store.restoreOverlayDefaults();
+  store.applyLayout({ status: { dock: 2 } }, 4);
+  expect(await staleUndo()).toBe(false);
+  expect(store.saved.overlay.widgets.status.dock).toBe(2);
+});
+
+for (const delayed of [false, true]) {
+  test('undo preserves edits equal to defaults, delayed layout = ' + delayed, async () => {
+    const store = freshSettings(customized);
+    const meter = store.draft.overlay.widgets.meter;
+    meter.dock = dockModes.inside;
+    meter.scale = 1;
+    const notify = () => store.applyLayout({ meter: { dock: 1, scale: 1.8 } }, 3);
+    onSave = (args) => {
+      if (!args.undo) return receipt(args, 2);
+      if (!delayed) notify();
+      return receipt(args, 3, customized);
+    };
+    const undo = await store.restoreOverlayDefaults();
+    expect(await undo()).toBe(true);
+    if (delayed) notify();
+    expect(store.saved.overlay.widgets.meter.dock).toBe(dockModes.left);
+    expect(store.draft.overlay.widgets.meter.dock).toBe(dockModes.inside);
+    expect(store.draft.overlay.widgets.meter.scale).toBe(1);
+    expect(store.dirty).toBe(true);
+  });
+}
+
+test('a saved reset remains visible if the running overlay cannot receive it', async () => {
+  const store = freshSettings(customized);
+  onSave = (args) =>
+    args.undo
+      ? receipt(args, 2, customized)
+      : receipt(args, 1, overlayDefaults, { kind: 'overlayConfig', detail: 'delivery failed' });
+  const undo = await store.restoreOverlayDefaults();
+  expect(store.overlayAtDefaults).toBe(true);
+  expect(store.error).toContain('delivery failed');
+  expect(typeof undo).toBe('function');
+  expect(await undo()).toBe(true);
+  expect(store.saved.overlay).toEqual(fillOverlay(customized));
+  expect(store.error).toBeNull();
+});
+
+test('a drag committed after the save wins even if delivered before the receipt', async () => {
+  const store = freshSettings(customized);
+  onSave = (args) => {
+    store.applyLayout({ meter: { dock: 2, dockY: 0.4 } }, 3);
+    return receipt(args, 2);
+  };
+  const undo = await store.restoreOverlayDefaults();
+  expect(store.saved.overlay.widgets.meter.dock).toBe(2);
+  expect(store.draft.overlay.widgets.meter.dockY).toBe(0.4);
+  expect(await undo()).toBe(false);
+});
+
+for (const queued of [false, true]) {
+  test('returning to default scale never revives Undo, queued = ' + queued, async () => {
+    const store = freshSettings(customized);
+    const scroll = () => {
+      store.applyLayout({ meter: { scale: 1.1 } }, 3);
+      store.applyLayout({ meter: { scale: 1 } }, 4);
+    };
+    let writes = 0;
+    onSave = (args) => {
+      writes++;
+      if (queued) scroll();
+      return receipt(args, 2);
+    };
+    const undo = await store.restoreOverlayDefaults();
+    if (!queued) {
+      expect(store.canUndoOverlay).toBe(true);
+      scroll();
+    }
+    expect(store.overlayAtDefaults).toBe(true);
+    expect(store.canUndoOverlay).toBe(false);
+    expect(await undo()).toBe(false);
+    expect(writes).toBe(1);
+  });
+}
+
+test('Undo ignores pre-reset and unchanged reports but remembers out-of-order changes', async () => {
+  const store = freshSettings(customized);
+  let writes = 0;
+  onSave = (args) => receipt(args, ++writes * 3);
+  const undo = await store.restoreOverlayDefaults();
+  store.applyLayout({ status: { dock: 1 } }, 2);
+  store.applyLayout({ meter: { scale: 1 } }, 5);
+  expect(store.canUndoOverlay).toBe(true);
+  store.applyLayout({ meter: { scale: 1.1 } }, 4);
+  expect(store.overlayAtDefaults).toBe(true);
+  expect(store.canUndoOverlay).toBe(false);
+  const next = await store.restoreOverlayDefaults();
+  expect(store.canUndoOverlay).toBe(true);
+  expect(await undo()).toBe(false);
+  expect(await next()).toBe(true);
+  expect(store.canUndoOverlay).toBe(false);
+  expect(writes).toBe(3);
+});
+
+for (const queued of [false, true]) {
+  test('independent layout fields survive reversed delivery, queued = ' + queued, async () => {
+    const store = freshSettings();
+    const notify = () => {
+      store.applyLayout({ meter: { scale: 1.1 }, status: { y: 0.6 } }, 5);
+      store.applyLayout({ meter: { dock: dockModes.right, dockY: 0.4, scale: 1.3 } }, 4);
+      store.applyLayout({ status: { y: 0.1 }, curve: { x: 0.7 } }, 3);
+      store.applyLayout({ meter: { dock: dockModes.left, x: 0.4 } }, 1);
+    };
+    onSave = (args) => {
+      if (queued) notify();
+      return receipt(args, 2);
+    };
+    expect(await store.save()).toBe(true);
+    if (!queued) notify();
+    for (const widgets of [store.saved.overlay.widgets, store.draft.overlay.widgets]) {
+      expect(widgets.meter.dock).toBe(dockModes.right);
+      expect(widgets.meter.dockY).toBe(0.4);
+      expect(widgets.meter.scale).toBe(1.1);
+      expect(widgets.meter.x).toBe(overlayDefaults.widgets.meter.x);
+      expect(widgets.status.y).toBe(0.6);
+      expect(widgets.curve.x).toBe(0.7);
+    }
+    expect(store.dirty).toBe(false);
+    store.draft.overlay.widgets.meter.dockY = 0.85;
+    store.applyLayout({ meter: { scale: 1.2 } }, 7);
+    store.applyLayout({ meter: { dockY: 0.5 } }, 6);
+    expect(store.saved.overlay.widgets.meter.dockY).toBe(0.5);
+    expect(store.draft.overlay.widgets.meter.dockY).toBe(0.85);
+    expect(store.dirty).toBe(true);
+  });
+}
+
+test('a skipped layout notice cannot dismiss a newer save failure', () => {
+  const store = freshSettings();
+  store.applyLayout({ meter: { scale: 1.2 } }, 2);
+  store.layoutError(new Error('failed to save 1.3'), { meter: { scale: 1.3 } }, 3);
+  for (const [layout, sequence] of [
+    [{ meter: { scale: 1.1 } }, 1],
+    [{ meter: { scale: 1.2 } }, 2],
+    [{ meter: {} }, 3],
+  ]) {
+    store.applyLayout(layout, sequence);
+    expect(store.error).toBe('failed to save 1.3');
+    expect(store.saved.overlay.widgets.meter.scale).toBe(1.2);
+    expect(store.draft.overlay.widgets.meter.scale).toBe(1.2);
+  }
+  store.applyLayout({ meter: { scale: 1.3 } }, 4);
+  expect(store.error).toBeNull();
+  expect(store.saved.overlay.widgets.meter.scale).toBe(1.3);
+  expect(store.dirty).toBe(false);
+});
+
+test('docking and form saves never acknowledge a failed scale change', async () => {
+  const store = freshSettings();
+  store.applyLayout({ meter: { scale: 1.2 } }, 1);
+  const failed = { meter: { scale: 1.3 } };
+  store.layoutError(new Error('scale failure'), failed, 2);
+  store.applyLayout({ meter: { dock: dockModes.right, dockY: 0.4 } }, 3);
+  expect(store.saved.overlay.widgets.meter.dock).toBe(dockModes.right);
+  expect(store.error).toBe('scale failure');
+  store.applyLayout({ status: { scale: 1.1 } }, 4);
+  onSave = (args) => ({ ...receipt(args, 5), layout: {} });
+  const document = globalThis.document;
+  try {
+    globalThis.document ??= { documentElement: {} };
+    expect(await store.setLanguage('en')).toBe(true);
+  } finally {
+    if (!document) delete globalThis.document;
+  }
+  expect(store.error).toBe('scale failure');
+  expect(store.saved.overlay.widgets.meter.scale).toBe(1.2);
+  expect(store.draft.overlay.widgets.meter.scale).toBe(1.2);
+  store.applyLayout(failed, 6);
+  expect(store.error).toBeNull();
+  store.layoutError(new Error('late error'), failed, 2);
+  expect(store.error).toBeNull();
+  expect(store.draft.overlay.widgets.meter.scale).toBe(1.3);
+});
+
+test('independent layout failures clear only after each affected field is reconciled', async () => {
+  const store = freshSettings();
+  store.layoutError(new Error('meter failure'), { meter: { scale: 1.3, dock: 1 } }, 2);
+  store.layoutError(new Error('status failure'), { status: { x: 0.2 } }, 3);
+  store.applyLayout({ meter: { dock: 1 } }, 4);
+  expect(store.error).toBe('status failure');
+  store.applyLayout({ status: { x: 0.2 } }, 5);
+  expect(store.error).toBe('meter failure');
+  store.draft.overlay.widgets.meter.scale = 1.4;
+  onSave = (args) => ({ ...receipt(args, 6), layout: { meter: { scale: 1.4 } } });
+  await store.save();
+  expect(store.error).toBeNull();
+});
+
+test('only a later acknowledgement of the same widget field clears its warning', () => {
+  const fields = positionedIds.flatMap((id) =>
+    layoutKeys.map((key) => ({ [id]: { [key]: key === 'dock' ? 2 : 0.6 } })),
+  );
+  for (const failed of fields) {
+    for (const unrelated of fields) {
+      if (unrelated === failed) continue;
+      for (const delayed of [false, true]) {
+        const store = freshSettings();
+        const fail = () => store.layoutError(new Error('save failed'), failed, 2);
+        if (!delayed) fail();
+        store.applyLayout(unrelated, 3);
+        if (delayed) fail();
+        store.applyLayout(failed, 1);
+        expect(store.error).toBe('save failed');
+        store.applyLayout(failed, 4);
+        expect(store.error).toBeNull();
+      }
+    }
+  }
+});
+
+test('a delayed startup receipt only retires errors from the previous overlay', () => {
+  const store = freshSettings();
+  const scale = { meter: { scale: 1.2 } };
+  store.layoutError(new Error('previous'), scale, 2);
+  store.layoutError(new Error('current'), { status: { x: 0.3 } }, 4);
+  store.layoutStarted(3);
+  expect(store.error).toBe('current');
+  store.applyLayout({ status: { x: 0.5 } }, 5);
+  store.layoutError(new Error('late'), scale, 2);
+  expect(store.error).toBeNull();
+});
+
+test('a refused stale undo leaves the new drag intact when its notification arrives', async () => {
+  const store = freshSettings(customized);
+  onSave = (args) => receipt(args, 2);
+  const undo = await store.restoreOverlayDefaults();
+  onSave = (args) => {
+    expect(args.undo).toBe(2);
+    throw { kind: 'overlayChanged' };
+  };
+  expect(await undo()).toBe(false);
+  expect(store.canUndoOverlay).toBe(false);
+  store.applyLayout({ meter: { dock: 2, dockY: 0.4 } }, 3);
+  expect(store.saved.overlay.widgets.meter.dock).toBe(2);
+  expect(store.dirty).toBe(false);
+  expect(store.error).toBe(i18n.global.t('errors.overlayChanged'));
+});
+
+test('undo uses the pre-reset disk position while retaining an unrelated draft scale', async () => {
+  const store = freshSettings(customized);
+  store.draft.overlay.widgets.meter.scale = 1;
+  onSave = (args) =>
+    !args.undo
+      ? receipt(args, 2)
+      : receipt(args, 3, {
+          widgets: { meter: { dock: 2, dockY: 0.4, scale: 1.8 } },
+        });
+  const undo = await store.restoreOverlayDefaults();
+  expect(await undo()).toBe(true);
+  expect(store.draft.overlay.widgets.meter.dock).toBe(2);
+  expect(store.draft.overlay.widgets.meter.scale).toBe(1);
+  expect(store.saved.overlay.widgets.meter.scale).toBe(1.8);
+  expect(store.dirty).toBe(true);
+});
+
+test('a failed restore leaves the saved settings and draft unchanged', async () => {
+  const store = freshSettings(customized);
+  store.draft.overlay.keepSeconds = 60;
+  onSave = () => Promise.reject({ kind: 'writeSettings', path: 'test', detail: 'failed' });
+  expect(await store.restorePositions()).toBe(false);
+  expect(await store.restoreOverlayDefaults()).toBeUndefined();
+  expect(store.error).toContain('failed');
+  expect(store.saved.overlay).toEqual(fillOverlay(customized));
+  expect(store.draft.overlay.keepSeconds).toBe(60);
+});
 
 test('a timed setting survives both toggles across the supported range', () => {
   const config = ref();
