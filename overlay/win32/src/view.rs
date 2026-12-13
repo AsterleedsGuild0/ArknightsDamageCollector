@@ -385,6 +385,8 @@ fn list(
     max_width: Option<i32>,
     measure: &mut impl Measure,
 ) -> Picture {
+    let healing_value = Rgba::or(&value.color, HEALING_TEXT);
+    let healing_header = Rgba::or(&title.color, HEALING_TEXT);
     let colors = [title, name, value].map(|style| Rgba::or(&style.color, TEXT));
     let [title, name, value] = [title, name, value].map(|style| Font::of(style, scale));
     let header = Font {
@@ -550,7 +552,7 @@ fn list(
             let y = pad + title_height + index as i32 * summary_font.line();
             let font = summary_font.fitted(line, inner, measure);
             let color = if hps_only {
-                HEALING_TEXT
+                healing_value
             } else {
                 with_alpha(colors[2], 210)
             };
@@ -600,7 +602,7 @@ fn list(
             if !totals.is_empty() {
                 let x = if dense { right - total_width } else { left };
                 let font = summary_font.fitted(&total, right - x, measure);
-                let color = if hps_only { HEALING_TEXT } else { colors[2] };
+                let color = if hps_only { healing_value } else { colors[2] };
                 picture.text(
                     rect(x, y, right, y + summary_font.line()),
                     total,
@@ -624,7 +626,11 @@ fn list(
                 } else {
                     (right - cell, Align::Right)
                 };
-                let color = if col.healing { HEALING_TEXT } else { colors[2] };
+                let color = if col.healing {
+                    healing_value
+                } else {
+                    colors[2]
+                };
                 picture.text(
                     rect(x, y, x + cell, y + summary_font.line()),
                     label,
@@ -650,7 +656,7 @@ fn list(
     );
     if let Some(summary) = summary {
         let summary_color = if hps_only {
-            HEALING_TEXT
+            healing_value
         } else {
             with_alpha(colors[2], 210)
         };
@@ -673,7 +679,7 @@ fn list(
         let top = pad + title_height;
         for (column, &(left, right)) in columns.iter().zip(&column_x) {
             let header_color = if column.healing {
-                with_alpha(HEALING_TEXT, 220)
+                with_alpha(healing_header, 220)
             } else {
                 colors[0]
             };
@@ -703,7 +709,7 @@ fn list(
             let cell_color = if is_muted_cell(cell) {
                 muted_value
             } else if column.healing {
-                HEALING_TEXT
+                healing_value
             } else {
                 colors[2]
             };
@@ -1608,6 +1614,36 @@ mod tests {
         assert_eq!(grouped(999.5), "1,000");
         assert_eq!(grouped(1_234_567.0), "1,234,567");
         assert_eq!(grouped(-5.0), "0");
+    }
+
+    #[test]
+    fn compact_healing_summary_totals_and_rates_follow_the_value_color() {
+        let board = Board::sample();
+        let mut cfg = Config::default().widgets.meter;
+        cfg.common.background = "#6EE7B7".into();
+        cfg.columns = Columns {
+            damage: false,
+            dps: false,
+            hps: true,
+            share: false,
+        };
+        let total = grouped(board.total_healing());
+        let healer = grouped(
+            board
+                .rows()
+                .iter()
+                .map(|row| row.healing)
+                .fold(0.0, f64::max),
+        );
+        for (color, expected) in [("#000000", Rgba::rgb(0, 0, 0)), ("", HEALING_TEXT)] {
+            cfg.value.color = color.into();
+            let picture = fitted_meter(&board, &cfg, 1.0, Some(96), &mut Fixed);
+            for label in [total.as_str(), healer.as_str(), "HPS "] {
+                assert!(picture.ops.iter().any(|op| {
+                    matches!(op, Op::Text { text, color, .. } if text.starts_with(label) && *color == expected)
+                }), "{label} should use {expected:?}");
+            }
+        }
     }
 
     #[test]
