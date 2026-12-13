@@ -1090,7 +1090,7 @@ const errorMessages = computed(() => {
         </v-chip>
 
         <v-chip
-          v-if="!viewingHistory && viewSnapshot.phase === 'live'"
+          v-if="!live.isMacos && !viewingHistory && viewSnapshot.phase === 'live'"
           size="small"
           variant="tonal"
           :color="viewSnapshot.board ? 'teal' : undefined"
