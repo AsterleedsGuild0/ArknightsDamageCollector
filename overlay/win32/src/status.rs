@@ -11,6 +11,43 @@ use std::{
     time::Instant,
 };
 
+// Pausing freezes observations, but process and connection diagnostics stay live.
+pub fn live_phase(
+    board: &Board,
+    has_game: bool,
+    paused: bool,
+    raw: Option<&str>,
+    problem: Option<String>,
+) -> (&'static str, Option<String>) {
+    let phase = match raw {
+        _ if paused => "paused",
+        _ if problem.is_some() => "delayed",
+        Some("Client or data layout unsupported; waiting for a different process.") => "error",
+        Some("Waiting for the authorized read-only worker.") => "starting",
+        Some("Waiting for the official Windows client." | crate::capture::MULTIPLE_GAMES) => {
+            "waitingGame"
+        }
+        _ => board.live_phase(has_game),
+    };
+    let detail = problem.or_else(|| {
+        raw.filter(|line| *line != "Waiting for the official Windows client.")
+            .map(|line| text::collector_line(line).to_owned())
+    });
+    (phase, detail)
+}
+
+/// Diagnostics stay current while their qualifier follows the visible totals.
+pub fn display_notice(
+    visible: &Board,
+    paused: bool,
+    problem: Option<&str>,
+    notice: Option<&str>,
+) -> Option<String> {
+    let line = problem
+        .or_else(|| paused.then(|| notice.map(text::collector_line).unwrap_or(text::paused())))?;
+    Some(text::qualify(line, visible.estimated()).into_owned())
+}
+
 enum Line {
     State(Event),
     Other(String),
@@ -107,24 +144,33 @@ impl Output {
         }
     }
 
+    // A file row from a newer worker supersedes the old worker's disconnect notice.
+    pub fn notice(&self, board: &Board) -> Option<&str> {
+        let Some(Line::Other(line)) = self.latest.as_ref() else {
+            return None;
+        };
+        if text::disconnected_notice(line).is_some()
+            && board
+                .latest_event()
+                .is_some_and(|e| self.stream.is_none_or(|old| e.stream_id > old))
+        {
+            return None;
+        }
+        Some(line)
+    }
+
     /// Translate at draw time so changing language doesn't require another collector message.
     pub fn message(&self, board: &Board) -> Cow<'_, str> {
-        let current = board.latest_event();
-        let event = match self.latest.as_ref() {
-            // A new stream can already be in the file when the previous one's last notice
-            // reaches the pipe. An unrelated diagnostic, on the other hand, is never silenced.
-            Some(Line::Other(line))
-                if text::disconnected_notice(line).is_some()
-                    && current.is_some_and(|e| self.stream.is_none_or(|old| e.stream_id > old)) =>
-            {
-                current
-            }
-            Some(Line::Other(line)) => {
-                return text::qualify(text::collector_line(line), board.estimated());
-            }
-            Some(Line::State(event)) => current.or(Some(*event)),
-            None => current,
-        };
+        if let Some(line) = self.notice(board) {
+            return text::qualify(text::collector_line(line), board.estimated());
+        }
+        if board.live_phase(true) == "delayed" {
+            return text::qualify(text::delayed(), board.estimated());
+        }
+        let event = board.latest_event().or(match self.latest.as_ref() {
+            Some(Line::State(event)) => Some(*event),
+            _ => None,
+        });
         match event {
             Some(event) => text::qualify(text::phase(event), event.estimated || board.estimated()),
             None => text::starting_collector().into(),
@@ -139,6 +185,58 @@ mod tests {
         capture::fixture::{event, observe},
         protocol::Phase,
     };
+
+    #[test]
+    fn pausing_preserves_current_diagnostics_without_resuming_the_display() {
+        let board = Board::new(None);
+        for line in [
+            crate::capture::MULTIPLE_GAMES,
+            "Client or data layout unsupported; waiting for a different process.",
+            "Waiting for the authorized read-only worker.",
+        ] {
+            let (phase, detail) = live_phase(&board, true, true, Some(line), None);
+            assert_eq!(phase, "paused");
+            assert_eq!(detail.as_deref(), Some(text::collector_line(line)));
+        }
+        assert_eq!(live_phase(&board, true, true, None, None), ("paused", None));
+    }
+
+    #[test]
+    fn capture_read_failures_hide_live_data_but_do_not_disable_resume() {
+        let mut board = Board::new(None);
+        let now = Instant::now();
+        observe(&mut board, event(1, 1, Phase::Capturing), 1.0, 100.0, now);
+        for (paused, expected) in [(false, "delayed"), (true, "paused")] {
+            let problem = Some("read failed".to_owned());
+            assert_eq!(
+                live_phase(&board, true, paused, None, problem.clone()),
+                (expected, problem)
+            );
+        }
+    }
+
+    #[test]
+    fn status_notices_follow_the_visible_boards_quality() {
+        let mut board = Board::new(None);
+        let now = Instant::now();
+        observe(&mut board, event(1, 1, Phase::Capturing), 1.0, 50.0, now);
+        let frozen = board.freeze();
+        let mut next = event(2, 2, Phase::Capturing);
+        next.estimated = true;
+        observe(&mut board, next, 1.0, 200.0, now);
+        assert_eq!(
+            display_notice(&board, false, Some("read failed"), None).unwrap(),
+            text::qualify("read failed", true)
+        );
+        assert_eq!(
+            display_notice(&frozen, true, None, Some("new warning")).as_deref(),
+            Some("new warning")
+        );
+        assert_eq!(
+            display_notice(&board.freeze(), true, None, None).unwrap(),
+            text::qualify(text::paused(), true)
+        );
+    }
 
     fn wire(event: Event) -> String {
         format!(

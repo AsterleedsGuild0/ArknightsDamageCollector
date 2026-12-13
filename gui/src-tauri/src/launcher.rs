@@ -2,19 +2,14 @@
 //! the overlay runs directly; elsewhere it joins the running game's Wine/Proton session.
 use crate::{
     error::Error,
-    settings::{LayoutReport, OverlayConfig, Settings},
+    live::{self, Feed, Input},
+    settings::{LayoutReport, Settings},
 };
 use std::{
-    io::{self, BufRead, BufReader, BufWriter, Write},
+    io,
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex, PoisonError},
-    thread,
-    time::{Duration, Instant},
+    process::{Child, Command, ExitStatus, Stdio},
 };
-
-/// How long Stop waits for the overlay's last `layout` line once the overlay is gone.
-const LAYOUT_DRAIN: Duration = Duration::from_secs(2);
 
 const COLLECTOR_EXE: &str = "arknights-damage-collector.exe";
 
@@ -38,8 +33,7 @@ pub struct Overlay {
     child: Child,
     /// Last edit command accepted by this process's pipe; never carried into the next run.
     pub editing: bool,
-    layout_reader: thread::JoinHandle<()>,
-    last_line: Arc<Mutex<Option<String>>>,
+    readers: live::Readers,
     /// Which of this GUI's overlays this is.
     id: u64,
     /// Where the overlay looks for the collector it runs: next to itself.
@@ -48,38 +42,12 @@ pub struct Overlay {
     /// `wine`, with the overlay's Windows path as the first argument.
     program: String,
     args: Vec<String>,
+    feed: Feed,
+    generation: u64,
     /// Kill-on-close job holding the overlay and the collector it starts. Stop ends the job; if
     /// this program dies first, Windows ends it when the handle closes.
     #[cfg(windows)]
     job: std::os::windows::io::OwnedHandle,
-}
-
-/// Held under the session's lifecycle lock, separately from the child polled for status.
-pub struct Input(BufWriter<ChildStdin>);
-
-impl Input {
-    pub fn language(&mut self, code: &str) -> io::Result<()> {
-        writeln!(self.0, "lang {code}")?;
-        self.0.flush()
-    }
-
-    pub fn update(&mut self, revision: u64, config: &OverlayConfig) -> io::Result<()> {
-        #[derive(serde::Serialize)]
-        struct Update<'a> {
-            revision: u64,
-            config: &'a OverlayConfig,
-        }
-        self.0.write_all(b"update ")?;
-        serde_json::to_writer(&mut self.0, &Update { revision, config })?;
-        self.0.write_all(b"\n")?;
-        self.0.flush()
-    }
-
-    pub fn edit(&mut self, on: bool) -> io::Result<()> {
-        self.0
-            .write_all(if on { b"edit on\n" } else { b"edit off\n" })?;
-        self.0.flush()
-    }
 }
 
 impl Overlay {
@@ -90,6 +58,7 @@ impl Overlay {
         overlay: &Path,
         settings: &Settings,
         operators: Option<&Path>,
+        feed: &Feed,
         on_layout: impl Fn(LayoutReport) + Send + 'static,
     ) -> Result<(Self, Input), Error> {
         let mut command = command(overlay, settings, operators)?;
@@ -115,41 +84,20 @@ impl Overlay {
             end(&|gui| gui == me || !proton::is_running(gui), None)?;
             command.spawn().map_err(Error::start)?
         };
-        let last_line = Arc::new(Mutex::new(None));
-        if let Some(stderr) = child.stderr.take() {
-            // The overlay writes why it exits to stderr; keep the latest line until the pipe closes.
-            let last_line = Arc::clone(&last_line);
-            thread::spawn(move || {
-                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                    let line = line.trim();
-                    if !line.is_empty() {
-                        *last_line.lock().unwrap_or_else(PoisonError::into_inner) =
-                            Some(line.to_owned());
-                    }
-                }
-            });
-        }
-        let input = Input(BufWriter::new(child.stdin.take().expect("stdin is piped")));
-        let stdout = child.stdout.take().expect("stdout is piped");
-        let layout_reader = thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if let Some(json) = line.strip_prefix("layout ")
-                    && let Ok(layout) = serde_json::from_str(json)
-                {
-                    on_layout(layout);
-                }
-            }
-        });
+        let generation = feed.begin(id);
+        let readers = live::Readers::start(&mut child, feed.clone(), generation, on_layout);
+        let input = Input::take(&mut child);
         Ok((
             Self {
                 child,
                 editing: false,
-                layout_reader,
-                last_line,
+                readers,
                 id,
                 collector: overlay.with_file_name(COLLECTOR_EXE),
                 program,
                 args,
+                feed: feed.clone(),
+                generation,
                 #[cfg(windows)]
                 job,
             },
@@ -157,17 +105,24 @@ impl Overlay {
         ))
     }
 
-    /// `Some` once the overlay has exited on its own.
-    pub fn exit_status(&mut self) -> io::Result<Option<ExitStatus>> {
-        self.child.try_wait()
+    pub fn is_running(&mut self) -> io::Result<bool> {
+        Ok(self.child.try_wait()?.is_none())
     }
 
-    /// The overlay's latest stderr line, which states why it exited.
+    pub fn exit_status(&mut self) -> io::Result<Option<ExitStatus>> {
+        let Some(status) = self.child.try_wait()? else {
+            return Ok(None);
+        };
+        if !self.readers.ready_to_report() {
+            return Ok(None);
+        }
+        self.feed
+            .exited(self.generation, status.success(), self.last_message());
+        Ok(Some(status))
+    }
+
     pub fn last_message(&self) -> Option<String> {
-        self.last_line
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.readers.last_message()
     }
 
     pub fn id(&self) -> u64 {
@@ -199,10 +154,8 @@ impl Overlay {
         self.child.wait().map_err(Error::stop)?;
         // Save the last move before another overlay can start with the saved layout. The pipe
         // closes once no process holds it; an inherited copy left open must not hold up Stop.
-        let deadline = Instant::now() + LAYOUT_DRAIN;
-        while !self.layout_reader.is_finished() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(20));
-        }
+        self.readers.drain();
+        self.feed.stop(self.generation, None);
         Ok(())
     }
 }
@@ -214,10 +167,12 @@ fn command(
     operators: Option<&Path>,
 ) -> Result<Command, Error> {
     let mut command = Command::new(overlay);
-    command.args(settings.overlay_args(
-        settings.output_dir().map(Into::into),
-        operators.map(Into::into),
-    ));
+    command
+        .args(settings.overlay_args(
+            settings.output_dir().map(Into::into),
+            operators.map(Into::into),
+        ))
+        .arg("--live");
     Ok(command)
 }
 
@@ -426,6 +381,7 @@ fn command(
     command
         .arg(proton::windows_path(overlay))
         .args(settings.overlay_args(output, operators))
+        .arg("--live")
         .env(proton::STARTER_VAR, std::process::id().to_string());
     Ok(command)
 }

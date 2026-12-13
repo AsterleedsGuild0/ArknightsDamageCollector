@@ -2,6 +2,8 @@
 
 English | [简体中文](README.zh-CN.md)
 
+The Apple Silicon [macOS real-time DPS/HPS app](macos/README.md) reuses an existing verified client, with the shared Tauri frontend and widget settings, automatic startup, and native damage, status and chart windows. Operator labels require verified local ownership, which the current Mac source cannot establish. It is not a fresh-user installer; final settlement capture and game performance remain limited.
+
 A standalone Windows x64 Rust console program. It reads only the cumulative damage and healing of each operator in the Garrison Protocol (卫戍协议) mode from the official Arknights PC client, and during battles the tiles your deployed operators stand on. It does not capture network traffic or produce per-hit logs. The first supported target is the battle layout of PC client `2.8.01`. Other game versions, and readings that fail validation, are not supported.
 
 **Read-only does not mean risk-free.** Reading the game process may violate the game's terms of service or trigger its protection mechanisms. The program does not modify or inject into the game, does not try to bypass protection, and never elevates the collector itself. The collector only prevents a second instance of itself; do not run other tools that read the same game process at the same time.
@@ -26,6 +28,10 @@ Exiting the main process disconnects the child's data channel.
 Records are saved to `%LOCALAPPDATA%\ArknightsDamageCollector\captures` by default. A file is created only after a valid frame with operator counters is received. Each record is flushed as soon as it is written, so readers can open a file that is still being written. If the last line is incomplete, wait for it or ignore it; never treat it as zero.
 
 ## GUI and overlay (experimental)
+
+On Windows and Linux/Proton the Live page subscribes on launch. Select Start to run the overlay. The GUI passes `--live` to receive damage, healing, DPS/HPS and placement updates. Pause display freezes the view while the collector keeps recording. Resume catches up to the latest observation. If reading fails or the collector goes silent for more than three seconds during live collection, the overlay keeps the totals, hides recent rates and labels, and shows a delay. Rates need a fresh baseline after recovery. The chart scales to the available samples. Its header shows the maximum time window. Use Stop on the Overlay page to stop recording. On macOS the app connects automatically and Pause collection stops the reader.
+
+A dual-axis chart can show DPS and HPS together. When only one axis has data the title follows its metric. A gap over five game seconds resets the recent-rate baseline. Retain the previous result for 1 to 3600 seconds or set 0 to keep it until the next battle.
 
 When you start the overlay on its own, its collector runs in the background with no terminal input or output, even if you launched the overlay from a terminal. Pass `--allow-uac` to the overlay if you want the collector to be able to ask for consent.
 
@@ -53,7 +59,7 @@ On Linux with Proton, run the Linux build of the GUI next to the Windows builds 
 
 `scripts/dist-linux.sh` builds that folder on Linux x86-64: into `dist/`, or into the folder it is given, such as `scripts/dist-linux.sh ~/adc-dist`. It builds the Linux GUI and cross-compiles the overlay and collector for Windows with llvm-mingw, which it downloads once (a pinned, checksummed release) unless `LLVM_MINGW` points to one. It adds `libunwind.dll`, which those two programs load, and a fresh `operators.json`. It needs rustup, Bun, curl and the Tauri WebKitGTK prerequisites. The folder only changes once everything is built, file by file, so a GUI started from it keeps running and other files there stay.
 
-## JSONL v3
+## JSONL v3 (Windows and Linux/Proton)
 
 Each line is a cumulative snapshot, not a damage event. Group by `capture_id`, `stream_id` and `round_marker`. A new client attachment gets a new stream ID. The marker is not the HUD round: ordinary combat and joint defense in one HUD round are separate, as are restarts, backward clocks and resets of the live counter table.
 
@@ -78,6 +84,17 @@ In ordinary combat the local completion flag can end your battle before other pl
 For a given round, take the total damage from the last snapshot; do not sum cumulative values across frames. If the counter table disappears during settlement, the end frame reuses the last valid counters of the same round and flags where they came from. If the game later provides a settlement correction, the correction is recorded. Missing data, insufficient permissions, and structure mismatches never produce zero values.
 
 The first version does not record the leaderboard or teammate damage. A future collector for Arch Linux may write the same format with its own implementation; it does not have to share the Windows reading code.
+
+## JSONL v1/v2 (macOS metrics)
+
+The macOS reader keeps its v1/v2 cumulative format. It does not report v3 poll sequences or player ownership. The live page, history and copied summaries show “Attribution unknown”. Recent DPS and HPS start a fresh window after a pause, a missed observation or a gap longer than three game seconds. Its optional board positions feed the live labels but are not persisted in macOS captures. Snapshots containing healing use `schema_version: 2`; legacy damage-only samples retain v1. Grouping, cumulative-counter and settlement rules are unchanged. Consumers must check the version; the existing v1-only replay viewer does not accept v2.
+
+| Field | Meaning |
+| --- | --- |
+| `schema_version` | `2` when healing counters are supplied |
+| `operators.<key>.healing` | Nonnegative cumulative client healing counter, separate from all damage totals; absent means unavailable, never zero |
+
+Average HPS divides healing by `game_seconds`; recent HPS uses observed counter differences within the last five game seconds. The counter's treatment of overhealing is not yet verified.
 
 ## Verification
 

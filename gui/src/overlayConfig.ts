@@ -39,6 +39,7 @@ export const overlayDefaults = {
       title: style(14, true, '#00E676'),
       axis: style(11, false, '#A0A6AC'),
       metric: 'dps' as (typeof curveMetrics)[number],
+      dualAxis: false,
       series: 'operators' as (typeof curveSeries)[number],
       windowSeconds: 60,
       width: 360,

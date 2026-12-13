@@ -125,10 +125,32 @@ pub fn damage() -> &'static str {
     text!("Damage", "伤害")
 }
 
+pub fn healing() -> &'static str {
+    text!("Healing", "治疗")
+}
+
+pub fn damage_healing() -> &'static str {
+    text!("Damage / Healing", "伤害 / 治疗")
+}
+
 pub fn damage_after(seconds: f64) -> String {
     text!(
         format!("Damage   {seconds:.0} s"),
         format!("伤害   {seconds:.0} 秒"),
+    )
+}
+
+pub fn healing_after(seconds: f64) -> String {
+    text!(
+        format!("Healing   {seconds:.0} s"),
+        format!("治疗   {seconds:.0} 秒"),
+    )
+}
+
+pub fn damage_healing_after(seconds: f64) -> String {
+    text!(
+        format!("Damage / Healing   {seconds:.0} s"),
+        format!("伤害 / 治疗   {seconds:.0} 秒"),
     )
 }
 
@@ -160,6 +182,30 @@ pub fn share() -> &'static str {
     text!("Share", "占比")
 }
 
+pub fn damage_share() -> &'static str {
+    text!("Dmg %", "伤占比")
+}
+
+pub fn healing_share() -> &'static str {
+    text!("Heal %", "疗占比")
+}
+
+pub fn dual_axis() -> &'static str {
+    text!("DPS / HPS", "DPS / HPS 双轴")
+}
+
+pub fn left_axis_short() -> &'static str {
+    text!("L", "左")
+}
+
+pub fn right_axis_short() -> &'static str {
+    text!("R", "右")
+}
+
+pub fn copies_badge(count: usize) -> String {
+    text!(format!("×{count} combined"), format!("×{count} 合并"))
+}
+
 /// The curve of all operators together.
 pub fn total() -> &'static str {
     text!("Total", "合计")
@@ -173,8 +219,13 @@ pub fn metric(metric: Metric) -> &'static str {
     }
 }
 
+pub fn delayed() -> &'static str {
+    text!("Waiting for fresh data", "正在等待新的采集数据")
+}
+
+/// The chart scales to the available samples. Its configured window is an upper bound.
 pub fn seconds(seconds: u32) -> String {
-    text!(format!("{seconds} s"), format!("{seconds} 秒"))
+    text!(format!("{seconds} s max"), format!("最多 {seconds} 秒"))
 }
 
 /// A widget's name, shown on it in edit mode; the GUI names it the same.
@@ -195,6 +246,13 @@ pub fn invalid_config(error: impl Display) -> String {
 
 pub fn starting_collector() -> &'static str {
     text!("Starting the collector.", "正在启动采集器。")
+}
+
+pub fn paused() -> &'static str {
+    text!(
+        "Display paused. Recording continues.",
+        "已暂停显示，仍在记录。"
+    )
 }
 
 pub fn phase(event: Event) -> &'static str {
@@ -467,6 +525,11 @@ mod tests {
         );
         assert_eq!(estimate_in(Lang::English), "Estimated");
         assert_eq!(estimate_in(Lang::SimplifiedChinese), "估算");
+    }
+
+    #[test]
+    fn chart_duration_is_a_limit_even_with_a_partial_window() {
+        assert!(matches!(seconds(60).as_str(), "60 s max" | "最多 60 秒"));
     }
 
     #[test]

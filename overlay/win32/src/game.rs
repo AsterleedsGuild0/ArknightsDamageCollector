@@ -18,13 +18,14 @@ use windows_sys::{
         UI::WindowsAndMessaging::{
             EnumWindows, GWL_EXSTYLE, GetClassNameW, GetClientRect, GetCursorPos,
             GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-            IsIconic, IsWindow, IsWindowVisible, WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+            IsIconic, IsWindow, IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow,
+            WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
         },
     },
     core::BOOL,
 };
 
-const GAME_EXE: &str = "Arknights.exe";
+use crate::clients::{self, GAME_EXE, Target};
 const GAME_CLASS: &str = "UnityWndClass";
 
 pub enum Lookup {
@@ -100,6 +101,26 @@ pub fn is_alive(hwnd: HWND) -> bool {
 pub fn is_foreground(hwnd: HWND) -> bool {
     // SAFETY: No arguments.
     unsafe { GetForegroundWindow() == hwnd }
+}
+
+/// Restores a minimized game window and brings it forward.
+pub fn show(hwnd: HWND) {
+    // A second process can exist before it has a visible Unity window or a
+    // collector notice. On ambiguity or a failed snapshot, leave both alone.
+    let Ok(Target::Game(only)) = clients::discover() else {
+        return;
+    };
+    let mut owner = 0;
+    // SAFETY: The PID out pointer is valid. Ignore a stale or reassigned window.
+    unsafe {
+        if GetWindowThreadProcessId(hwnd, &mut owner) == 0 || owner != only {
+            return;
+        }
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        SetForegroundWindow(hwnd);
+    }
 }
 
 /// Whether the window shows on the current desktop: visible and not cloaked, as a window on

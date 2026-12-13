@@ -189,6 +189,8 @@ pub struct Curve {
     pub title: TextStyle,
     pub axis: TextStyle,
     pub metric: Metric,
+    #[serde(default)]
+    pub dual_axis: bool,
     pub series: Series,
     /// Game seconds the plot spans.
     pub window_seconds: u32,
@@ -258,6 +260,7 @@ impl Default for Config {
                     title: TextStyle::new(14.0, true, ACCENT),
                     axis: TextStyle::new(11.0, false, DIM),
                     metric: Metric::Dps,
+                    dual_axis: false,
                     series: Series::Operators,
                     window_seconds: 60,
                     width: 360,
@@ -512,6 +515,15 @@ mod tests {
         assert!(Config::parse(r#"{"widgets":{"meter":{"x":"left"}}}"#).is_err());
         assert!(Config::parse(r#"{"widgets":{"curve":{"metric":"fps"}}}"#).is_err());
         assert!(Config::parse("[]").is_err());
+        let dual = Config::parse(r#"{"widgets":{"curve":{"dualAxis":true}}}"#).unwrap();
+        assert!(dual.widgets.curve.dual_axis);
+        assert!(
+            !Config::parse(r#"{"widgets":{"curve":{"metric":"hps"}}}"#)
+                .unwrap()
+                .widgets
+                .curve
+                .dual_axis
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@ use crate::{
 use std::{ffi::OsString, path::PathBuf};
 
 pub const USAGE: &str = "Usage: arknights-damage-overlay [--collector <exe>] [--output-dir <directory>] [--allow-uac]\n\
-    [--config <file>] [--lang <en|zh-CN>] [--operators <file>]\n\n\
+    [--config <file>] [--lang <en|zh-CN>] [--operators <file>] [--live]\n\n\
     Starts arknights-damage-collector (default: next to this program) and shows per-operator\n\
     damage in widgets over the game window. On Windows, use the tray icon to hide the widgets or\n\
     exit; the overlay also exits a few seconds after the game closes. Under Wine/Proton there is\n\
@@ -24,9 +24,11 @@ pub const USAGE: &str = "Usage: arknights-damage-overlay [--collector <exe>] [--
     --lang: language of the widgets, tray menu and messages (default: the Windows display\n\
     language if it is Simplified Chinese, else English).\n\
     --operators: operator names, a copy of MAA's battle_data.json. Without it, or if it cannot\n\
-    be read, operators.json next to this program; without that, operators show their codenames.\n\n\
+    be read, operators.json next to this program; without that, operators show their codenames.\n\
+    --live: emit `live <json>` snapshots on standard output for the GUI.\n\n\
     Standard input takes commands, one per line: `lang <en|zh-CN>` switches the language,\n\
-    `config <json>` replaces the configuration, and `edit on` or `edit off` switches edit mode,\n\
+    `config <json>` replaces the configuration, `pause` / `resume` pause or resume live reads,\n\
+    `show-game` brings the game window forward, and `edit on` or `edit off` switches edit mode,\n\
     in which every enabled widget shows, moves with the mouse and scales with the wheel. The\n\
     GUI uses `update {\"revision\":n,\"config\":{...}}` to preserve omitted placed coordinates.\n\
     Move and scale reports on standard output are `layout {\"revision\":n,\"layout\":{\"<widget>\":{...}}}`.";
@@ -42,6 +44,8 @@ pub struct Options {
     pub lang: Option<Lang>,
     /// `None` reads `operators.json` next to this program, if it exists.
     pub operators: Option<PathBuf>,
+    /// Emit `live <json>` presentation snapshots on stdout for the GUI.
+    pub live: bool,
 }
 
 /// Returns `Ok(None)` for `--help`.
@@ -53,6 +57,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
         config: None,
         lang: None,
         operators: None,
+        live: false,
     };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -64,6 +69,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
         match arg.to_str() {
             Some("--help" | "-h") => return Ok(None),
             Some("--allow-uac") => options.allow_uac = true,
+            Some("--live") => options.live = true,
             Some("--collector") => options.collector = Some(value()?.into()),
             Some("--output-dir") => options.output = Some(value()?.into()),
             Some("--config") => options.config = Some(value()?.into()),
@@ -89,12 +95,22 @@ pub enum Command {
     Config(Box<Config>),
     Update(Box<Update>),
     Edit(bool),
+    Pause,
+    Resume,
+    ShowGame,
 }
 
 /// The command a standard input line holds: `None` for lines that are not commands, an error for
 /// a configuration that does not parse.
 pub fn command(line: &str) -> Option<Result<Command, String>> {
-    let (name, argument) = line.trim().split_once(' ')?;
+    let trimmed = line.trim();
+    match trimmed {
+        "pause" => return Some(Ok(Command::Pause)),
+        "resume" => return Some(Ok(Command::Resume)),
+        "show-game" => return Some(Ok(Command::ShowGame)),
+        _ => {}
+    }
+    let (name, argument) = trimmed.split_once(' ')?;
     let argument = argument.trim();
     match name {
         "lang" => Lang::from_code(argument).map(|lang| Ok(Command::Lang(lang))),
@@ -128,6 +144,11 @@ mod tests {
         assert_eq!(command("edit on\r\n"), Some(Ok(Command::Edit(true))));
         assert_eq!(command("edit off"), Some(Ok(Command::Edit(false))));
         assert!(command("edit maybe").is_none());
+        assert_eq!(command("pause\n"), Some(Ok(Command::Pause)));
+        assert_eq!(command("resume\r\n"), Some(Ok(Command::Resume)));
+        assert_eq!(command("show-game"), Some(Ok(Command::ShowGame)));
+        let parsed = parse([OsString::from("--live")]).unwrap().unwrap();
+        assert!(parsed.live);
     }
 
     #[test]

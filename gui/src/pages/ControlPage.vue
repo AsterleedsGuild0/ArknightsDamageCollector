@@ -97,7 +97,7 @@ async function copyReport() {
     <v-card-actions>
       <v-btn
         :prepend-icon="mdiPlay"
-        variant="flat"
+        :variant="overlay.running ? 'tonal' : 'flat'"
         color="primary"
         :disabled="overlay.running"
         :loading="overlay.busy"
@@ -107,7 +107,8 @@ async function copyReport() {
       </v-btn>
       <v-btn
         :prepend-icon="mdiStop"
-        variant="tonal"
+        :variant="overlay.running ? 'flat' : 'tonal'"
+        :color="overlay.running ? 'error' : undefined"
         :disabled="!overlay.running || overlay.busy"
         @click="overlay.stop"
       >

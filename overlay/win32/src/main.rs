@@ -7,6 +7,9 @@
 
 mod camera;
 mod capture;
+#[cfg(any(windows, test))]
+#[path = "../../../src/clients.rs"]
+mod clients;
 mod config;
 mod names;
 mod options;

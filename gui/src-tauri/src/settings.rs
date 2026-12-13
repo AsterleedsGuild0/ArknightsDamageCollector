@@ -3,8 +3,9 @@
 use crate::error::Error;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+#[cfg(any(not(target_os = "macos"), test))]
+use std::ffi::OsString;
 use std::{
-    ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -143,6 +144,7 @@ impl Settings {
     /// the overlay process sees them, which differs from local paths under Wine. The collector
     /// always gets `--allow-uac`: it asks for UAC only when Windows denies the read handle to the
     /// verified client, and pressing Start is the user's opt-in to that one prompt.
+    #[cfg(any(not(target_os = "macos"), test))]
     pub fn overlay_args(
         &self,
         output_dir: Option<OsString>,

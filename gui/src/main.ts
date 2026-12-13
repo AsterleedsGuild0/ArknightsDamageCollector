@@ -7,6 +7,7 @@ import { i18n, loadSystemLanguages } from './i18n';
 import type { Layout } from './overlayConfig';
 import { vuetify } from './plugins/vuetify';
 import { useSettingsStore } from './stores/settings';
+import { useLiveStore } from './stores/live';
 
 const pinia = createPinia();
 const app = createApp(App).use(pinia).use(i18n).use(vuetify);
@@ -22,4 +23,5 @@ app.onUnmount(
   ),
 );
 await settings.load();
+await useLiveStore(pinia).load();
 app.mount('#app');

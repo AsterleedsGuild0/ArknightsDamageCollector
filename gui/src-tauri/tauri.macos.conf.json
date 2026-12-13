@@ -1,0 +1,14 @@
+{
+  "build": {
+    "beforeBuildCommand": "bash ../macos/prepare-tauri.sh"
+  },
+  "bundle": {
+    "targets": ["app"],
+    "resources": {
+      "../../macos/build/tauri/MacOSRuntime/": "MacOSRuntime/"
+    },
+    "macOS": {
+      "minimumSystemVersion": "13.0"
+    }
+  }
+}

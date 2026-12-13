@@ -3,14 +3,20 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod error;
+#[cfg(not(target_os = "macos"))]
 mod launcher;
+#[cfg(target_os = "macos")]
+#[path = "macos.rs"]
+mod launcher;
+mod live;
 mod locale;
 mod operators;
 mod settings;
 
 use error::Error;
-use launcher::{Input, Overlay};
-use serde::Serialize;
+use launcher::Overlay;
+use live::Input;
+use serde::{Deserialize, Serialize};
 use settings::{Language, LayoutOrder, LayoutReport, OverlayConfig, Settings};
 use std::{
     io,
@@ -32,6 +38,7 @@ struct Session {
     /// Serializes settings writes, layout revisions and GUI notifications. The layout reader
     /// never takes `lifecycle`, so Stop can drain it.
     settings: Mutex<LayoutOrder>,
+    live: live::Feed,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -39,6 +46,37 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Session {
+    // Called with lifecycle held, after dropping stdin and releasing the status mutex.
+    // A timed-out macOS bridge can still have a descendant holding a pipe open.
+    fn finish(&self, overlay: Overlay) -> Result<(), Error> {
+        #[cfg(target_os = "macos")]
+        {
+            let mut overlay = overlay;
+            if let Err(error) = overlay.stop() {
+                *lock(&self.overlay) = Some(overlay);
+                return Err(error);
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        overlay.stop()
+    }
+
+    fn initial_write_failed(&self, overlay: Overlay, error: io::Error) -> Result<(), Error> {
+        #[cfg(target_os = "macos")]
+        {
+            // The bridge may have exited before reading even one byte. Keep
+            // its exit report available to the same status poll as a later exit.
+            let mut overlay = overlay;
+            let result = overlay.finish_failed_start();
+            *lock(&self.overlay) = Some(overlay);
+            result?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        self.finish(overlay)?;
+        Err(Error::start(error))
+    }
+
     fn send(
         &self,
         lifecycle: &mut Option<Input>,
@@ -50,8 +88,7 @@ impl Session {
         let running = lock(&self.overlay)
             .as_mut()
             .expect("a command pipe belongs to an overlay")
-            .exit_status()?
-            .is_none();
+            .is_running()?;
         if running {
             send(input)?;
         }
@@ -179,7 +216,7 @@ async fn start_overlay(
     let previous = {
         let mut current = lock(&session.overlay);
         if let Some(overlay) = current.as_mut()
-            && overlay.exit_status().map_err(Error::start)?.is_none()
+            && overlay.is_running().map_err(Error::start)?
         {
             return Err(Error::AlreadyRunning);
         }
@@ -188,7 +225,7 @@ async fn start_overlay(
     lifecycle.take();
     // It has exited; end anything it left, such as a collector still holding its lock.
     if let Some(previous) = previous {
-        previous.stop()?;
+        session.finish(previous)?;
     }
     // The first usable name table; the GUI shows the damaged ones it passed over.
     let names = operators::current(&operators_path(&app)?, operators::bundled().as_deref())
@@ -204,23 +241,25 @@ async fn start_overlay(
         (settings, order.start())
     };
     settings.validate()?;
+    let on_layout = move |layout| {
+        if let Err(error) = record_layout(&app, &path, layout)
+            && let Err(notify) = app.emit("overlay-layout-error", &error)
+        {
+            eprintln!("Cannot report layout save failure {error:?}: {notify}");
+        }
+    };
     let (overlay, mut input) = Overlay::start(
         // The initial layout revision uniquely identifies this overlay for exit reports.
         revision,
         &launcher::overlay_path()?,
         &settings,
         names.as_deref(),
-        move |layout| {
-            if let Err(error) = record_layout(&app, &path, layout)
-                && let Err(notify) = app.emit("overlay-layout-error", &error)
-            {
-                eprintln!("Cannot report layout save failure {error:?}: {notify}");
-            }
-        },
+        &session.live,
+        on_layout,
     )?;
     if let Err(error) = input.update(revision, &settings.overlay) {
-        overlay.stop()?;
-        return Err(Error::start(error));
+        drop(input);
+        return session.initial_write_failed(overlay, error);
     }
     *lock(&session.overlay) = Some(overlay);
     *lifecycle = Some(input);
@@ -234,7 +273,7 @@ async fn stop_overlay(session: State<'_, Session>) -> Result<(), Error> {
     lifecycle.take();
     let overlay = lock(&session.overlay).take();
     match overlay {
-        Some(overlay) => overlay.stop(),
+        Some(overlay) => session.finish(overlay),
         None => Ok(()),
     }
 }
@@ -338,6 +377,56 @@ fn system_languages() -> Vec<String> {
     locale::preferred()
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimeCapabilities {
+    native_stats: bool,
+    auto_start: bool,
+    platform: &'static str,
+}
+
+#[tauri::command]
+fn runtime_capabilities() -> RuntimeCapabilities {
+    RuntimeCapabilities {
+        native_stats: true,
+        auto_start: cfg!(target_os = "macos"),
+        platform: std::env::consts::OS,
+    }
+}
+
+#[tauri::command]
+fn subscribe_live(session: State<'_, Session>, on_event: tauri::ipc::Channel<live::Snapshot>) {
+    session.live.subscribe(on_event);
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum LiveAction {
+    Pause,
+    Resume,
+    ShowGame,
+}
+
+#[tauri::command]
+async fn live_action(session: State<'_, Session>, action: LiveAction) -> Result<(), Error> {
+    let mut lifecycle = lock(&session.lifecycle);
+    let sent = session
+        .send(&mut lifecycle, |input| {
+            input.send(match action {
+                LiveAction::Pause => "pause",
+                LiveAction::Resume => "resume",
+                LiveAction::ShowGame => "show-game",
+            })
+        })
+        .map_err(|error| Error::LiveAction {
+            detail: error.to_string(),
+        })?;
+    if !sent {
+        return Err(Error::LiveStopped);
+    }
+    Ok(())
+}
+
 /// Brings the open window forward when the GUI is started again; the new start then exits.
 /// Wayland compositors may refuse it the focus, because the new start's activation token does
 /// not reach this process, so there the window also asks for attention.
@@ -370,6 +459,9 @@ fn main() {
             set_overlay_language,
             set_overlay_edit,
             system_languages,
+            runtime_capabilities,
+            subscribe_live,
+            live_action,
             operator_table,
             save_operators
         ])
@@ -379,6 +471,10 @@ fn main() {
             std::process::exit(1);
         });
     app.run(|app, event| {
+        #[cfg(target_os = "macos")]
+        if matches!(&event, RunEvent::WindowEvent { label, event: tauri::WindowEvent::CloseRequested { .. }, .. } if label == "main") {
+            app.exit(0);
+        }
         // The overlay belongs to this window; closing the app ends it and the collector, once a
         // start or stop in progress has finished.
         if let RunEvent::Exit = event {
@@ -387,7 +483,7 @@ fn main() {
             lifecycle.take();
             let overlay = lock(&session.overlay).take();
             if let Some(overlay) = overlay
-                && let Err(error) = overlay.stop()
+                && let Err(error) = session.finish(overlay)
             {
                 eprintln!("Cannot stop the overlay: {error:?}");
             }

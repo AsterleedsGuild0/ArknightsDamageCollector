@@ -1,25 +1,100 @@
 <script setup lang="ts">
-import { mdiChartBar, mdiCog, mdiMenu, mdiPlayCircleOutline, mdiTranslate } from '@mdi/js';
+import {
+  mdiChartBar,
+  mdiCog,
+  mdiMenu,
+  mdiPlayCircleOutline,
+  mdiPulse,
+  mdiThemeLightDark,
+  mdiTranslate,
+  mdiWeatherNight,
+  mdiWeatherSunny,
+} from '@mdi/js';
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { useTheme } from 'vuetify';
 import type { Language } from './api';
 import ControlPage from './pages/ControlPage.vue';
 import SettingsPage from './pages/SettingsPage.vue';
+import LivePage from './pages/LivePage.vue';
+import { useLiveStore } from './stores/live';
 import { useOperatorsStore } from './stores/operators';
 import { useOverlayStore } from './stores/overlay';
 import { useSettingsStore } from './stores/settings';
 
 const { t } = useI18n();
+const theme = useTheme();
+const live = useLiveStore();
+
+type ThemeMode = 'system' | 'light' | 'dark';
+const THEME_STORAGE_KEY = 'adc-theme';
+const themeModes: { value: ThemeMode; title: string; icon: string }[] = [
+  { value: 'system', title: 'live.themeSystem', icon: mdiThemeLightDark },
+  { value: 'light', title: 'live.themeLight', icon: mdiWeatherSunny },
+  { value: 'dark', title: 'live.themeDark', icon: mdiWeatherNight },
+];
+
+function readSavedTheme(): ThemeMode {
+  if (typeof window === 'undefined') return 'system';
+  try {
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
+  } catch {
+    // Ignore storage restrictions and follow system theme.
+  }
+  return 'system';
+}
+
+const themeMode = ref<ThemeMode>(readSavedTheme());
+if (themeMode.value !== 'system') {
+  void theme.change(themeMode.value);
+}
+
+const themeIcon = computed(() => {
+  if (themeMode.value === 'light') return mdiWeatherSunny;
+  if (themeMode.value === 'dark') return mdiWeatherNight;
+  return mdiThemeLightDark;
+});
+
+function changeTheme(mode: ThemeMode) {
+  themeMode.value = mode;
+  void theme.change(mode);
+  try {
+    window.localStorage.setItem(THEME_STORAGE_KEY, mode);
+  } catch {
+    // Ignore storage restrictions.
+  }
+}
 
 const pages = [
+  { id: 'live', title: 'pages.live', icon: mdiPulse, component: LivePage },
   { id: 'control', title: 'pages.control', icon: mdiPlayCircleOutline, component: ControlPage },
   { id: 'settings', title: 'pages.settings', icon: mdiCog, component: SettingsPage },
 ] as const;
 type PageId = (typeof pages)[number]['id'];
 
-const current = ref<PageId>('control');
-const rail = ref(false);
-const page = computed(() => pages.find((item) => item.id === current.value) ?? pages[0]);
+const visiblePages = computed(() => pages.filter((item) => item.id !== 'live' || live.nativeStats));
+const current = ref<PageId>(live.nativeStats ? 'live' : 'control');
+const narrowQuery = typeof window !== 'undefined' ? window.matchMedia('(max-width: 1040px)') : null;
+const rail = ref(narrowQuery ? narrowQuery.matches : false);
+const onNarrowChange = (event: MediaQueryListEvent) => {
+  rail.value = event.matches;
+};
+const page = computed(
+  () => pages.find((item) => item.id === current.value) ?? visiblePages.value[0],
+);
+const statusColor = computed(() => {
+  if (overlay.failed || live.snapshot.phase === 'error') return 'error';
+  if (!live.nativeStats) return overlay.running ? 'primary' : undefined;
+  if (live.snapshot.phase === 'live') return 'success';
+  if (['paused', 'delayed', 'stalled'].includes(live.snapshot.phase)) return 'warning';
+  return overlay.running ? 'primary' : undefined;
+});
+const statusText = computed(() => {
+  if (!live.nativeStats) return overlay.label;
+  if (!overlay.running && overlay.exit) return overlay.label;
+  return live.label;
+});
 
 const overlay = useOverlayStore();
 const settings = useSettingsStore();
@@ -39,14 +114,19 @@ async function changeLanguage(language: Language) {
 
 let timer: ReturnType<typeof setInterval> | undefined;
 onMounted(() => {
-  void overlay.refresh();
+  narrowQuery?.addEventListener('change', onNarrowChange);
+  if (live.nativeStats) void live.connect();
+  else void overlay.refresh();
   // The overlay can exit on its own (game closed, collector failure); keep the status current.
   timer = setInterval(() => void overlay.refresh(), 1000);
   void operators.load().then(() => {
     if (settings.saved?.autoUpdateOperators) void operators.update();
   });
 });
-onUnmounted(() => clearInterval(timer));
+onUnmounted(() => {
+  clearInterval(timer);
+  narrowQuery?.removeEventListener('change', onNarrowChange);
+});
 </script>
 
 <template>
@@ -62,7 +142,7 @@ onUnmounted(() => clearInterval(timer));
       <v-divider />
       <v-list nav>
         <v-list-item
-          v-for="item in pages"
+          v-for="item in visiblePages"
           :key="item.id"
           :prepend-icon="item.icon"
           :title="t(item.title)"
@@ -79,9 +159,25 @@ onUnmounted(() => clearInterval(timer));
       </template>
       <v-app-bar-title>{{ t(page.title) }}</v-app-bar-title>
       <template #append>
-        <v-chip :color="overlay.running ? 'primary' : undefined" class="mr-2">
-          {{ overlay.label }}
+        <v-chip :color="statusColor" :size="live.nativeStats ? 'small' : undefined" class="mr-2">
+          {{ statusText }}
         </v-chip>
+        <v-menu location="bottom end">
+          <template #activator="{ props }">
+            <v-btn v-bind="props" :icon="themeIcon" :title="t('live.theme')" class="mr-1" />
+          </template>
+          <v-list density="compact">
+            <v-list-item
+              v-for="item in themeModes"
+              :key="item.value"
+              :prepend-icon="item.icon"
+              :title="t(item.title)"
+              :active="themeMode === item.value"
+              color="primary"
+              @click="changeTheme(item.value)"
+            />
+          </v-list>
+        </v-menu>
         <v-menu location="bottom end">
           <template #activator="{ props }">
             <v-btn
@@ -107,7 +203,7 @@ onUnmounted(() => clearInterval(timer));
     </v-app-bar>
 
     <v-main>
-      <v-container max-width="880">
+      <v-container :max-width="live.nativeStats && current === 'live' ? 1120 : 880">
         <component :is="page.component" />
       </v-container>
     </v-main>

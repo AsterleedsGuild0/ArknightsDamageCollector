@@ -66,6 +66,10 @@ impl Collector {
         self.child.id()
     }
 
+    pub fn notice(&self, board: &Board) -> Option<&str> {
+        self.output.notice(board)
+    }
+
     pub fn status(&self, board: &Board) -> Cow<'_, str> {
         self.output.message(board)
     }

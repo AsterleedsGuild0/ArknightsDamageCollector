@@ -69,6 +69,13 @@ pub struct Skipped {
 
 /// The table shipped next to this program, which is also next to the overlay.
 pub fn bundled() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::launcher::overlay_path()
+            .ok()
+            .and_then(|bridge| bridge.parent().map(|dir| dir.join(FILE_NAME)))
+    }
+    #[cfg(not(target_os = "macos"))]
     std::env::current_exe()
         .ok()
         .map(|exe| exe.with_file_name(FILE_NAME))

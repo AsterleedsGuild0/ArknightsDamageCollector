@@ -134,6 +134,9 @@ pub fn main() {
     let mut app = App {
         commands: commands(),
         wine,
+        live: options.live,
+        paused: None,
+        live_output: capture::LiveOutput::default(),
         output,
         not_before,
         collector,
@@ -156,6 +159,7 @@ pub fn main() {
         next_lookup: now,
         quit: false,
     };
+    app.emit_live();
     app.run(controller);
 }
 
@@ -221,6 +225,10 @@ impl Drag {
 struct App {
     commands: Receiver<Command>,
     wine: bool,
+    live: bool,
+    /// The frozen display. The live board still consumes transitions and capture lines.
+    paused: Option<Board>,
+    live_output: capture::LiveOutput,
     output: PathBuf,
     not_before: u128,
     collector: Collector,
@@ -305,12 +313,15 @@ impl App {
                     .err()
                     .map(text::cannot_read_capture);
             }
+            self.board.check_freshness(now, self.problem.is_some());
             self.board.expire(now);
             self.rebuild = true;
+            self.emit_live();
         }
         if now >= self.next_lookup {
             self.next_lookup = now + LOOKUP;
             self.lookup(now);
+            self.emit_live();
         }
         self.follow_mouse();
         self.place();
@@ -349,8 +360,57 @@ impl App {
                     }
                 }
             }
+            Command::Pause => {
+                if self.paused.is_none() {
+                    self.paused = Some(self.board.freeze());
+                }
+            }
+            Command::Resume => {
+                self.paused = None;
+                // Consume pending lines before publishing the first resumed state.
+                self.next_poll = Instant::now();
+                self.rebuild = true;
+                return;
+            }
+            Command::ShowGame => {
+                // A second client may have started since we cached the widget target.
+                if self.collector.notice(&self.board) != Some(capture::MULTIPLE_GAMES)
+                    && let Lookup::One(hwnd) = game::find()
+                {
+                    game::show(hwnd);
+                }
+            }
         }
         self.rebuild = true;
+        self.emit_live();
+    }
+
+    fn live_phase(&self) -> (&'static str, Option<String>) {
+        let raw = self.collector.notice(&self.board);
+        crate::status::live_phase(
+            &self.board,
+            self.game.is_some(),
+            self.paused.is_some(),
+            raw,
+            self.problem.clone(),
+        )
+    }
+
+    fn emit_live(&mut self) {
+        if !self.live {
+            return;
+        }
+        let status = self.live_phase();
+        self.live_output.emit(
+            &mut self.board,
+            self.paused.as_ref(),
+            status,
+            |id| text::operator(id).to_owned(),
+            |line| {
+                let mut out = io::stdout().lock();
+                let _ = writeln!(out, "{line}").and_then(|()| out.flush());
+            },
+        );
     }
 
     /// Edit mode: a press starts a drag, the pointer moves the widget until release, and the
@@ -470,6 +530,8 @@ impl App {
     }
 
     fn place(&mut self) {
+        let (phase, _) = self.live_phase();
+        let board = self.paused.as_ref().unwrap_or(&self.board);
         let Some(game) = &mut self.game else {
             return;
         };
@@ -497,19 +559,33 @@ impl App {
         if self.rebuild || base != self.base {
             self.rebuild = false;
             self.base = base;
-            let status = self.problem.as_ref().map_or_else(
-                || self.collector.status(&self.board),
-                |problem| text::qualify(problem, self.board.estimated()),
-            );
+            let status = crate::status::display_notice(
+                board,
+                self.paused.is_some(),
+                self.problem.as_deref(),
+                self.collector.notice(&self.board),
+            )
+            .unwrap_or_else(|| self.collector.status(&self.board).into_owned());
+            let status_dot = Some(match phase {
+                _ if self.problem.is_some() => config::Rgba::rgb(255, 107, 107),
+                "live" => config::Rgba::rgb(46, 229, 157),
+                "error" => config::Rgba::rgb(255, 107, 107),
+                "paused" | "battlePaused" | "spectating" | "uncertain" | "stalled" | "delayed" => {
+                    config::Rgba::rgb(255, 183, 77)
+                }
+                "starting" | "syncing" => config::Rgba::rgb(79, 195, 247),
+                _ => config::Rgba::rgb(144, 164, 174),
+            });
             let scene = Scene {
                 config: &self.config,
-                board: if self.edit && self.board.is_empty() {
+                board: if self.edit && board.is_empty() {
                     &self.sample
                 } else {
-                    &self.board
+                    board
                 },
                 edit: self.edit,
                 status: &status,
+                status_dot,
             };
             for (id, window) in &mut game.widgets {
                 window.set(scene.picture(*id, base, &mut self.painter));
@@ -567,7 +643,7 @@ impl App {
         // was fitted to.
         let heads = &self.config.widgets.heads;
         let lift = f64::from(heads.offset_y * base * heads.scale);
-        let camera = self.board.placement().and_then(|placement| {
+        let camera = board.placement().and_then(|placement| {
             Camera::battle(
                 placement,
                 client.right - client.left,
@@ -637,6 +713,7 @@ struct Scene<'a> {
     board: &'a Board,
     edit: bool,
     status: &'a str,
+    status_dot: Option<config::Rgba>,
 }
 
 impl Scene<'_> {
@@ -652,7 +729,13 @@ impl Scene<'_> {
         let any = self.edit || !self.board.is_empty();
         let mut picture = match id {
             WidgetId::Meter => any.then(|| view::meter(self.board, &widgets.meter, scale, painter)),
-            WidgetId::Status => Some(view::status(self.status, &widgets.status, scale, painter)),
+            WidgetId::Status => Some(view::status(
+                self.status,
+                &widgets.status,
+                scale,
+                self.status_dot,
+                painter,
+            )),
             WidgetId::Curve => any.then(|| view::curve(self.board, &widgets.curve, scale, painter)),
         }?;
         picture.background = config::Rgba::or(&common.background, config::Rgba::rgb(16, 20, 24));
@@ -670,6 +753,10 @@ impl Scene<'_> {
         let Some(placement) = self.board.placement().filter(|_| cfg.enabled) else {
             return Vec::new();
         };
+        let mut copies_by_key: HashMap<&str, usize> = HashMap::new();
+        for unit in &placement.units {
+            *copies_by_key.entry(unit.key.as_str()).or_insert(0) += 1;
+        }
         let rows: HashMap<String, capture::Row> = self
             .board
             .rows()
@@ -681,7 +768,8 @@ impl Scene<'_> {
             .iter()
             .filter_map(|unit| {
                 let row = rows.get(&unit.key)?;
-                let mut picture = view::head(row, cfg, base * cfg.scale, painter)?;
+                let copies = copies_by_key.get(unit.key.as_str()).copied().unwrap_or(1);
+                let mut picture = view::head(row, cfg, base * cfg.scale, copies, painter)?;
                 picture.background =
                     config::Rgba::or(&cfg.background, config::Rgba::rgb(16, 20, 24));
                 picture.opacity = (cfg.opacity * 255.0).round() as u8;
