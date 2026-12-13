@@ -109,6 +109,26 @@ do {
     history.observe(snapshot, now: 9)
     try expect(history.points.count == 1 && history.points[0].seconds == 0.5, "A new round cannot join the previous curve")
 
+    let sameEnd = OverlayHistory()
+    var point = LivePresentation(phase: "live", round: 1, groupState: "active")
+    for time in [1.0, 2, 3] {
+        point.gameSeconds = time; point.total = time * 100; point.totalHealing = time * 50
+        point.recentDps = time == 1 ? nil : 100; point.recentHps = time == 1 ? nil : 50
+        point.rows = [row("char_guard", damage: time * 100, healing: time * 50, rate: point.recentDps)]
+        sameEnd.observe(point, now: time)
+    }
+    point.phase = "ended"; point.groupState = "ended"; point.recentDps = nil; point.recentHps = nil
+    point.rows = [row("char_guard", damage: 300, healing: 150, rate: nil)]
+    sameEnd.observe(point, now: 4); sameEnd.observe(point, now: 5)
+    try expect(sameEnd.points.map(\.recentDps) == [nil, 100, 100] &&
+               sameEnd.points.last?.rows.first?.recentHps == 50, "An unchanged end keeps the two measured chart points")
+    point.totalHealing = 155
+    point.rows = [row("char_guard", damage: 300, healing: 155, rate: nil)]
+    sameEnd.observe(point, now: 6)
+    try expect(sameEnd.points.last?.recentDps == 100 && sameEnd.points.last?.recentHps == nil &&
+               sameEnd.points.last?.rows.first?.recentDps == 100 && sameEnd.points.last?.rows.first?.recentHps == nil,
+               "A healing correction only invalidates the affected series")
+
     let corrected = OverlayHistory()
     var revised = LivePresentation(phase: "live", gameSeconds: 2, round: 1, groupState: "active",
                                    total: 600, recentDps: 500, totalHealing: 300, recentHps: 250)

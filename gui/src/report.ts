@@ -10,6 +10,16 @@ function code(text: string) {
   return longest === 0 ? `${fence}${text}${fence}` : `${fence} ${text} ${fence}`;
 }
 
+export function exitDiagnostic(exit: OverlayExit) {
+  // The live feed may already belong to another process when the user copies this exit.
+  const startupErrors: Record<number, string> = {
+    74: 'appLockAccess',
+    75: 'appBusy',
+    78: 'invalidDefaults',
+  };
+  return exit.os === 'macos' && exit.code != null ? startupErrors[exit.code] : undefined;
+}
+
 /**
  * What "Copy troubleshooting info" puts on the clipboard, in the current language: the facts of
  * the overlay's exit, with the program and each argument listed as data rather than as a command
@@ -19,13 +29,7 @@ function code(text: string) {
 export function reportText(exit: OverlayExit): string {
   const { t } = i18n.global;
   const mac = exit.os === 'macos';
-  // The live feed may already belong to another process when the user copies this exit.
-  const startupErrors: Record<number, string> = {
-    74: 'appLockAccess',
-    75: 'appBusy',
-    78: 'invalidDefaults',
-  };
-  const key = mac && exit.code != null ? startupErrors[exit.code] : undefined;
+  const key = exitDiagnostic(exit);
   const message = [key ? t('live.diagnostics.' + key) : null, exit.message]
     .filter(Boolean)
     .join(' ');

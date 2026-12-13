@@ -84,7 +84,7 @@ impl Overlay {
             end(&|gui| gui == me || !proton::is_running(gui), None)?;
             command.spawn().map_err(Error::start)?
         };
-        let generation = feed.begin();
+        let generation = feed.begin(id);
         let readers = live::Readers::start(&mut child, feed.clone(), generation, on_layout);
         let input = Input::take(&mut child);
         Ok((
@@ -116,9 +116,8 @@ impl Overlay {
         if !self.readers.ready_to_report() {
             return Ok(None);
         }
-        let failure =
-            (!status.success()).then(|| self.last_message().unwrap_or_else(|| status.to_string()));
-        self.feed.stop(self.generation, failure);
+        self.feed
+            .exited(self.generation, status.success(), self.last_message());
         Ok(Some(status))
     }
 

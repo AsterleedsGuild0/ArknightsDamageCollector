@@ -17,6 +17,9 @@ pub struct Snapshot {
     // Assigned by the GUI. A producer's first round may repeat a prior round ID.
     #[serde(skip_deserializing)]
     session_id: u64,
+    // The process reporting status may differ from the owner of the retained totals.
+    #[serde(skip_deserializing)]
+    overlay_id: u64,
     #[serde(default)]
     pub archive_only: bool,
     pub phase: String,
@@ -435,9 +438,10 @@ impl Feed {
         state.channel = Some(channel);
     }
 
-    pub fn begin(&self) -> u64 {
+    pub fn begin(&self, overlay_id: u64) -> u64 {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         state.generation += 1;
+        state.snapshot.overlay_id = overlay_id;
         state.transition("starting", None, None);
         state.generation
     }
@@ -450,6 +454,7 @@ impl Feed {
         // Revisions belong to the GUI session, so restarting the bridge cannot move them back.
         snapshot.revision = state.snapshot.revision;
         snapshot.session_id = generation;
+        snapshot.overlay_id = state.snapshot.overlay_id;
         if snapshot.archive_only {
             // Forward the archive amendment, but never cache it as the current
             // board for a new subscriber, a restart or an exit transition.
@@ -463,6 +468,14 @@ impl Feed {
         } else {
             state.snapshot = snapshot;
             state.notify();
+        }
+    }
+
+    pub fn exited(&self, generation: u64, success: bool, message: Option<String>) {
+        match (success, message) {
+            (true, _) => self.stop(generation, None),
+            (false, Some(detail)) => self.stop(generation, Some(detail)),
+            (false, None) => self.fail(generation, "silentExit", None),
         }
     }
 
@@ -495,9 +508,37 @@ mod tests {
     use std::io::BufReader;
 
     #[test]
+    fn retry_identifies_the_exiting_process_separately_from_retained_totals() {
+        let feed = Feed::default();
+        let first = feed.begin(11);
+        feed.publish(
+            first,
+            Snapshot {
+                phase: "live".into(),
+                total: Some(600.),
+                ..Default::default()
+            },
+        );
+        feed.exited(first, false, Some("first error".into()));
+        {
+            let state = feed.0.lock().unwrap();
+            assert_eq!(state.snapshot.overlay_id, 11);
+            assert_eq!(state.snapshot.detail.as_deref(), Some("first error"));
+        }
+        let second = feed.begin(21);
+        feed.exited(second, false, None);
+        let state = feed.0.lock().unwrap();
+        assert_eq!(state.snapshot.overlay_id, 21);
+        assert_eq!(state.snapshot.session_id, first);
+        assert_eq!(state.snapshot.total, Some(600.));
+        assert_eq!(state.snapshot.diagnostic.as_deref(), Some("silentExit"));
+        assert!(state.snapshot.detail.is_none());
+    }
+
+    #[test]
     fn archive_only_updates_never_become_the_current_snapshot() {
         let feed = Feed::default();
-        let generation = feed.begin();
+        let generation = feed.begin(1);
         feed.publish(
             generation,
             Snapshot {
@@ -552,7 +593,7 @@ mod tests {
             ("lastObserved", "lastObserved"),
         ] {
             let feed = Feed::default();
-            let id = feed.begin();
+            let id = feed.begin(1);
             feed.publish(
                 id,
                 Snapshot {
@@ -585,7 +626,7 @@ mod tests {
                 .spawn()
                 .unwrap();
             let feed = Feed::default();
-            let id = feed.begin();
+            let id = feed.begin(1);
             let mut readers = Readers::start(&mut child, feed.clone(), id, |_| {});
             child.wait().unwrap();
             assert!(readers.drain());
@@ -650,7 +691,7 @@ mod tests {
     #[test]
     fn restart_separates_producers_even_when_the_new_round_number_matches() {
         let feed = Feed::default();
-        let first = feed.begin();
+        let first = feed.begin(1);
         feed.publish(
             first,
             Snapshot {
@@ -664,7 +705,7 @@ mod tests {
         feed.stop(first, None);
         let stopped = feed.0.lock().unwrap().snapshot.clone();
         assert_eq!(stopped.total, Some(500.0));
-        let second = feed.begin();
+        let second = feed.begin(1);
         let starting = feed.0.lock().unwrap().snapshot.clone();
         assert_eq!(starting.phase, "starting");
         assert_eq!(starting.revision, stopped.revision + 1);
@@ -692,8 +733,8 @@ mod tests {
     #[test]
     fn stale_bridge_cannot_overwrite_a_restarted_session() {
         let feed = Feed::default();
-        let old = feed.begin();
-        let new = feed.begin();
+        let old = feed.begin(1);
+        let new = feed.begin(1);
         feed.publish(
             new,
             Snapshot {
@@ -771,9 +812,9 @@ mod tests {
         assert_eq!(legacy.rows[0].healing, None);
 
         let feed = Feed::default();
-        let generation = feed.begin();
+        let generation = feed.begin(1);
         feed.publish(generation, decoded.clone());
-        let restarted = feed.begin();
+        let restarted = feed.begin(1);
         {
             let state = feed.0.lock().unwrap();
             assert_eq!(state.snapshot.total_healing, Some(300.0));
@@ -804,12 +845,12 @@ mod tests {
 
         let feed = Feed::default();
         assert_eq!(feed.0.lock().unwrap().snapshot.revision, 0);
-        let generation = feed.begin();
+        let generation = feed.begin(1);
         assert_eq!(feed.0.lock().unwrap().snapshot.revision, 1);
         assert_eq!(feed.0.lock().unwrap().snapshot.phase, "starting");
         feed.stop(generation, Some("failed".into()));
         assert_eq!(feed.0.lock().unwrap().snapshot.revision, 2);
-        let _restarted = feed.begin();
+        let _restarted = feed.begin(1);
         let state = feed.0.lock().unwrap();
         assert_eq!(state.snapshot.revision, 3);
         assert_eq!(state.snapshot.phase, "starting");

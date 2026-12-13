@@ -161,6 +161,8 @@ export interface LiveSnapshot {
   /** Correct a retired group without displaying it again. */
   archiveOnly?: boolean;
   sessionId: number;
+  /** The process reporting status, independent of the retained battle. */
+  overlayId?: number;
   phase: LivePhase;
   detail: string | null;
   diagnostic?: string | null;

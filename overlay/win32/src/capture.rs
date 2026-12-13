@@ -693,12 +693,14 @@ impl Board {
     /// A successful read at EOF is not evidence of a live collector. Retain measured
     /// totals until the first fresh row starts a new rate window.
     pub fn check_freshness(&mut self, now: Instant, read_failed: bool) {
-        if self.latest.is_some_and(|(event, received)| {
-            event.phase == Phase::Capturing
-                && (read_failed || now.saturating_duration_since(received) > Duration::from_secs(3))
-        }) && !self.ended
-            && !self.is_empty()
-        {
+        let silent = !self.ended
+            && self.latest.is_some_and(|(event, received)| {
+                event.phase == Phase::Capturing
+                    && now.saturating_duration_since(received) > Duration::from_secs(3)
+            });
+        // A phase announcement may precede its row. An explicit read
+        // failure breaks continuity even while waiting for settlement.
+        if (read_failed || silent) && !self.is_empty() {
             self.delayed = true;
             self.placement = None;
         }
@@ -1722,6 +1724,24 @@ mod tests {
 
     fn snapshot(board: &Board) -> WireSnapshot {
         live_snapshot(board, board.live_phase(true), None, 1, str::to_owned)
+    }
+
+    #[test]
+    fn an_explicit_read_error_between_settling_and_its_row_breaks_rates() {
+        let now = Instant::now();
+        let mut board = Board::new(None);
+        observe(&mut board, live(1, 1), 1., 100., now);
+        observe(&mut board, live(2, 1), 2., 600., now);
+        let end = event(3, 1, Phase::Settling);
+        board.follow(end, now);
+        board.check_freshness(now, false);
+        assert_eq!(board.recent_dps(), Some(500.));
+        board.check_freshness(now, true);
+        assert!(board.recent_dps().is_none() && board.recent_hps().is_none());
+        assert!(board.placement().is_none());
+        observe(&mut board, end, 3., 700., now);
+        assert_eq!(snapshot(&board).total, Some(700.));
+        assert!(board.recent_dps().is_none() && board.recent_hps().is_none());
     }
 
     #[test]

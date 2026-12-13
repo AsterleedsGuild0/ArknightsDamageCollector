@@ -414,7 +414,8 @@ test('carried settlement retains real points, measured replacement rolls back al
     await live.load();
     await live.connect();
     const empty = { ...live.snapshot, sessionId: 3, phase: 'waitingBattle' };
-    const tick = (revision, gameSeconds, dps, groupState, archiveOnly = false) =>
+    const tick = (revision, gameSeconds, dps, groupState, archiveOnly = false) => {
+      const total = groupState === 'ended' ? 150 : gameSeconds === 2 ? 600 : 100;
       deliver({
         ...empty,
         revision,
@@ -425,9 +426,19 @@ test('carried settlement retains real points, measured replacement rolls back al
         phase: groupState === 'active' ? 'live' : 'waitingBattle',
         recentDps: dps,
         recentHps: dps === null ? null : dps / 4,
-        total: groupState === 'ended' ? 150 : gameSeconds === 2 ? 600 : 100,
-        rows: [{ id: 'a', recentDps: dps, recentHps: dps === null ? null : dps / 4 }],
+        total,
+        totalHealing: total / 4,
+        rows: [
+          {
+            id: 'a',
+            total,
+            healing: total / 4,
+            recentDps: dps,
+            recentHps: dps === null ? null : dps / 4,
+          },
+        ],
       });
+    };
     tick(1, 1, 10, 'active');
     tick(2, 2, 500, 'active');
     tick(3, 2, null, 'carriedForward');
@@ -587,6 +598,111 @@ test('settlement trims old chart points on the display and in archive-only updat
       expect(live.history[0].trend.map((p) => p.seconds)).toEqual(expected);
       expect(live.history[0].peakDps).toBe(500);
     }
+});
+
+test('last observations apply roster replacements without erasing unchanged operator rates', async () => {
+  for (const archiveOnly of [true, false])
+    for (const add of [true, false]) {
+      const { live, tick } = await liveReplay();
+      tick(1, 1, 100, null);
+      tick(1, 2, 600, 500);
+      const rows = [{ id: 'a', total: 600, healing: 150, recentDps: null, recentHps: null }];
+      if (add) rows.push({ id: 'b', total: 0, healing: 0, recentDps: null, recentHps: null });
+      tick(1, 2, 600, null, {
+        rows,
+        phase: 'waitingBattle',
+        groupState: 'lastObserved',
+        archiveOnly,
+      });
+      tick(2, 1, 1, null);
+      const record = live.history[0];
+      expect(record).toMatchObject({
+        peakDps: add ? null : 500,
+        peakHps: add ? null : 125,
+        operatorPeaks: { a: { dps: 500, hps: 125 } },
+      });
+      expect(record.trend.at(-1)).toMatchObject({
+        recentDps: add ? null : 500,
+        recentHps: add ? null : 125,
+        operators: { a: { dps: 500, hps: 125 } },
+      });
+    }
+});
+
+test('a correction rolls back only affected peaks and chart series, including repeated corrections', async () => {
+  for (const archiveOnly of [true, false])
+    for (const mode of ['damage', 'healing', 'types', 'both']) {
+      const { live, tick } = await liveReplay();
+      tick(1, 1, 100, null);
+      tick(1, 2, 600, 500, {
+        rows: [
+          {
+            ...live.snapshot.rows[0],
+            total: 600,
+            healing: 150,
+            physical: 600,
+            arts: 0,
+            recentDps: 500,
+            recentHps: 125,
+          },
+        ],
+      });
+      const end = (total, healing) =>
+        tick(1, 2, total, null, {
+          phase: 'ended',
+          groupState: 'ended',
+          archiveOnly,
+          totalHealing: healing,
+          rows: [
+            { id: 'a', total, healing, physical: 0, arts: total, recentDps: null, recentHps: null },
+          ],
+        });
+      const dps = ['damage', 'both'].includes(mode) ? null : 500;
+      const hps = ['healing', 'both'].includes(mode) ? null : 125;
+      if (mode === 'both') end(600, 155);
+      end(dps === null ? 650 : 600, hps === null ? 155 : 150);
+      tick(2, 1, 1, null);
+      const record = live.history[0];
+      expect([record.peakDps, record.peakHps]).toEqual([dps, hps]);
+      if (mode === 'both') {
+        expect(record.operatorPeaks).toEqual({});
+        expect(record.trend.map((p) => p.seconds)).toEqual([1]);
+      } else {
+        expect(record.operatorPeaks.a).toEqual({ dps, hps });
+        expect(record.trend.at(-1)).toMatchObject({
+          seconds: 2,
+          recentDps: dps,
+          recentHps: hps,
+          operators: { a: { dps, hps } },
+        });
+      }
+    }
+});
+
+test('correcting one operator preserves the second operator and the other team metric', async () => {
+  const { live, tick } = await liveReplay();
+  const b = { id: 'b', total: 200, healing: 50, recentDps: 150, recentHps: 40 };
+  tick(1, 1, 100, null, {
+    rows: [
+      { id: 'a', total: 50, healing: 15 },
+      { ...b, total: 50, healing: 10, recentDps: null, recentHps: null },
+    ],
+  });
+  tick(1, 2, 600, 500, {
+    rows: [{ id: 'a', total: 400, healing: 100, recentDps: 350, recentHps: 85 }, b],
+  });
+  tick(1, 2, 600, null, {
+    phase: 'ended',
+    groupState: 'ended',
+    totalHealing: 155,
+    rows: [
+      { id: 'a', total: 400, healing: 105, recentDps: null, recentHps: null },
+      { ...b, recentDps: null, recentHps: null },
+    ],
+  });
+  expect(live.operatorPeaks).toEqual({ a: { dps: 350, hps: null }, b: { dps: 150, hps: 40 } });
+  expect(live.trend.at(-1).operators).toEqual(live.operatorPeaks);
+  expect([live.peakDps, live.peakHps]).toEqual([500, null]);
 });
 
 test('a roster change at a paused tick rolls back the team peak independently of the chart', async () => {

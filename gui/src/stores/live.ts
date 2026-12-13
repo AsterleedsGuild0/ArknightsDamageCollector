@@ -26,35 +26,22 @@ interface TickCheckpoint {
   measured: Pick<LiveSnapshot, 'gameSeconds' | 'total' | 'totalHealing' | 'rows'>;
 }
 
-function sameCounters({ measured }: TickCheckpoint, next: LiveSnapshot) {
-  if (
-    measured.total !== next.total ||
-    measured.totalHealing !== next.totalHealing ||
-    measured.rows.length !== next.rows.length
-  )
-    return false;
-  const previous = new Map(measured.rows.map((row) => [row.id, row]));
-  return next.rows.every((row) => {
-    const old = previous.get(row.id);
-    return (
-      old &&
-      old.total === row.total &&
-      old.healing === row.healing &&
-      old.physical === row.physical &&
-      old.arts === row.arts &&
-      old.trueDamage === row.trueDamage &&
-      old.elemental === row.elemental
-    );
-  });
-}
-
-function superseded(checkpoint: TickCheckpoint | null | undefined, next: LiveSnapshot) {
-  return checkpoint &&
-    next.groupState === 'ended' &&
-    checkpoint.measured.gameSeconds === next.gameSeconds &&
-    !sameCounters(checkpoint, next)
-    ? checkpoint
-    : null;
+// Changes of damage type or label do not change a DPS or HPS baseline.
+function counterChanges({ measured }: TickCheckpoint, next: LiveSnapshot) {
+  const rows = new Map(next.rows.map((row) => [row.id, row]));
+  const rosterChanged = measured.rows.length !== rows.size;
+  let dps = rosterChanged || measured.total !== next.total;
+  let hps = rosterChanged || measured.totalHealing !== next.totalHealing;
+  const operators = new Map<string, { dps: boolean; hps: boolean }>();
+  for (const old of measured.rows) {
+    const row = rows.get(old.id);
+    const damage = !row || old.total !== row.total;
+    const healing = !row || old.healing !== row.healing;
+    if (damage || healing) operators.set(old.id, { dps: damage, hps: healing });
+    dps ||= damage;
+    hps ||= healing;
+  }
+  return dps || hps ? { dps, hps, operators } : null;
 }
 
 export interface LiveRoundRecord {
@@ -74,6 +61,65 @@ const MAX_HISTORY_ROUNDS = 19;
 // stopping or restarting. These messages contain no new counter observation.
 function statusOnly(value: LiveSnapshot) {
   return ['paused', 'stopped', 'starting', 'error'].includes(value.phase);
+}
+
+type Measurements = Pick<
+  LiveRoundRecord,
+  'trend' | 'peakDps' | 'peakHps' | 'operatorPeaks' | 'beforeTick'
+>;
+
+// An endpoint has no new rates of its own. Roll back only the series whose
+// measured counters were replaced, both on screen and in archive-only delivery.
+function correctedEndpoint(source: Measurements, next: LiveSnapshot) {
+  const checkpoint = source.beforeTick;
+  if (
+    !checkpoint ||
+    checkpoint.measured.gameSeconds !== next.gameSeconds ||
+    (next.groupState !== 'ended' && next.groupState !== 'lastObserved') ||
+    (statusOnly(next) && !next.archiveOnly)
+  )
+    return source;
+  const changed = counterChanges(checkpoint, next);
+  if (!changed) return source;
+
+  const operatorPeaks = { ...source.operatorPeaks };
+  const point = source.trend.at(-1);
+  const matching = point?.seconds === next.gameSeconds ? point : null;
+  const operators = { ...matching?.operators };
+  for (const [id, metrics] of changed.operators) {
+    const old = checkpoint.operators[id];
+    const peak = operatorPeaks[id];
+    const dps = (metrics.dps ? old : peak)?.dps ?? null;
+    const hps = (metrics.hps ? old : peak)?.hps ?? null;
+    if (dps === null && hps === null) delete operatorPeaks[id];
+    else operatorPeaks[id] = { dps, hps };
+    if (operators[id]) {
+      operators[id] = {
+        dps: metrics.dps ? null : operators[id].dps,
+        hps: metrics.hps ? null : operators[id].hps,
+      };
+    }
+  }
+  let trend = source.trend;
+  if (matching) {
+    const recentDps = changed.dps ? null : matching.recentDps;
+    const recentHps = changed.hps ? null : matching.recentHps;
+    trend = trend.slice(0, -1);
+    if (
+      recentDps !== null ||
+      recentHps !== null ||
+      Object.values(operators).some((row) => row.dps !== null || row.hps !== null)
+    ) {
+      trend.push({ ...matching, recentDps, recentHps, operators });
+    }
+  }
+  return {
+    trend,
+    operatorPeaks,
+    beforeTick: checkpoint,
+    peakDps: changed.dps ? checkpoint.dps : source.peakDps,
+    peakHps: changed.hps ? checkpoint.hps : source.peakHps,
+  };
 }
 
 function recentPoints(points: LiveTrendPoint[], value: LiveSnapshot) {
@@ -170,6 +216,16 @@ export const useLiveStore = defineStore('live', () => {
     if (changed) operatorPeaks.value = updated;
   }
 
+  function measurements(): Measurements {
+    return {
+      trend: trend.value,
+      peakDps: peakDps.value,
+      peakHps: peakHps.value,
+      operatorPeaks: operatorPeaks.value,
+      beforeTick,
+    };
+  }
+
   function recordTrend(prev: LiveSnapshot, next: LiveSnapshot) {
     const changedRound = next.sessionId !== prev.sessionId || next.round !== prev.round;
     const clockReset =
@@ -202,29 +258,26 @@ export const useLiveStore = defineStore('live', () => {
       history.value = history.value.filter((entry) => entry !== held);
       // The archive can include an earlier same-poll settlement that already
       // invalidated the peak on the visible board.
-      if (
-        held.snapshot.estimated === next.estimated &&
-        (prev.round === null || next.groupState === 'ended' || next.groupState === 'carriedForward')
-      ) {
+      const endpoint =
+        next.groupState === 'ended' ||
+        next.groupState === 'carriedForward' ||
+        next.groupState === 'lastObserved';
+      if (held.snapshot.estimated === next.estimated && (prev.round === null || endpoint)) {
         peakDps.value = held.peakDps;
         peakHps.value = held.peakHps;
         operatorPeaks.value = held.operatorPeaks;
         beforeTick = held.beforeTick;
-        if (next.groupState === 'ended' || next.groupState === 'carriedForward') {
+        if (endpoint) {
           trend.value = held.trend;
         }
       }
     }
-    const undo = superseded(beforeTick, next);
-    if (undo) {
-      if (trend.value.at(-1)?.seconds === next.gameSeconds) trend.value = trend.value.slice(0, -1);
-      peakDps.value = undo.dps;
-      peakHps.value = undo.hps;
-      operatorPeaks.value = undo.operators;
-      beforeTick = null;
-    }
     if (next.phase !== 'live' || next.rows.length === 0) {
-      if (trend.value.length) trend.value = recentPoints(trend.value, next);
+      const result = correctedEndpoint(measurements(), next);
+      peakDps.value = result.peakDps;
+      peakHps.value = result.peakHps;
+      operatorPeaks.value = result.operatorPeaks;
+      if (trend.value.length) trend.value = recentPoints(result.trend, next);
       return;
     }
     if (next.gameSeconds === null) {
@@ -253,7 +306,7 @@ export const useLiveStore = defineStore('live', () => {
       rows: next.rows,
     };
     if (beforeTick?.measured.gameSeconds === seconds) {
-      const unchanged = sameCounters(beforeTick, next);
+      const unchanged = !counterChanges(beforeTick, next);
       if (
         unchanged &&
         last?.seconds === seconds &&
@@ -313,15 +366,11 @@ export const useLiveStore = defineStore('live', () => {
     const source = fromDisplay
       ? {
           snapshot: value.archiveOnly ? current : value,
-          trend: trend.value,
-          peakDps: peakDps.value,
-          peakHps: peakHps.value,
-          operatorPeaks: operatorPeaks.value,
-          beforeTick,
+          ...measurements(),
         }
       : old;
-    const retained = source?.snapshot.estimated === value.estimated ? source : null;
-    const undo = superseded(retained?.beforeTick, value);
+    const retained =
+      source?.snapshot.estimated === value.estimated ? correctedEndpoint(source, value) : null;
     const item: LiveRoundRecord = {
       id: old?.id ?? ++archiveSeq,
       round: value.round,
@@ -334,16 +383,11 @@ export const useLiveStore = defineStore('live', () => {
         recentHps: null,
         rows: value.rows.map((row) => ({ ...row, recentDps: null, recentHps: null })),
       },
-      trend: recentPoints(
-        (undo && retained?.trend.at(-1)?.seconds === value.gameSeconds
-          ? retained.trend.slice(0, -1)
-          : retained?.trend) ?? [],
-        value,
-      ),
-      peakDps: undo ? undo.dps : (retained?.peakDps ?? null),
-      peakHps: undo ? undo.hps : (retained?.peakHps ?? null),
-      operatorPeaks: undo ? undo.operators : (retained?.operatorPeaks ?? {}),
-      beforeTick: undo ? null : (retained?.beforeTick ?? null),
+      trend: recentPoints(retained?.trend ?? [], value),
+      peakDps: retained?.peakDps ?? null,
+      peakHps: retained?.peakHps ?? null,
+      operatorPeaks: retained?.operatorPeaks ?? {},
+      beforeTick: retained?.beforeTick ?? null,
     };
     if (index >= 0) entries[index] = item;
     else entries.push(item);

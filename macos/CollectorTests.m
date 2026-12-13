@@ -196,6 +196,12 @@ int main(void) {
                "A clock tick during placement preserves previously validated damage and healing");
         uint32_t savedSide = u32(controller+24);
         expect(sample[@"interrupted_after"] == nil, "A clock tick alone does not invalidate activity");
+        uint32_t savedState = u32(controller+552);
+        race_address = local+976; race_clock = controller+552; sample = get_snapshot(); race_clock = 0;
+        word(controller+552, savedState);
+        expect(sample[@"board"] == nil && [sample[@"interrupted_after"] boolValue] && sample[@"reset_after"] == nil &&
+               [sample[@"operators"][@"char_test"][@"healing"] doubleValue] == 750,
+               "A state-only change after acceptance breaks the rate interval without discarding measured totals");
         switch_to_inactive = YES;
         race_address = local+976; race_clock = controller+24; sample = get_snapshot(); race_clock = 0;
         switch_to_inactive = NO;

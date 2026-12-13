@@ -210,7 +210,7 @@ static void same_battle(const uint64_t identities[][2], size_t count, uint64_t c
         }
     }
     BOOL active = same_activity(u32(controller + 24), side, interrupted);
-    require(active && !memcmp(tick, current, sizeof(current)) && u32(controller + 552) == state,
+    require(active && !memcmp(tick, current, sizeof(current)) && same_activity(u32(controller + 552), state, interrupted),
             @"battle advanced during snapshot");
 }
 

@@ -141,9 +141,12 @@ final class DamageHistory {
         }
         if sample.battle_active == true && sample.ended != 1 && waitingForBattle {
             // The active flag can change before the clock and counters reset.
-            if let prep = preparation, !resetDuringPreparation, !reset(sample, since: previous ?? prep) {
+            // A reset during preparation retires the old display immediately
+            // on activation. Its positive preparation rows may still be stale.
+            if resetDuringPreparation { awaitingCounters = true }
+            if let prep = preparation, !reset(sample, since: previous ?? prep) {
                 previous = sample
-                guard !sample.operators!.isEmpty else { return false }
+                if !resetDuringPreparation && sample.operators!.isEmpty { return false }
                 // Only stale positive rows can be a replay of the old group.
                 // A measured zero is a reset even when the clock advances.
                 if hasCounters {

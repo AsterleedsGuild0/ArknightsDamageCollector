@@ -85,7 +85,7 @@ impl Overlay {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(Error::start)?;
-        let generation = feed.begin();
+        let generation = feed.begin(id);
         let readers = live::Readers::start(&mut child, feed.clone(), generation, on_layout);
         let input = Input::take(&mut child);
         Ok((
@@ -125,11 +125,9 @@ impl Overlay {
             Some(78) => self.feed.fail(self.generation, "invalidDefaults", None),
             Some(75) => self.feed.fail(self.generation, "appBusy", None),
             Some(74) => self.feed.fail(self.generation, "appLockAccess", None),
-            _ => {
-                let failure = (!status.success())
-                    .then(|| self.last_message().unwrap_or_else(|| status.to_string()));
-                self.feed.stop(self.generation, failure);
-            }
+            _ => self
+                .feed
+                .exited(self.generation, status.success(), self.last_message()),
         }
     }
 
@@ -261,6 +259,7 @@ printf 'layout {"revision":1,"layout":{"meter":{"x":0.42}}}\n'"#,
     #[test]
     fn bridge_startup_failures_reach_the_localized_live_page_without_stderr() {
         for (code, key) in [
+            (1, "silentExit"),
             (74, "appLockAccess"),
             (75, "appBusy"),
             (78, "invalidDefaults"),

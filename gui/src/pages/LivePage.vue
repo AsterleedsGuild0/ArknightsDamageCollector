@@ -21,7 +21,7 @@ import { useI18n } from 'vue-i18n';
 import { useTheme } from 'vuetify';
 import { copyText, type LiveRow, type OverlayExit } from '../api';
 import { errorText } from '../i18n';
-import { reportText } from '../report';
+import { exitDiagnostic, reportText } from '../report';
 import { useLiveStore, type LiveTrendPoint } from '../stores/live';
 import { useOverlayStore } from '../stores/overlay';
 
@@ -943,14 +943,25 @@ const errorMessages = computed(() => {
     const clean = text?.trim();
     if (clean && !list.includes(clean)) list.push(clean);
   };
-  if (live.snapshot.phase === 'error') {
+  // Status and the channel can arrive in either order. Never pair a new
+  // troubleshooting report with diagnostics from the previous process.
+  const exit = overlay.reportableExit;
+  if (live.snapshot.phase === 'error' && (!exit || exit.id === live.snapshot.overlayId)) {
     const { diagnostic, detail } = live.snapshot;
-    const label = diagnostic ? t('live.diagnostics.' + diagnostic) : null;
+    const label =
+      diagnostic === 'silentExit'
+        ? t('control.exitedSilently')
+        : diagnostic
+          ? t('live.diagnostics.' + diagnostic)
+          : null;
     push([label, detail].filter(Boolean).join(' · '));
+  } else if (exit) {
+    const diagnostic = exitDiagnostic(exit);
+    if (diagnostic) push(t('live.diagnostics.' + diagnostic));
   }
   push(live.error);
   push(overlay.error);
-  push(overlay.reportableExit?.message);
+  push(exit?.message);
   return list;
 });
 </script>

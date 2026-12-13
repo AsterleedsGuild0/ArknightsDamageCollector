@@ -149,19 +149,40 @@ struct PendingOverlayLayouts {
 // Coalesce redraws within a round. A busy pipe must still deliver its last
 // observation before the next round (or a no-rows transition) replaces it.
 struct PendingLiveFrames {
-    private var frames: [(round: Int?, data: Data)] = []
+    private struct Frame {
+        let round: Int?
+        let endedAt: Double?
+        let data: Data
+        var correction: Data?
+    }
+    private var frames: [Frame] = []
 
-    mutating func append(round: Int?, data: Data) {
+    mutating func append(round: Int?, data: Data, endedAt: Double? = nil) {
+        var frame = Frame(round: round, endedAt: endedAt, data: data)
         if let last = frames.last, last.round == nil || last.round == round {
             frames.removeLast()
+            // The first measured end can invalidate the last plotted peak.
+            // Keep that correction ahead of later endpoints, bounded to one
+            // additional payload per retained round.
+            if round != nil && last.round == round {
+                frame.correction = last.correction
+                if frame.correction == nil, let seconds = last.endedAt, seconds != endedAt {
+                    frame.correction = last.data
+                }
+            }
         }
-        frames.append((round, data))
+        frames.append(frame)
         // The dashboard holds the current group and up to 19 prior results.
         if frames.count > 20 { frames.removeFirst() }
     }
 
     mutating func take() -> Data? {
-        frames.isEmpty ? nil : frames.removeFirst().data
+        guard let first = frames.first else { return nil }
+        if let correction = first.correction {
+            frames[0].correction = nil
+            return correction
+        }
+        return frames.removeFirst().data
     }
 }
 
@@ -188,7 +209,7 @@ final class LiveWriter {
         data.append(10)
         condition.lock()
         guard !closed else { condition.unlock(); return }
-        pending.append(round: value.round, data: data)
+        pending.append(round: value.round, data: data, endedAt: value.groupState == "ended" ? value.gameSeconds : nil)
         let start = !writing; writing = true
         condition.unlock()
         if start { DispatchQueue.global(qos: .utility).async { self.drain() } }

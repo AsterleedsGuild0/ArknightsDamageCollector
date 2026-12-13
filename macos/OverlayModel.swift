@@ -36,28 +36,35 @@ final class OverlayHistory {
             // Replacing the counters at the measured tick also supersedes
             // the rates derived from those counters, even with the same id.
             let corrected = value.gameSeconds == latest.gameSeconds && value.groupState == "ended"
-            var changed = value.rows.count != previous.count || value.total != latest.total ||
-                value.totalHealing != latest.totalHealing
+            let rosterChanged = value.rows.count != previous.count || value.rows.contains { previous[$0.id] == nil }
+            var keepDps = !corrected || (!rosterChanged && value.total == latest.total)
+            var keepHps = !corrected || (!rosterChanged && value.totalHealing == latest.totalHealing)
             for index in value.rows.indices {
                 let row = previous[value.rows[index].id]
-                if corrected && (row?.total != value.rows[index].total || row?.healing != value.rows[index].healing) {
-                    changed = true
-                    continue
-                }
-                if value.rows[index].recentDps == nil { value.rows[index].recentDps = row?.recentDps }
-                if value.rows[index].recentHps == nil { value.rows[index].recentHps = row?.recentHps }
+                if corrected && row?.total != value.rows[index].total { keepDps = false }
+                else if value.rows[index].recentDps == nil { value.rows[index].recentDps = row?.recentDps }
+                if corrected && row?.healing != value.rows[index].healing { keepHps = false }
+                else if value.rows[index].recentHps == nil { value.rows[index].recentHps = row?.recentHps }
             }
-            if !corrected || !changed {
-                if value.recentDps == nil { value.recentDps = latest.recentDps }
-                if value.recentHps == nil { value.recentHps = latest.recentHps }
-            }
+            if keepDps && value.recentDps == nil { value.recentDps = latest.recentDps }
+            if keepHps && value.recentHps == nil { value.recentHps = latest.recentHps }
         }
         if value.phase == "live" || value.groupState == "ended", let seconds = value.gameSeconds {
-            // Only the meter retains rates. Settlement corrects the cumulative endpoint.
-            if points.last?.seconds == seconds { points.removeLast() }
-            points.append(OverlayPoint(seconds: seconds, rows: observed.rows,
-                recentDps: observed.phase == "live" ? observed.recentDps : nil,
-                recentHps: observed.phase == "live" ? observed.recentHps : nil))
+            // A same-time end may keep measured rates already on the chart.
+            // Never copy a retained meter rate into a later endpoint.
+            let old = points.last?.seconds == seconds ? points.removeLast() : nil
+            var rows = observed.rows
+            if observed.phase != "live" {
+                let prior = Dictionary((old?.rows ?? []).map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+                for index in rows.indices {
+                    let row = prior[rows[index].id]
+                    rows[index].recentDps = row?.total == rows[index].total ? row?.recentDps : nil
+                    rows[index].recentHps = row?.healing == rows[index].healing ? row?.recentHps : nil
+                }
+            }
+            points.append(OverlayPoint(seconds: seconds, rows: rows,
+                recentDps: observed.phase == "live" ? observed.recentDps : (value.recentDps == nil ? nil : old?.recentDps),
+                recentHps: observed.phase == "live" ? observed.recentHps : (value.recentHps == nil ? nil : old?.recentHps)))
             points.removeAll { $0.seconds < seconds - 605 }
             if points.count > 1300 { points.removeFirst(points.count - 1300) }
         }

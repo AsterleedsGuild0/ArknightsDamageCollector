@@ -89,6 +89,23 @@ do {
                operators: ["char_test_medic": Damage(physical: 0, arts: 0, true_damage: 0, elemental: 0, healing: healing)],
                observed_epoch: 2000 + seconds)
     }
+    var staged = LivePresentation()
+    let staging = LiveSession(resources: directory, captureDirectory: directory.appendingPathComponent("unused"),
+                              names: names, clock: { now }, publish: { staged = $0 })
+    staging.connected = true
+    var prior = sample(90, 3, 100); prior.ended = 1
+    try staging.accept(prior)
+    var stale = healingSample(120, 4, 2000); stale.battle_active = false
+    try staging.accept(stale)
+    try expect(staged.round == 1 && staged.total == 100, "Changing token during preparation retains the prior result")
+    stale.frame = 123; stale.game_seconds = 4.1; stale.battle_active = true
+    let staleResult = try staging.accept(stale)
+    try expect(staleResult == nil && staged.rows.isEmpty && staged.round == nil,
+               "Activation clears the prior result without promoting unchanged preparation healing")
+    var fresh = healingSample(30, 1, 20); fresh.battle_active = true
+    try staging.accept(fresh)
+    try expect(staged.round == 2 && staged.totalHealing == 20, "The reset starts just one new measured group")
+
     now = 16; try session.accept(healingSample(30, 1, 100))
     try expect(states.last?.phase == "live" && states.last?.total == 0 && states.last?.totalHealing == 100,
                "A healing-only operator starts live statistics without damage")
@@ -286,6 +303,17 @@ do {
     try expect(pending.take() == Data([2]) && pending.take() == Data([4]) &&
                pending.take() == Data([5]) && pending.take() == nil,
                "The last correction precedes the next battle and the final empty transition")
+    for (seconds, total) in [(2.0, 149.0), (2, 150), (2.5, 155), (3, 160)] {
+        let end = LivePresentation(phase: "ended", gameSeconds: seconds, round: 2, groupState: "ended", total: total)
+        pending.append(round: end.round, data: try JSONEncoder().encode(end), endedAt: end.gameSeconds)
+    }
+    pending.append(round: 3, data: Data([6]))
+    let drained = try [pending.take(), pending.take()].compactMap { data in
+        try data.map { try JSONDecoder().decode(LivePresentation.self, from: $0) }
+    }
+    try expect(drained.map(\.total) == [150, 160] && drained.map(\.gameSeconds) == [2, 3] &&
+               pending.take() == Data([6]) && pending.take() == nil,
+               "A blocked writer keeps the same-clock peak correction before the latest end and next group")
     for i in 1...21 { pending.append(round: i, data: Data([UInt8(i)])) }
     try expect(pending.take() == Data([2]), "A blocked feed retains at most 20 distinct rounds")
 
