@@ -212,7 +212,7 @@ test('a late measured settlement keeps earlier points and invalidates only the c
     gameSeconds: 10,
     total: 1000,
     recentDps: 100,
-    rows: [{ id: 'char_test', recentDps: 100, recentHps: null }],
+    rows: [{ id: 'char_test', total: 1000, healing: null, recentDps: 100, recentHps: null }],
   };
   deliver({
     ...active,
@@ -220,7 +220,7 @@ test('a late measured settlement keeps earlier points and invalidates only the c
     gameSeconds: 9,
     total: 900,
     recentDps: 80,
-    rows: [{ id: 'char_test', recentDps: 80, recentHps: null }],
+    rows: [{ id: 'char_test', total: 900, healing: null, recentDps: 80, recentHps: null }],
   });
   deliver({ ...active, revision: 1 });
   deliver({ ...empty, revision: 2 });
@@ -232,10 +232,12 @@ test('a late measured settlement keeps earlier points and invalidates only the c
     groupState: 'ended',
     total: 1300,
     recentDps: null,
+    rows: [{ id: 'char_test', total: 1300, healing: null, recentDps: null, recentHps: null }],
   });
   deliver({ ...active, revision: 4, round: 2 });
   expect(live.history).toHaveLength(1);
   expect(live.history[0].snapshot.total).toBe(1300);
+  expect(live.history[0].snapshot.rows[0].total).toBe(1300);
   expect(live.history[0].trend.map((point) => point.recentDps)).toEqual([80]);
   expect(live.history[0].peakDps).toBe(80);
   expect(live.history[0].operatorPeaks.char_test.dps).toBe(80);
