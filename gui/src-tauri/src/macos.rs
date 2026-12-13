@@ -116,6 +116,11 @@ impl Overlay {
         if !self.readers.ready_to_report() {
             return Ok(None);
         }
+        self.report_exit(status);
+        Ok(Some(status))
+    }
+
+    fn report_exit(&self, status: ExitStatus) {
         match status.code() {
             Some(78) => self.feed.fail(self.generation, "invalidDefaults", None),
             Some(75) => self.feed.fail(self.generation, "appBusy", None),
@@ -126,7 +131,6 @@ impl Overlay {
                 self.feed.stop(self.generation, failure);
             }
         }
-        Ok(Some(status))
     }
 
     pub fn last_message(&self) -> Option<String> {
@@ -149,30 +153,40 @@ impl Overlay {
         &self.args
     }
 
-    fn end_with_timeout(&mut self, timeout: Duration) -> Result<(), Error> {
+    fn end_with_timeout(&mut self, timeout: Duration) -> Result<ExitStatus, Error> {
         self.stop_attempted = true;
         let mut forced = false;
         // The owner drops Input first. EOF asks the bridge to stop only its own reader/windows.
         let until = Instant::now() + timeout;
-        while self.child.try_wait().map_err(Error::stop)?.is_none() {
+        let status = loop {
+            if let Some(status) = self.child.try_wait().map_err(Error::stop)? {
+                break status;
+            }
             if Instant::now() >= until {
                 self.child.kill().map_err(Error::stop)?;
-                self.child.wait().map_err(Error::stop)?;
                 forced = true;
-                break;
+                break self.child.wait().map_err(Error::stop)?;
             }
             thread::sleep(Duration::from_millis(25));
-        }
+        };
         let released = self.readers.drain();
-        self.feed.stop(self.generation, None);
         if forced || !released {
+            self.feed.stop(self.generation, None);
             return Err(Error::StopTimedOut);
         }
+        Ok(status)
+    }
+
+    pub fn finish_failed_start(&mut self) -> Result<(), Error> {
+        let status = self.end_with_timeout(Duration::from_secs(5))?;
+        self.report_exit(status);
         Ok(())
     }
 
     pub fn stop(&mut self) -> Result<(), Error> {
-        self.end_with_timeout(Duration::from_secs(5))
+        self.end_with_timeout(Duration::from_secs(5))?;
+        self.feed.stop(self.generation, None);
+        Ok(())
     }
 }
 
@@ -260,6 +274,32 @@ printf 'layout {"revision":1,"layout":{"meter":{"x":0.42}}}\n'"#,
             assert_eq!(feed.diagnostic().as_deref(), Some(key));
             assert!(overlay.last_message().is_none());
             overlay.stop().unwrap();
+            fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_exit_before_the_first_settings_write_keeps_the_diagnostic_and_report() {
+        for (code, key) in [
+            (74, "appLockAccess"),
+            (75, "appBusy"),
+            (78, "invalidDefaults"),
+        ] {
+            let path = script(&format!("early-{key}"), &format!("exit {code}"));
+            let session = crate::Session::default();
+            let settings = Settings::default();
+            let (mut overlay, mut input) =
+                Overlay::start(7, &path, &settings, None, &session.live, |_| {}).unwrap();
+            overlay.child.wait().unwrap();
+            let error = input.update(7, &settings.overlay).unwrap_err();
+            drop(input);
+            assert!(session.initial_write_failed(overlay, error).is_err());
+            assert_eq!(session.live.diagnostic().as_deref(), Some(key));
+            let mut owned = crate::lock(&session.overlay).take().unwrap();
+            assert_eq!(owned.id(), 7);
+            assert_eq!(owned.exit_status().unwrap().unwrap().code(), Some(code));
+            assert_eq!(session.live.diagnostic().as_deref(), Some(key));
+            session.finish(owned).unwrap();
             fs::remove_dir_all(path.parent().unwrap()).unwrap();
         }
     }

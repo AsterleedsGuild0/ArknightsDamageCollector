@@ -62,6 +62,21 @@ impl Session {
         overlay.stop()
     }
 
+    fn initial_write_failed(&self, overlay: Overlay, error: io::Error) -> Result<(), Error> {
+        #[cfg(target_os = "macos")]
+        {
+            // The bridge may have exited before reading even one byte. Keep
+            // its exit report available to the same status poll as a later exit.
+            let mut overlay = overlay;
+            let result = overlay.finish_failed_start();
+            *lock(&self.overlay) = Some(overlay);
+            result?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        self.finish(overlay)?;
+        Err(Error::start(error))
+    }
+
     fn send(
         &self,
         lifecycle: &mut Option<Input>,
@@ -244,8 +259,7 @@ async fn start_overlay(
     )?;
     if let Err(error) = input.update(revision, &settings.overlay) {
         drop(input);
-        session.finish(overlay)?;
-        return Err(Error::start(error));
+        return session.initial_write_failed(overlay, error);
     }
     *lock(&session.overlay) = Some(overlay);
     *lifecycle = Some(input);
