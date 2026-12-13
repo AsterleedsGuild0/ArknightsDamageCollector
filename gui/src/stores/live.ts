@@ -17,14 +17,48 @@ export interface OperatorPeak {
   hps: number | null;
 }
 
-interface PeakState {
+// Keep the measurement with its rollback point. Display gaps can clear the line
+// or remove recent rates without invalidating the last measured peak.
+interface TickCheckpoint {
   dps: number | null;
   hps: number | null;
   operators: Record<string, OperatorPeak>;
+  measured: Pick<LiveSnapshot, 'gameSeconds' | 'total' | 'totalHealing' | 'rows'>;
+}
+
+function sameCounters({ measured }: TickCheckpoint, next: LiveSnapshot) {
+  if (
+    measured.total !== next.total ||
+    measured.totalHealing !== next.totalHealing ||
+    measured.rows.length !== next.rows.length
+  )
+    return false;
+  const previous = new Map(measured.rows.map((row) => [row.id, row]));
+  return next.rows.every((row) => {
+    const old = previous.get(row.id);
+    return (
+      old &&
+      old.total === row.total &&
+      old.healing === row.healing &&
+      old.physical === row.physical &&
+      old.arts === row.arts &&
+      old.trueDamage === row.trueDamage &&
+      old.elemental === row.elemental
+    );
+  });
+}
+
+function superseded(checkpoint: TickCheckpoint | null | undefined, next: LiveSnapshot) {
+  return checkpoint &&
+    next.groupState === 'ended' &&
+    checkpoint.measured.gameSeconds === next.gameSeconds &&
+    !sameCounters(checkpoint, next)
+    ? checkpoint
+    : null;
 }
 
 export interface LiveRoundRecord {
-  beforeTick: PeakState | null;
+  beforeTick: TickCheckpoint | null;
   id: number;
   round: number;
   snapshot: LiveSnapshot;
@@ -80,7 +114,7 @@ export const useLiveStore = defineStore('live', () => {
   let plottedSegment: number | null = null;
   // A correction may lower the most recent peak. Keep only the peak state
   // before that tick, including peaks older than the visible chart window.
-  let beforeTick: PeakState | null = null;
+  let beforeTick: TickCheckpoint | null = null;
   let lastRevision = 0;
 
   async function load() {
@@ -160,23 +194,18 @@ export const useLiveStore = defineStore('live', () => {
         peakDps.value = held.peakDps;
         peakHps.value = held.peakHps;
         operatorPeaks.value = held.operatorPeaks;
+        beforeTick = held.beforeTick;
         if (next.groupState === 'ended' || next.groupState === 'carriedForward') {
           trend.value = held.trend;
-          beforeTick = held.beforeTick;
         }
       }
     }
-    if (
-      next.groupState === 'ended' &&
-      beforeTick &&
-      trend.value.at(-1)?.seconds === next.gameSeconds
-    ) {
-      // A carried end retains the measured point. A measured end supersedes it
-      // without contributing a new recent rate or a peak.
-      trend.value = trend.value.slice(0, -1);
-      peakDps.value = beforeTick.dps;
-      peakHps.value = beforeTick.hps;
-      operatorPeaks.value = beforeTick.operators;
+    const undo = superseded(beforeTick, next);
+    if (undo) {
+      if (trend.value.at(-1)?.seconds === next.gameSeconds) trend.value = trend.value.slice(0, -1);
+      peakDps.value = undo.dps;
+      peakHps.value = undo.hps;
+      operatorPeaks.value = undo.operators;
       beforeTick = null;
     }
     if (next.phase !== 'live' || next.rows.length === 0) return;
@@ -199,8 +228,17 @@ export const useLiveStore = defineStore('live', () => {
     plottedSegment = next.rateSegment;
     const current = trend.value;
     const last = current.at(-1);
-    if (last?.seconds === seconds && beforeTick) {
+    const measured = {
+      gameSeconds: seconds,
+      total: next.total,
+      totalHealing: next.totalHealing,
+      rows: next.rows,
+    };
+    if (beforeTick?.measured.gameSeconds === seconds) {
+      const unchanged = sameCounters(beforeTick, next);
       if (
+        unchanged &&
+        last?.seconds === seconds &&
         last.recentDps === next.recentDps &&
         last.recentHps === next.recentHps &&
         Object.keys(last.operators).length === next.rows.length &&
@@ -210,12 +248,19 @@ export const useLiveStore = defineStore('live', () => {
         })
       )
         return;
-      peakDps.value = beforeTick.dps;
-      peakHps.value = beforeTick.hps;
-      operatorPeaks.value = beforeTick.operators;
-    } else if (!beforeTick || lastPoint?.seconds !== seconds) {
-      // Restarting the line at the same clock must not checkpoint that tick's own peak.
-      beforeTick = { dps: peakDps.value, hps: peakHps.value, operators: operatorPeaks.value };
+      if (!unchanged || last?.seconds === seconds) {
+        peakDps.value = beforeTick.dps;
+        peakHps.value = beforeTick.hps;
+        operatorPeaks.value = beforeTick.operators;
+      }
+      beforeTick = { ...beforeTick, measured };
+    } else {
+      beforeTick = {
+        dps: peakDps.value,
+        hps: peakHps.value,
+        operators: operatorPeaks.value,
+        measured,
+      };
     }
     updatePeaks(next);
     const operators: Record<string, { dps: number | null; hps: number | null }> = {};
@@ -256,10 +301,7 @@ export const useLiveStore = defineStore('live', () => {
         }
       : old;
     const retained = source?.snapshot.estimated === value.estimated ? source : null;
-    const undo =
-      value.groupState === 'ended' && retained?.trend.at(-1)?.seconds === value.gameSeconds
-        ? retained?.beforeTick
-        : null;
+    const undo = superseded(retained?.beforeTick, value);
     const item: LiveRoundRecord = {
       id: old?.id ?? ++archiveSeq,
       round: value.round,
@@ -272,7 +314,10 @@ export const useLiveStore = defineStore('live', () => {
         recentHps: null,
         rows: value.rows.map((row) => ({ ...row, recentDps: null, recentHps: null })),
       },
-      trend: (undo ? retained?.trend.slice(0, -1) : retained?.trend) ?? [],
+      trend:
+        (undo && retained?.trend.at(-1)?.seconds === value.gameSeconds
+          ? retained.trend.slice(0, -1)
+          : retained?.trend) ?? [],
       peakDps: undo ? undo.dps : (retained?.peakDps ?? null),
       peakHps: undo ? undo.hps : (retained?.peakHps ?? null),
       operatorPeaks: undo ? undo.operators : (retained?.operatorPeaks ?? {}),

@@ -188,16 +188,26 @@ static NSDictionary *board_snapshot(uint64_t controller, BOOL *interrupted) {
 }
 
 static void same_battle(const uint64_t identities[][2], size_t count, uint64_t controller,
-                        uint64_t statics, const uint8_t tick[12], uint32_t state, uint32_t side, BOOL *interrupted) {
-    for (size_t i = 0; i < count; i++)
-        require(ptr(identities[i][0]) == identities[i][1], @"battle identity changed");
+                        uint64_t statics, const uint8_t tick[12], uint32_t state, uint32_t side,
+                        BOOL *interrupted, BOOL *rewound) {
+    @try {
+        for (size_t i = 0; i < count; i++)
+            require(ptr(identities[i][0]) == identities[i][1], @"battle identity changed");
+    } @catch (NSException *error) {
+        // Losing the counter source breaks continuity even when placement is optional.
+        if (interrupted) *interrupted = YES;
+        @throw;
+    }
     uint8_t current[12]; read_bytes(statics + 20, current, sizeof(current));
     if (interrupted) {
         uint32_t before, after;
         int64_t oldTime, newTime;
         memcpy(&before, tick, 4); memcpy(&after, current, 4);
         memcpy(&oldTime, tick + 4, 8); memcpy(&newTime, current + 4, 8);
-        if (after < before || newTime < oldTime) *interrupted = YES;
+        if (after < before || newTime < oldTime) {
+            *interrupted = YES;
+            if (rewound) *rewound = YES;
+        }
     }
     BOOL active = same_activity(u32(controller + 24), side, interrupted);
     require(active && !memcmp(tick, current, sizeof(current)) && u32(controller + 552) == state,
@@ -290,8 +300,8 @@ static NSDictionary *snapshot(void) {
         {stats + 48, rows}, {klass + 184, statics}};
     const size_t identity_count = sizeof(identities) / sizeof(identities[0]);
     // Validate the counters first. A later race in optional placement cannot discard them.
-    same_battle(identities, identity_count, controller, statics, tick, state, side, NULL);
-    BOOL interrupted = NO;
+    same_battle(identities, identity_count, controller, statics, tick, state, side, NULL, NULL);
+    BOOL interrupted = NO, rewound = NO;
     NSDictionary *board = nil;
     if (state != 3 && side == 1) {
         @try {
@@ -300,7 +310,7 @@ static NSDictionary *snapshot(void) {
         @catch (NSException *error) { (void)error; /* Bad geometry alone does not break a rate window. */ }
         // An invalid slot may have thrown before the activity check.
         @try {
-            same_battle(identities, identity_count, controller, statics, tick, state, side, &interrupted);
+            same_battle(identities, identity_count, controller, statics, tick, state, side, &interrupted, &rewound);
         }
         @catch (NSException *error) { (void)error; board = nil; }
     }
@@ -310,6 +320,7 @@ static NSDictionary *snapshot(void) {
              @"operators": operators, @"battle_active": [NSNumber numberWithBool:side == 1], @"source": @"read_only_process_memory"} mutableCopy];
     if (board) result[@"board"] = board;
     if (interrupted) result[@"interrupted_after"] = @YES;
+    if (rewound) result[@"reset_after"] = @YES;
     return result;
 }
 

@@ -5,6 +5,7 @@ import { useLiveSorting, useRetention } from '../src/liveControls';
 
 let platform;
 let deliver;
+let readStatus;
 let starts;
 mock.module('@tauri-apps/api/core', () => ({
   Channel: class {
@@ -16,12 +17,13 @@ mock.module('@tauri-apps/api/core', () => ({
     if (command === 'runtime_capabilities')
       return { nativeStats: true, autoStart: platform === 'macos', platform };
     if (command === 'subscribe_live') deliver = args.onEvent.onmessage;
-    if (command === 'overlay_status') return { state: 'stopped' };
+    if (command === 'overlay_status') return readStatus?.() ?? { state: 'stopped' };
     if (command === 'start_overlay') starts++;
   },
 }));
 const { useLiveStore } = await import('../src/stores/live');
 const { reportText } = await import('../src/report');
+const { useOverlayStore } = await import('../src/stores/overlay');
 const { i18n, errorText } = await import('../src/i18n');
 
 test('a timed setting survives both toggles across the supported range', () => {
@@ -423,6 +425,7 @@ test('carried settlement retains real points, measured replacement rolls back al
         phase: groupState === 'active' ? 'live' : 'waitingBattle',
         recentDps: dps,
         recentHps: dps === null ? null : dps / 4,
+        total: groupState === 'ended' ? 150 : gameSeconds === 2 ? 600 : 100,
         rows: [{ id: 'a', recentDps: dps, recentHps: dps === null ? null : dps / 4 }],
       });
     tick(1, 1, 10, 'active');
@@ -496,6 +499,94 @@ async function liveReplay() {
   };
   return { live, tick };
 }
+
+test('a measured end only supersedes changed counters, including after visible expiry', async () => {
+  for (const mode of ['direct', 'expired', 'reactivated']) {
+    for (const archiveOnly of [true, false]) {
+      for (const total of [600, 150]) {
+        const { live, tick } = await liveReplay();
+        tick(1, 1, 100, 20);
+        tick(1, 2, 600, 500);
+        if (mode !== 'direct') {
+          tick(1, 2, 600, null, { phase: 'spectating', groupState: 'lastObserved' });
+          tick(null, null, 0, null, { phase: 'spectating', groupState: null });
+          if (mode === 'reactivated') {
+            tick(1, 2, 600, null, { rateSegment: 2 });
+            expect(live.peakDps).toBe(500);
+          }
+        }
+        tick(1, 2, total, null, { groupState: 'ended', phase: 'ended', archiveOnly });
+        tick(2, 1, 9, null);
+        const dps = total === 600 ? 500 : 20;
+        expect(live.history).toHaveLength(1);
+        expect(live.history[0]).toMatchObject({
+          peakDps: dps,
+          peakHps: dps / 4,
+          operatorPeaks: { a: { dps, hps: dps / 4 } },
+          snapshot: { total, groupState: 'ended' },
+        });
+        if (total === 150) expect(live.history[0].trend.some((p) => p.seconds === 2)).toBe(false);
+      }
+    }
+  }
+});
+
+test('a roster change at a paused tick rolls back the team peak independently of the chart', async () => {
+  for (const paused of [false, true]) {
+    const { live, tick } = await liveReplay();
+    tick(1, 1, 100, null);
+    tick(1, 2, 600, 500);
+    const a = live.snapshot.rows[0];
+    if (paused) tick(1, 2, 600, null, { phase: 'paused' });
+    tick(1, 2, 600, null, {
+      rows: [a, { id: 'b', total: 0, healing: 0, recentDps: null, recentHps: null }],
+    });
+    tick(2, 1, 10, null);
+    expect(live.history[0]).toMatchObject({
+      peakDps: null,
+      peakHps: null,
+      operatorPeaks: { a: { dps: 500, hps: 125 } },
+    });
+  }
+});
+
+test('a normal exit and a retry awaiting status have no reportable failure', async () => {
+  setActivePinia(createPinia());
+  const overlay = useOverlayStore();
+  const first = { state: 'exited', id: 1, os: 'macos', code: 75, message: null };
+  const second = { ...first, id: 2, code: 78 };
+  try {
+    readStatus = () => ({
+      ...first,
+      os: 'windows',
+      code: 0,
+      message: 'Closed from the tray menu.',
+    });
+    await overlay.refresh();
+    expect(overlay.reportableExit).toBeNull();
+    readStatus = () => first;
+    await overlay.refresh();
+    expect(overlay.reportableExit?.code).toBe(75);
+    const old = Promise.withResolvers();
+    const replacement = Promise.withResolvers();
+    readStatus = () => old.promise;
+    const poll = overlay.refresh();
+    readStatus = () => replacement.promise;
+    const pending = overlay.start();
+    old.resolve(first);
+    await poll;
+    expect(overlay.busy).toBe(true);
+    expect(overlay.reportableExit).toBeNull();
+    replacement.resolve(second);
+    await pending;
+    expect(overlay.reportableExit?.code).toBe(78);
+    readStatus = () => Promise.reject(new Error('status failed'));
+    await overlay.start();
+    expect(overlay.reportableExit).toBeNull();
+  } finally {
+    readStatus = undefined;
+  }
+});
 
 test('a hidden expiry and same-round return leave no duplicate and archive the latest peaks', async () => {
   for (const oldEndpoint of [true, false]) {

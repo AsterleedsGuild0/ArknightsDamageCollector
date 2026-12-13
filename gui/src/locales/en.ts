@@ -230,6 +230,8 @@ const en = {
     palette: 'Line colors',
     line: 'Line {number}',
     offsetY: 'Extra height above the operator (px)',
+    headsHintMac:
+      'On macOS, the 2.8.01 reader cannot verify which deployed operators are yours. Overhead labels are unavailable on all maps. Damage and healing statistics still work.',
     headsHint:
       "Labels show during battles on garrison protocol season 3 maps, in a game window at least as wide as 16:9. They are misplaced while an operator's details are open or the arena is not in panorama view.",
   },

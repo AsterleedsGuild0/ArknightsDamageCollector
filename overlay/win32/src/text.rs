@@ -219,8 +219,13 @@ pub fn metric(metric: Metric) -> &'static str {
     }
 }
 
+pub fn delayed() -> &'static str {
+    text!("Waiting for fresh data", "正在等待新的采集数据")
+}
+
+/// The chart scales to the available samples. Its configured window is an upper bound.
 pub fn seconds(seconds: u32) -> String {
-    text!(format!("{seconds} s"), format!("{seconds} 秒"))
+    text!(format!("{seconds} s max"), format!("最多 {seconds} 秒"))
 }
 
 /// A widget's name, shown on it in edit mode; the GUI names it the same.
@@ -520,6 +525,11 @@ mod tests {
         );
         assert_eq!(estimate_in(Lang::English), "Estimated");
         assert_eq!(estimate_in(Lang::SimplifiedChinese), "估算");
+    }
+
+    #[test]
+    fn chart_duration_is_a_limit_even_with_a_partial_window() {
+        assert!(matches!(seconds(60).as_str(), "60 s max" | "最多 60 秒"));
     }
 
     #[test]

@@ -1524,6 +1524,7 @@ mod tests {
             assert!(points.iter().all(|&(x, _)| x >= grid_rect.left));
         }
         let labels = texts(&picture);
+        assert!(labels.contains(&text::seconds(curve.window_seconds).as_str()));
         let rows = board.rows();
         assert!(labels.contains(&text::operator(&rows[0].key)));
         assert!(!labels.contains(&text::operator(&rows[3].key)));

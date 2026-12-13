@@ -1,7 +1,7 @@
 import AppKit
 import UniformTypeIdentifiers
 
-private let useChinese = Locale.preferredLanguages.first?.hasPrefix("zh") == true
+private let useChinese = prefersSimplifiedChinese()
 private func label(_ zh: String, _ en: String) -> String { useChinese ? zh : en }
 
 final class ReplayApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate {

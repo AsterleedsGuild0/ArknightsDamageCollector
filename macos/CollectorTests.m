@@ -179,11 +179,16 @@ int main(void) {
         expect(sample[@"board"] == nil && [sample[@"interrupted_after"] boolValue] && [sample[@"operators"] count] == 1,
                "An invalid placement cannot hide an observed interruption");
         word(chars+32, 3); word(controller+24, 1);
+        race_address = local+976; race_clock = stats+48; switch_to_inactive = YES;
+        sample = get_snapshot(); race_clock = 0; switch_to_inactive = NO; qword(stats+48, rows);
+        expect(sample[@"board"] == nil && [sample[@"interrupted_after"] boolValue] &&
+               !sample[@"reset_after"] && [sample[@"operators"] count] == 1,
+               "Losing the counter table after acceptance breaks rates without inventing a rewind");
         word(clock+20, 240); switch_to_inactive = YES;
         race_address = local+976; race_clock = clock+20; sample = get_snapshot();
         race_clock = 0; switch_to_inactive = NO;
         expect(sample[@"board"] == nil && [sample[@"interrupted_after"] boolValue] &&
-               [sample[@"frame"] intValue] == 240 && [sample[@"operators"] count] == 1,
+               [sample[@"reset_after"] boolValue] && [sample[@"frame"] intValue] == 240 && [sample[@"operators"] count] == 1,
                "A rewind after acceptance keeps the measured frame but interrupts the rate window");
         word(clock+20, 30);
         race_address = local+976; race_clock = clock+20; sample = get_snapshot(); race_clock = 0;

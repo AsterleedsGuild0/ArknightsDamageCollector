@@ -230,6 +230,7 @@ function resetPosition(id: PositionedId) {
             <template v-if="'fields' in widget">
               <v-alert
                 v-if="
+                  !live.isMacos &&
                   live.nativeStats &&
                   widget.enabled &&
                   live.snapshot.phase === 'live' &&
@@ -242,7 +243,7 @@ function resetPosition(id: PositionedId) {
                 >{{ t('live.placementUnavailable') }}</v-alert
               >
               <v-alert type="info" variant="tonal" density="compact" class="my-3">
-                {{ t('widgets.headsHint') }}
+                {{ t(live.isMacos ? 'widgets.headsHintMac' : 'widgets.headsHint') }}
               </v-alert>
               <WidgetSlider
                 v-model="widget.offsetY"

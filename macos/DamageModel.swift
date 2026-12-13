@@ -30,6 +30,8 @@ struct Sample: Codable {
     var battle_active: Bool? = nil
     // The optional placement check observed a break after the accepted counters.
     var interrupted_after: Bool? = nil
+    // A confirmed rewind also rules out settlement from the previous counters.
+    var reset_after: Bool? = nil
     var positive: Bool {
         operators?.values.contains { $0.total > 0 || ($0.healing ?? 0) > 0 } == true
     }
@@ -95,6 +97,8 @@ final class DamageHistory {
     // Preparation or a cleared counter set may precede a late settlement.
     private var pendingNumber: Int?
     private var preparation: Sample?
+    private var resetDuringPreparation = false
+    private var resetPending = false
     private(set) var waitingForBattle = false
     private var awaitingCounters = false
     var display: DamageRound? { awaitingCounters ? nil : (current ?? completed.last) }
@@ -116,10 +120,17 @@ final class DamageHistory {
             return false
         }
         guard sample.isValid else { return false }
-        defer { if sample.interrupted_after == true { suspendRecent() } }
+        // The previous counters were accepted before a confirmed rewind. Preserve
+        // their original endpoint, even if the clock has since caught up.
+        if resetPending { disconnect() }
+        defer {
+            resetPending = sample.reset_after == true
+            if resetPending || sample.interrupted_after == true { suspendRecent() }
+        }
         let hasCounters = sample.positive
         if sample.battle_active == false && sample.ended != 1 {
-            if let old = previous, reset(sample, since: old) {
+            if let old = previous ?? completed.last?.last, reset(sample, since: old) {
+                resetDuringPreparation = true
                 pendingNumber = nil
             } else if let number = current?.number { pendingNumber = number }
             finish()
@@ -130,7 +141,7 @@ final class DamageHistory {
         }
         if sample.battle_active == true && sample.ended != 1 && waitingForBattle {
             // The active flag can change before the clock and counters reset.
-            if let prep = preparation, !reset(sample, since: previous ?? prep) {
+            if let prep = preparation, !resetDuringPreparation, !reset(sample, since: previous ?? prep) {
                 previous = sample
                 guard !sample.operators!.isEmpty else { return false }
                 // Only stale positive rows can be a replay of the old group.
@@ -146,6 +157,7 @@ final class DamageHistory {
         }
         waitingForBattle = false
         preparation = nil
+        resetDuringPreparation = false
         if let old = previous {
             if reset(sample, since: old) {
                 finish()
@@ -235,6 +247,7 @@ final class DamageHistory {
 
     func disconnect() {
         finish(); previous = nil; pendingNumber = nil; preparation = nil; waitingForBattle = false
+        resetDuringPreparation = false; resetPending = false
     }
     func suspendRecent() {
         guard !recent.isEmpty else { return }
@@ -288,6 +301,22 @@ final class DamageHistory {
 func totalHealing(_ operators: [String: Damage]) -> Double? {
     guard !operators.isEmpty, operators.values.allSatisfy({ $0.healing != nil }) else { return nil }
     return operators.values.reduce(0) { $0 + $1.healing! }
+}
+
+// Match the shared GUI's ordered BCP 47 selection, including explicit script priority.
+func prefersSimplifiedChinese(_ preferred: [String] = Locale.preferredLanguages) -> Bool {
+    for tag in preferred {
+        let parts = tag.lowercased().split(omittingEmptySubsequences: false) { $0 == "-" || $0 == "_" }
+        if parts.first == "en" { return false }
+        guard parts.first == "zh" else { continue }
+        let subtags = parts.dropFirst()
+        if let script = subtags.first(where: { $0.count == 4 }) {
+            if script != "hant" { return true }
+        } else if !subtags.contains(where: { ["tw", "hk", "mo"].contains($0) }) {
+            return true
+        }
+    }
+    return false
 }
 
 private let operatorNames: [String: String] = {

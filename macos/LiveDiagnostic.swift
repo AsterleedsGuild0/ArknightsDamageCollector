@@ -36,7 +36,7 @@ enum LiveDiagnostic: String, Codable, LocalizedError {
     }
 
     var errorDescription: String? {
-        message(chinese: Locale.preferredLanguages.first?.hasPrefix("zh") == true)
+        message(chinese: prefersSimplifiedChinese())
     }
 
     static func readerExit(_ code: Int32) -> LiveDiagnostic? {

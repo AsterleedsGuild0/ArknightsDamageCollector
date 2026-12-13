@@ -230,6 +230,7 @@ pub struct Board {
     latest_breakdown: BTreeMap<String, Counters>,
     ended: bool,
     frozen: bool,
+    delayed: bool,
     round: Option<(u64, u64)>,
     latest: Option<(Event, Instant)>,
     last_record: Position,
@@ -260,6 +261,7 @@ impl Board {
             latest_breakdown: BTreeMap::new(),
             ended: false,
             frozen: false,
+            delayed: false,
             round: None,
             latest: None,
             last_record: (0, 0),
@@ -350,6 +352,12 @@ impl Board {
             now,
         );
         self.last_record = position;
+        // The pipe can announce this poll long before its first complete file row.
+        if let Some((event, received)) = &mut self.latest
+            && event.position() == position
+        {
+            *received = now;
+        }
         if self.retention.as_ref().is_some_and(|hold| hold.expired) {
             // A late file correction belongs to history. It must not restart the widget.
             if let Some(group) = self.prior.back_mut().filter(|g| g.id == round) {
@@ -364,12 +372,15 @@ impl Board {
         }
         // A skipped poll may be a duplicate or an interruption whose status is
         // still in the pipe. A carried total is not a baseline for a correction.
-        if self.samples.back().is_some_and(|last| {
-            last.carried
-                || last.sequence + 1 != entry.sequence
-                || last.estimated != entry.estimated
-                || !(0.0..=MAX_SAMPLE_GAP_SECONDS).contains(&(entry.game_seconds - last.seconds))
-        }) {
+        if self.delayed
+            || self.samples.back().is_some_and(|last| {
+                last.carried
+                    || last.sequence + 1 != entry.sequence
+                    || last.estimated != entry.estimated
+                    || !(0.0..=MAX_SAMPLE_GAP_SECONDS)
+                        .contains(&(entry.game_seconds - last.seconds))
+            })
+        {
             self.clear_samples();
         }
         let (mut damage, mut healing) = (Totals::new(), Totals::new());
@@ -399,6 +410,7 @@ impl Board {
     }
 
     fn clear_samples(&mut self) {
+        self.delayed = false;
         self.unpublished = false;
         self.samples.clear();
         self.observed_at_ms = None;
@@ -610,10 +622,26 @@ impl Board {
         copy
     }
 
-    fn active(&self) -> bool {
-        self.latest_event().is_some_and(|e| {
-            e.phase == Phase::Capturing && e.local_round() == self.round && e.round_marker != 0
+    /// A successful read at EOF is not evidence of a live collector. Retain measured
+    /// totals until the first fresh row starts a new rate window.
+    pub fn check_freshness(&mut self, now: Instant, read_failed: bool) {
+        if self.latest.is_some_and(|(event, received)| {
+            event.phase == Phase::Capturing
+                && (read_failed || now.saturating_duration_since(received) > Duration::from_secs(3))
         }) && !self.ended
+            && !self.is_empty()
+        {
+            self.delayed = true;
+            self.placement = None;
+        }
+    }
+
+    fn active(&self) -> bool {
+        !self.delayed
+            && self.latest_event().is_some_and(|e| {
+                e.phase == Phase::Capturing && e.local_round() == self.round && e.round_marker != 0
+            })
+            && !self.ended
             && self.last_record >= self.fresh_from
     }
 
@@ -631,6 +659,7 @@ impl Board {
             Phase::Paused => "battlePaused",
             Phase::Rechecking => "syncing",
             Phase::Starting => "waitingDamage",
+            Phase::Capturing if self.delayed => "delayed",
             Phase::Capturing if self.active() && !self.is_empty() => "live",
             Phase::Capturing => "waitingDamage",
             Phase::Settling if event.round_marker != 0 && self.ended && !self.is_empty() => "ended",
@@ -679,7 +708,7 @@ impl Board {
     }
 
     fn recent_rate(&self, key: Option<&str>, healing: bool) -> Option<f64> {
-        if self.frozen || self.last_record < self.fresh_from {
+        if self.delayed || self.frozen || self.last_record < self.fresh_from {
             return None;
         }
         let at = self.samples.len().checked_sub(1)?;
@@ -1625,6 +1654,50 @@ mod tests {
 
     fn snapshot(board: &Board) -> WireSnapshot {
         live_snapshot(board, board.live_phase(true), None, 1, str::to_owned)
+    }
+
+    #[test]
+    fn read_failures_and_silence_publish_one_delay_and_restart_rates_on_fresh_data() {
+        for error in [false, true] {
+            let mut board = Board::new(Some(Duration::from_secs(1)));
+            let now = Instant::now();
+            observe(&mut board, live(1, 1), 1.0, 100.0, now);
+            observe(&mut board, live(2, 1), 2.0, 600.0, now);
+            let mut output = LiveOutput::default();
+            let emit = |out: &mut LiveOutput, b: &Board| {
+                out.next(b, b.live_phase(true), None, str::to_owned)
+            };
+            assert!(emit(&mut output, &board).is_some());
+            assert!(board.placement().is_some());
+            assert_eq!(board.recent_dps(), Some(500.0));
+            let later = now + Duration::from_secs(if error { 1 } else { 4 });
+            board.check_freshness(now, false);
+            assert!(emit(&mut output, &board).is_none());
+            board.check_freshness(later, error);
+            assert!(emit(&mut output, &board).is_some());
+            board.check_freshness(later, false);
+            assert!(!board.expire(later));
+            assert!(emit(&mut output, &board).is_none());
+            let delayed = snapshot(&board);
+            assert_eq!(delayed.phase, "delayed");
+            assert_eq!(delayed.total, Some(600.0));
+            assert_eq!(delayed.total_healing, Some(150.0));
+            assert!(delayed.recent_dps.is_none() && delayed.recent_hps.is_none());
+            assert!(delayed.rows[0].recent_dps.is_none() && delayed.rows[0].recent_hps.is_none());
+            assert!(delayed.board.is_none() && board.placement().is_none());
+            assert!(board.recent_dps().is_none() && board.recent_hps().is_none());
+            board.follow(live(3, 1), later);
+            assert_ne!(board.live_phase(true), "live");
+            observe(&mut board, live(3, 1), 3.0, 750.0, later);
+            assert_eq!(board.live_phase(true), "live");
+            assert!(board.placement().is_some() && board.recent_dps().is_none());
+            observe(&mut board, live(4, 1), 4.0, 950.0, later);
+            assert_eq!(board.recent_dps(), Some(200.0));
+            assert_eq!(board.recent_hps(), Some(50.0));
+            board.follow(event(5, 0, Phase::Spectating), later);
+            board.check_freshness(later + Duration::from_secs(4), false);
+            assert_eq!(board.live_phase(true), "spectating");
+        }
     }
 
     #[test]

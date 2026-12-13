@@ -313,6 +313,7 @@ impl App {
                     .err()
                     .map(text::cannot_read_capture);
             }
+            self.board.check_freshness(now, self.problem.is_some());
             self.board.expire(now);
             self.rebuild = true;
             self.emit_live();

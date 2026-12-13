@@ -911,7 +911,7 @@ async function copyBattleSummary() {
 }
 
 function isCurrentExit(exit: OverlayExit) {
-  const current = overlay.exit;
+  const current = overlay.reportableExit;
   return current?.id === exit.id && current.message === exit.message;
 }
 
@@ -922,7 +922,7 @@ const reportCopyNote = computed(() => {
 });
 
 async function copyExitReport() {
-  const exit = overlay.exit;
+  const exit = overlay.reportableExit;
   if (exit === null) return;
   let error: unknown = null;
   try {
@@ -950,7 +950,7 @@ const errorMessages = computed(() => {
   }
   push(live.error);
   push(overlay.error);
-  push(overlay.exit?.message);
+  push(overlay.reportableExit?.message);
   return list;
 });
 </script>
@@ -1158,7 +1158,7 @@ const errorMessages = computed(() => {
       snapshotWarning
     }}</v-alert>
     <v-alert
-      v-if="errorMessages.length > 0 || overlay.failed"
+      v-if="errorMessages.length > 0 || overlay.reportableExit"
       type="error"
       variant="tonal"
       density="compact"
@@ -1168,10 +1168,10 @@ const errorMessages = computed(() => {
         <div v-for="message in errorMessages" :key="message">{{ message }}</div>
       </template>
       <div v-else>{{ t('control.exitedSilently') }}</div>
-      <p v-if="overlay.failed && overlay.exit" class="text-caption mt-2">
+      <p v-if="overlay.reportableExit" class="text-caption mt-2">
         {{ t('report.contents') }}
       </p>
-      <div v-if="overlay.failed && overlay.exit" class="d-flex align-center flex-wrap ga-2 mt-1">
+      <div v-if="overlay.reportableExit" class="d-flex align-center flex-wrap ga-2 mt-1">
         <v-btn :prepend-icon="mdiContentCopy" variant="text" size="small" @click="copyExitReport">
           {{ t('report.copy') }}
         </v-btn>

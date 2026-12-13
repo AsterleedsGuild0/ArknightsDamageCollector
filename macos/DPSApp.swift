@@ -5,7 +5,7 @@ import Darwin
 final class DPSApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate {
     let chinese: Bool
 
-    init(chinese: Bool = Locale.preferredLanguages.first?.hasPrefix("zh") == true) {
+    init(chinese: Bool = prefersSimplifiedChinese()) {
         self.chinese = chinese
         super.init()
     }

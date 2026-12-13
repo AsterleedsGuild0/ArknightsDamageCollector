@@ -159,6 +159,23 @@ do {
                gapState.groupState == "carriedForward" && gapSession.history.completed.count == 1,
                "An empty settlement after a gap carries the last real damage and healing exactly once")
 
+    var ready = healingSample(0, 0, 0)
+    ready.battle_token = "next"; ready.operators = [:]; ready.battle_active = false
+    try gapSession.accept(ready)
+    ready.frame = 3; ready.game_seconds = 0.1; ready.battle_active = true
+    try gapSession.accept(ready)
+    try expect(gapState.phase == "waitingDamage" && gapState.round == nil && gapState.rows.isEmpty &&
+               gapSession.history.completed.count == 1, "Activation after a preparation reset clears the live board")
+    var accepted = healingSample(30, 1, 50)
+    accepted.battle_token = "next"; accepted.battle_active = true
+    accepted.interrupted_after = true; accepted.reset_after = true
+    try gapSession.accept(accepted)
+    var recovered = healingSample(60, 2, 0, ended: 1)
+    recovered.battle_token = "next"; recovered.operators = [:]
+    let invalidCarry = try gapSession.accept(recovered)
+    try expect(invalidCarry == nil && gapState.groupState == "lastObserved" && gapState.gameSeconds == 1 &&
+               gapState.totalHealing == 50, "An empty end cannot move a pre-rewind observation to the recovered clock")
+
     let old = try JSONDecoder().decode(Damage.self, from: Data(#"{"physical":5,"arts":0,"true_damage":0,"elemental":0}"#.utf8))
     try expect(old.healing == nil && old.valid, "Missing legacy healing remains unknown")
     var negativeHealing = healingSample(90, 3, -1)

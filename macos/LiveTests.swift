@@ -36,6 +36,39 @@ func runLiveTests() throws {
         direct.observe(newBattle)
         try expect(direct.current?.number == 2, "Fresh counters appear in their own group after reconnect")
     }
+    for (preferred, chinese) in [(["zh-Hant", "en"], false), (["ja", "zh-Hans"], true),
+                                 (["zh_TW", "zh-HK", "zh-mo"], false), (["zh-Hant", "zh-CN"], true),
+                                 (["EN", "zh-CN"], false), (["zh-Hans-TW"], true), (["ja"], false)] {
+        try expect(prefersSimplifiedChinese(preferred) == chinese, "Use the first supported language and script")
+    }
+    for sameToken in [false, true] {
+        let prepared = DamageHistory()
+        prepared.observe(sample(300, 10, 600, ended: 1))
+        let token = sameToken ? "a" : "b"
+        var prep = sample(0, 0, -1, token); prep.battle_active = false
+        prepared.observe(prep)
+        prep.frame = 3; prep.game_seconds = 0.1
+        prepared.observe(prep)
+        try expect(prepared.display?.number == 1, "Retain the previous result during preparation")
+        var fresh = sample(6, 0.2, -1, token); fresh.battle_active = true
+        prepared.observe(fresh)
+        try expect(prepared.display == nil && !prepared.waitingForBattle && prepared.completed.count == 1,
+                   "A preparation reset clears the board on activation even before damage")
+        prepared.observe(sample(30, 1, 10, token))
+        try expect(prepared.current?.number == 2, "New counters belong to the next group")
+    }
+    for rewind in [true, false] {
+        let recovered = DamageHistory()
+        var accepted = sample(30, 1, 100)
+        accepted.interrupted_after = true; accepted.reset_after = rewind
+        recovered.observe(accepted)
+        try expect(recovered.current?.last.frame == 30, "Preserve the accepted measurement")
+        let settled = recovered.observe(sample(60, 2, -1, ended: 1))
+        try expect(settled == !rewind && recovered.completed.count == 1 &&
+                   recovered.completed[0].last.frame == (rewind ? 30 : 60) &&
+                   recovered.completed[0].countersCarriedForward == !rewind,
+                   "Only a confirmed rewind prevents a later empty end from carrying counters")
+    }
     let placementGap = DamageHistory()
     var interrupted = sample(10, 10, 100)
     interrupted.interrupted_after = true

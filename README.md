@@ -29,7 +29,7 @@ Records are saved to `%LOCALAPPDATA%\ArknightsDamageCollector\captures` by defau
 
 ## GUI and overlay (experimental)
 
-On Windows and Linux/Proton the Live page subscribes on launch. Select Start to run the overlay. The GUI passes `--live` to receive damage, healing, DPS/HPS and placement updates. Pause display freezes the view while the collector keeps recording. Resume catches up to the latest observation. Use Stop on the Overlay page to stop recording. On macOS the app connects automatically and Pause collection stops the reader.
+On Windows and Linux/Proton the Live page subscribes on launch. Select Start to run the overlay. The GUI passes `--live` to receive damage, healing, DPS/HPS and placement updates. Pause display freezes the view while the collector keeps recording. Resume catches up to the latest observation. If reading fails or the collector goes silent for more than three seconds during live collection, the overlay keeps the totals, hides recent rates and labels, and shows a delay. Rates need a fresh baseline after recovery. The chart scales to the available samples. Its header shows the maximum time window. Use Stop on the Overlay page to stop recording. On macOS the app connects automatically and Pause collection stops the reader.
 
 A dual-axis chart can show DPS and HPS together. When only one axis has data the title follows its metric. A gap over five game seconds resets the recent-rate baseline. Retain the previous result for 1 to 3600 seconds or set 0 to keep it until the next battle.
 

@@ -21,6 +21,7 @@ pub fn live_phase(
 ) -> (&'static str, Option<String>) {
     let phase = match raw {
         _ if paused => "paused",
+        _ if problem.is_some() => "delayed",
         Some("Client or data layout unsupported; waiting for a different process.") => "error",
         Some("Waiting for the authorized read-only worker.") => "starting",
         Some("Waiting for the official Windows client." | crate::capture::MULTIPLE_GAMES) => {
@@ -151,6 +152,9 @@ impl Output {
         if let Some(line) = self.notice(board) {
             return text::qualify(text::collector_line(line), board.estimated());
         }
+        if board.live_phase(true) == "delayed" {
+            return text::qualify(text::delayed(), board.estimated());
+        }
         let event = board.latest_event().or(match self.latest.as_ref() {
             Some(Line::State(event)) => Some(*event),
             _ => None,
@@ -183,6 +187,20 @@ mod tests {
             assert_eq!(detail.as_deref(), Some(text::collector_line(line)));
         }
         assert_eq!(live_phase(&board, true, true, None, None), ("paused", None));
+    }
+
+    #[test]
+    fn capture_read_failures_hide_live_data_but_do_not_disable_resume() {
+        let mut board = Board::new(None);
+        let now = Instant::now();
+        observe(&mut board, event(1, 1, Phase::Capturing), 1.0, 100.0, now);
+        for (paused, expected) in [(false, "delayed"), (true, "paused")] {
+            let problem = Some("read failed".to_owned());
+            assert_eq!(
+                live_phase(&board, true, paused, None, problem.clone()),
+                (expected, problem)
+            );
+        }
     }
 
     fn wire(event: Event) -> String {

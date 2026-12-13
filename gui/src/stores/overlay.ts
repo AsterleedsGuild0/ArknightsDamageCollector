@@ -24,6 +24,7 @@ export const useOverlayStore = defineStore('overlay', () => {
   const exit = computed(() => (status.value.state === 'exited' ? status.value : null));
   /** The overlay exited with an error, which its troubleshooting report helps with. */
   const failed = computed(() => exit.value !== null && exit.value.code !== 0);
+  const reportableExit = computed(() => (!busy.value && failed.value ? exit.value : null));
   /** The last failure, in the current language. */
   const error = computed(() => (failure.value === null ? null : errorText(failure.value)));
   const label = computed(() => {
@@ -48,7 +49,7 @@ export const useOverlayStore = defineStore('overlay', () => {
     return true;
   }
 
-  async function refresh() {
+  async function refreshStatus() {
     const request = ++refreshRequest;
     try {
       const next = await overlayStatus();
@@ -58,16 +59,25 @@ export const useOverlayStore = defineStore('overlay', () => {
     }
   }
 
+  async function refresh() {
+    if (!busy.value) await refreshStatus();
+  }
+
   async function run(action: () => Promise<void>) {
+    if (busy.value) return;
     busy.value = true;
+    // A new live diagnostic can arrive before the launch command returns.
+    // Retire the previous report and reject any polls still in flight.
+    acceptedRefresh = ++refreshRequest;
+    if (exit.value) status.value = { state: 'stopped' };
     failure.value = null;
     try {
       await action();
     } catch (cause) {
       failure.value = cause;
     } finally {
+      await refreshStatus();
       busy.value = false;
-      await refresh();
     }
   }
 
@@ -106,6 +116,7 @@ export const useOverlayStore = defineStore('overlay', () => {
     setEdit,
     exit,
     failed,
+    reportableExit,
     label,
     refresh,
     // The overlay starts in the GUI's language and follows it while running.
