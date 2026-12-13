@@ -18,7 +18,7 @@
    4. 定位同目录下的 `GameAssembly.dll` 映像。
 
    每次新连接都会执行 `stream_id += 1` 并使用新的 `RoundHistory`。
-3. `worker::sample()` 调用 `Decoder::sample(&impl Memory, Image)`。`worker::classify()` 将 `Snapshot::{Waiting, State(Phase), Live(Frame)}` 转为 `worker::Message`。预加载和开始过渡报告不带分组的 `Starting`。只有 `MAIN` 确认己方参战后才开启分组，即使此时还没有计数。普通战斗的己方完成标记、当前战斗状态的完成标记或 `END` 可以结算已有分组。联防和 Boss 战不使用普通战斗的己方完成标记。阶段不写入 JSONL。
+3. `worker::sample()` 调用 `Decoder::sample(&impl Memory, Image)`。`worker::classify()` 将 `Snapshot::{Waiting, State(Phase), Live(Frame)}` 分别转为一条 `worker::Message`。遇到 `Snapshot::Interrupted(frame)` 时，先发送 `Message::Frame(frame)`，再发送 `Message::State(Phase::Uncertain)`，使中断前后的速率分开计算。预加载和开始过渡报告不带分组的 `Starting`。只有 `MAIN` 确认己方参战后才开启分组，即使此时还没有计数。普通战斗的己方完成标记、当前战斗状态的完成标记或 `END` 可以结算已有分组。联防和 Boss 战不使用普通战斗的己方完成标记。阶段不写入 JSONL。
 4. `Message::Frame` 先经过 `RoundHistory::observe()` 去重，结算时沿用计数，再交给 `Recorder::append()` 写入。
 5. 提权路径：`uac::Session::launch()` 用 `ShellExecuteExW("runas")` 启动同一个可执行文件，附带隐藏参数 `--uac-reader <token> <parent_pid> <game_pid>`。子进程运行 `worker::serve()`，通过命名管道发送 `Message`；主进程每次轮询最多读取 8 条。**只有主进程写文件。**
 
@@ -89,7 +89,7 @@ scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版
   - 每个指针都用 `pointer()` 检查地址范围和 8 字节对齐；每个托管对象都检查 IL2CPP 类名和命名空间。
   - 使用有上限的定长缓冲区（`MAX_ROWS = 128`、`MAX_KEY = 110`）。
   - `BattleController.playerSide` 表示战斗区域对应的阵营，不是阶段或玩家席位。读取计数前先核对卫戍协议状态、`selfPlayerIndex`、观战索引和己方是否独占统计阵营。普通战斗还要检查己方席位的 `SelfBattleRoundStatus`。观战或当前阵营归属不清时不读取计数。切回己方后恢复采集，将可能混入其他视角的计数标为估算。
-  - 重读干员条目、列表头和卫戍协议归属信息，再用 `same_battle` 复核对局身份、状态、阵营和时钟；不一致就拒绝整帧。读取可选的棋盘后再次复核阶段和对局，此时不一致只省略棋盘。
+  - 复核干员条目、列表头、计数来源和卫戍协议归属，再用 `same_tick` 核对对局身份、状态、阵营和时钟。任一项不一致就拒绝整帧。尝试读取可选棋盘后，即使没读到棋盘，也要再次复核计数来源、视角和对局。若仅时钟前进，只省略棋盘。若因归属变化等原因复核报错，用 `Snapshot::Interrupted` 返回已验证的计数，省略棋盘。
   - `Reader::board` 将 `runtimeCard2Chess` 与 `UnitManager.<characters>` 中的有效槽位（`m_items` 前 `<count>` 项）交叉核对。要求 `ChessInst.playerIndex` 属于己方、阵营一致、卡片键与两个对象的 `cardUid` 一致，且 `Character` 的 ID 以 `char_` 开头。
   - 沿 `m_rootTile` → `Tile._data` → `TileData.heightType` 读取高度类型。在 `MapData.tiles` 中找到地块数据的索引，再在 `MapData.map`（按行排列的 `Int16[,]`）中查找唯一对应的格子。找不到唯一格子就跳过该单位，不猜位置。棋盘读取或校验失败（包括复核有效槽位、数量和引用时发现变化）只令 `board: None`，不丢弃伤害帧。
   - 格式错误的数据既不算 `Waiting`，也不当成零。
@@ -162,6 +162,7 @@ scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版
 ## 测试与质量检查
 
 - 采集器：用 `cargo test --locked -p arknights-damage-collector -- --list` 列出内置单元测试；传入测试名或模块名即可筛选。覆盖层在任意平台运行的测试有 `capture::tests`、`config::tests`、`view::tests`、`camera::tests`、`names::tests`、`options::tests`、`text::tests`；`app::tests` 仅在 Windows 上运行。GUI 的设置、系统语言、名称表和 Proton 会话测试可在 Linux 上运行（`settings::tests`、`locale::tests`、`operators::tests`、`launcher::proton::tests`）。测试名是描述行为的短句，例如 `rejects_clock_or_object_changes_during_counter_read`。
+- 安装 Qt Quick Test 后，运行 `qmltestrunner -input overlay/quickshell/tests` 即可验证 Quickshell 伤害面板，无需启动 niri 或游戏。
 - 测试夹具：
   - `battle::tests::Scene`：基于稀疏字节表的 `Memory` 实现，读取缺失字节会返回错误，而不是零。`Scene::board` 添加地图和单位，用于测试有效槽位、地块查找，以及省略棋盘但保留计数的情形。`Racing` 在读取伤害后修改后续读取结果；`Denied` 总是返回 `PermissionDenied`。
   - `record::tests`：使用以 PID 和时间命名的临时目录，测试结束时删除。
