@@ -13,7 +13,7 @@
 1. `collect()` 先检查进程的完整性级别：低于中等时（`uac::below_medium_integrity`）以 `check_integrity` 报错退出，因为这样的进程看不到以管理员身份启动的游戏。之后用 `thread::park_timeout` 每 500 ms 轮询一次。`windows::discover()` 按可执行文件名精确匹配 `Arknights.exe`，返回 `Target::{Idle, MultipleGames, Game(pid)}`。有多个客户端时不会挑选其中一个。
 2. `Monitor::step()` 管理连接。`Reporter` 在提示变化时打印，`Stream::dispatch` 按顺序发送每次阶段变化，包括同一批提权消息内的所有变化。遇到新 PID 时，`Game::attach()` 依次执行：
    1. 打开受限查询句柄。
-   2. 检查映像文件名、x64 PE32+ 头和 Authenticode 发布者 `Shanghai Hypergryph Network Technology Co., Ltd.`。
+   2. 检查映像文件名、映像位于本地磁盘（盘符路径且该盘不是 `DRIVE_REMOTE`，在打开文件之前检查）、x64 PE32+ 头和 Authenticode 发布者 `Shanghai Hypergryph Network Technology Co., Ltd.`。任一项不通过、没有有效签名，或查询句柄被 Win32 `5` 拒绝的进程都按 `Unsupported` 处理，绝不致命：任何程序都可以取这个名字。
    3. 打开 `PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ` 句柄，用 `CompareObjectHandles` 防止 PID 被复用。
    4. 定位同目录下的 `GameAssembly.dll` 映像。
 
@@ -46,7 +46,7 @@ JSONL v3 规则（见 `src/record.rs`、`README.zh-CN.md`）：
 - `src/`：采集器的全部代码。单元测试位于各文件末尾的 `#[cfg(test)] mod tests`。
 - `gui/`：Tauri 2 配置 GUI（Bun、Vue 3、TypeScript、Vuetify `md3` blueprint、Pinia、vue-i18n）。`gui/src-tauri` 是 crate `arknights-damage-gui`：负责应用配置目录下的设置 JSON、应用数据目录下的干员名称表，以及覆盖层启动器（Windows 上直接启动；Linux 上启动到正在运行的游戏所在的 Wine/Proton 会话中），启动器总会传 `--allow-uac`。前端位于 `gui/src`，界面文字在 `gui/src/locales/`。
 - `overlay/`：实验性覆盖层，不参与采集器构建。`win32/`（crate `arknights-damage-overlay`）在关闭即结束的 Job Object 中启动采集器，追读其 JSONL，采集器退出时覆盖层带着其退出摘要一起退出。每个组件都是游戏窗口上独立的点击穿透分层窗口。上一场的统计保留到己方下一场战斗开始或 `keepSeconds` 到期（`0` 表示不限时）。其他工具：`quickshell/shell.qml`（niri 下读取 JSONL 记录的 layer-shell 覆盖层）、`win32-probe/`（workspace 外的独立分层窗口探针）、`proton-run.sh`（在游戏的 Proton 会话中运行 Windows 程序）。用法见各文件开头注释。
-- `scripts/dist-linux.sh [dir]`：构建 Linux 发布目录（Linux 版 GUI；用固定版本、校验过 SHA-256 并缓存在 `~/.cache/adc-toolchain` 的 llvm-mingw 交叉编译的 Windows 版覆盖层和采集器；`libunwind.dll`；最新的 `operators.json`），输出到 `dist/` 或 `dir`，所有步骤成功后才逐个文件用重命名替换。
+- `scripts/dist-linux.sh [dir]`：构建 Linux 发布目录（Linux 版 GUI；用固定版本、校验过 SHA-256 并缓存在 `~/.cache/adc-toolchain` 的 llvm-mingw 交叉编译的 Windows 版覆盖层和采集器；`libunwind.dll`；最新的 `operators.json` 及 MAA 的许可证；`LICENSE` 和 `THIRD-PARTY-NOTICES.txt`），输出到 `dist/` 或 `dir`，所有步骤成功后才逐个文件用重命名替换。
 - 生成物（`target/`、`dist/`、`captures/`、`*.jsonl`）已被 Git 忽略。仓库没有 `tests/`、`docs/` 目录，也没有 CI、工具链版本锁定或 rustfmt/clippy 配置。
 
 ## 开发命令
@@ -78,7 +78,7 @@ curl -fsSLo target/release/operators.json https://raw.githubusercontent.com/MaaA
 scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版覆盖层、采集器放进同一目录（默认 dist/）
 ```
 
-在 Linux 上，用 `cargo build --locked --release --target x86_64-pc-windows-gnullvm -p arknights-damage-collector -p arknights-damage-overlay -p arknights-damage-gui --features tauri/custom-protocol` 配合 llvm-mingw 工具链可交叉构建这三个程序（把 `CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER` 设为其中的 `x86_64-w64-mingw32-clang`，并把它的 `bin` 加入 `PATH`；需先构建 `gui/dist`；不加 `tauri/custom-protocol` 时 GUI 是 dev 构建，会加载 `http://localhost:5173` 而不是内嵌 `gui/dist`）；`scripts/dist-linux.sh` 会为覆盖层和采集器完成这一步。这样构建的程序运行时要从同目录加载 `libunwind.dll`，GUI 还要加载 `WebView2Loader.dll`；正式发布版使用 MSVC 工具链。
+在 Linux 上，用 `cargo build --locked --release --target x86_64-pc-windows-gnullvm -p arknights-damage-collector -p arknights-damage-overlay -p arknights-damage-gui --features tauri/custom-protocol` 配合 llvm-mingw 工具链可交叉构建这三个程序（把 `CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER` 设为其中的 `x86_64-w64-mingw32-clang`，并把它的 `bin` 加入 `PATH`；需先构建 `gui/dist`；不加 `tauri/custom-protocol` 时 GUI 会成为 dev 构建，加载 `http://localhost:5173` 而不是内嵌 `gui/dist`，因此 `gui/src-tauri/build.rs` 会让这样的 release 构建失败）；`scripts/dist-linux.sh` 会为覆盖层和采集器完成这一步。这样构建的程序运行时要从同目录加载 `libunwind.dll`，GUI 还要加载 `WebView2Loader.dll`；正式发布版使用 MSVC 工具链。
 
 ## 代码约定与常用模式
 
@@ -134,6 +134,7 @@ scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版
 |`src/uac.rs`|提权检测、`runas` 启动、命名管道和就绪事件、握手、消息分帧|
 |`src/record.rs`|`Frame`/`OperatorDamage`、含 `UnitTile` 条目的可选 `Board`、`RoundHistory`、`Recorder`、JSONL v3 的 `Entry`|
 |`README.md`、`README.zh-CN.md`|用户文档（英文、简体中文）：用法、UAC 行为、组件及 JSONL v3 字段表；两份内容保持一致|
+|`LICENSE`、`THIRD-PARTY-NOTICES.txt`|项目采用 GPL-3.0-or-later（各 `Cargo.toml` 和 `gui/package.json` 的 `license`）。声明文件列出移植或随包分发的第三方内容（镜头模型、MAA 名称表；macOS 应用另见 `macos/THIRD-PARTY-NOTICES.txt`）。两个发布脚本都把这两个文件和 `MAA-OPERATORS-LICENSE.txt` 一起放进发行包；移植或随包分发新内容时要补充条目|
 |`AGENTS.md`、`AGENTS.zh-CN.md`|本指南的英文版和简体中文版；两份内容保持一致|
 |`Cargo.toml`、`Cargo.lock`|workspace 成员、最低工具链版本、采集器依赖和 `windows-sys` 特性列表，以及 `static_vcruntime` 的 `[patch.crates-io]` 来源（其 3.0.0 发布包在 Windows 上无法解包）；整个 workspace 共用一个已提交的锁文件|
 |`overlay/win32/src/capture.rs`|只读取 JSONL v3。分开记录伤害和 `healing`，仅在 `Phase::Capturing` 阶段提供由 `board` 解析的 `Placement`。曲线图保留 605 秒游戏时间的样本；若有更早的样本，还保留位于截止点或其之前的一个基准样本。DPS/HPS 选取至少 5 秒前的最近样本，否则用最早样本；跨度不足 1 秒不计算|
@@ -146,10 +147,10 @@ scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版
 |`overlay/win32/src/app.rs`|采集器子进程生命周期、游戏窗口查找、焦点与指针判断、Windows 托盘，以及从标准输入读取 `options::Command` 的线程。编辑模式下，已启用且有独立位置的组件带边框和名称显示，无数据时使用 `Board::sample()`。Windows 上被按住的组件跟随指针。Linux 的 Wine 下，组件窗口留在原处，一份可点击穿透的副本（`Game.ghost`）跟随指针，松开后组件才移到副本的位置。Xwayland 将指针下方的窗口位置加上指针在窗口内的位置，作为报告的指针坐标。过去在鼠标按住时移动窗口，也会改变报告的指针坐标，导致组件远远跑在鼠标前面。拖动只上报改动的位置字段；滚轮缩放（每格 1.1 倍）只上报 `scale`。上报行包含最近应用的表单修订号，例如 `layout {"revision":3,"layout":{"meter":{"x":0.2}}}`。标签窗口复用，每次循环重新定位，不可拖动|
 |`gui/src-tauri/src/main.rs`、`error.rs`、`locale.rs`|Tauri 命令以 `Error` 类型报告错误。`start_overlay` 启动后通过 `update` 发送已保存的设置；`save_settings` 先写文件，再向运行中的覆盖层发送 `update`（发送失败返回 `Error::OverlayConfig`）。`set_overlay_edit` 发送编辑模式命令（`Error::OverlayEdit`）；`overlay_status` 报告 `OverlayStatus::Running { editing }`，覆盖层退出后则报告展平的 `Exited(Exit)`，其中包含本次退出的序号、版本、操作系统、采集器的预期路径、GUI 启动的程序及其参数、退出码和错误信息。“覆盖层”页只在用户点击复制时用 `gui/src/report.ts` 把这些事实组成排查报告，任何出错退出都提供，包括没有退出码或错误信息的情况；`copy_text` 仅由 Rust 通过 `tauri-plugin-clipboard-manager` 把文本写入剪贴板，因此 WebView 不需要新的剪贴板权限。`Session.lifecycle` 持有覆盖层标准输入（`launcher::Input`），串行执行启停和标准输入命令；轮询仅短暂持有 `Session.overlay` 锁；`Session.language` 保存最新的语言，拿到 `lifecycle` 的命令应用它。其他命令：`load_settings`、`stop_overlay`、`system_languages`、`operator_table`、`save_operators`。退出时停止覆盖层；再次启动时 `tauri-plugin-single-instance` 将已有 GUI 切到前台|
 |`gui/src-tauri/src/settings.rs`|`Settings.overlay` 按不透明的 `serde_json::Map` 保存。`save_settings` 以 `base` 比较有独立位置的组件的 `x`、`y`、`scale`：未改动的字段保留磁盘值，且不发给运行中的覆盖层。`Session.settings` 串行处理写入和通知；其中的 `LayoutOrder` 会丢弃已被更新的表单保存改写的上报字段。接受的变化合并到 `settings.json` 的 `overlay.widgets`。GUI 通过 `overlay-layout` 按顺序收到已保存的布局变化；覆盖层上报写盘失败则发出 `overlay-layout-error`|
-|`gui/src-tauri/src/launcher.rs`|通过管道在专用线程中读取标准输出的 `layout` 行。子进程退出后，Stop 最多等待 `LAYOUT_DRAIN`（2 秒）供读取线程收尾。Windows：以挂起状态启动并加入关闭即结束的 Job Object；Stop 反复结束该 Job，直到其中没有仍在运行的进程。Linux：查找 Proton 会话；启动的进程带有 `ARKNIGHTS_DAMAGE_GUI=<GUI pid>`。只结束本 GUI 或已不存在的 GUI 启动的覆盖层和采集器进程（按文件名识别，包括其他目录中的副本），从不结束 `wineserver` 等共享的 Wine 进程|
+|`gui/src-tauri/src/launcher.rs`|通过管道在专用线程中读取标准输出的 `layout` 行。子进程退出后，Stop 最多等待 `LAYOUT_DRAIN`（2 秒）供读取线程收尾。Windows：以挂起状态启动并加入关闭即结束的 Job Object；Stop 反复结束该 Job，直到其中没有仍在运行的进程。Linux：查找当前用户拥有的那一个 `Arknights.exe` 进程所在的 Proton 会话（`proton::own`；忽略其他用户的进程）；启动的进程带有 `ARKNIGHTS_DAMAGE_GUI=<GUI pid>`。只结束本 GUI 或已不存在的 GUI 启动的覆盖层和采集器进程（按文件名识别，包括其他目录中的副本），从不结束 `wineserver` 等共享的 Wine 进程|
 |`gui/src/overlayConfig.ts`、`gui/src/components/`|默认值与 `config.rs` 同步，`fillOverlay` 补全用于显示的设置。“设置 > 覆盖层”列出组件并提供保留时长滑块（`OverlaySettings`、`TextStyleFields`、`ColorField`、`StatFields`、`WidgetSlider`）。`stores/settings.ts` 将布局改动同时应用到已保存设置和草稿；控制页的编辑模式开关使用 `stores/overlay.ts`|
 |`gui/src/`|Vue 应用：导航抽屉、覆盖层控制页、设置标签页、语言菜单、由种子色生成 Material 3 配色（`theme.ts`）；`i18n.ts` 配置 vue-i18n 和 Vuetify 适配器，检测系统语言并翻译命令错误；`stores/operators.ts` 在启动时和用户点击时下载干员名称表|
-|`gui/src-tauri/src/operators.rs`、`gui/src/stores/operators.ts`、`tauri.conf.json`|干员名称表的更新。WebView 依次从 GitHub、jsDelivr、自定义地址下载 MAA 的 `battle_data.json`，使用 `fetch(url, { cache: 'no-cache' })`：raw.githubusercontent.com 不向脚本暴露 `ETag`，也拒绝 CORS 预检请求，因此由 WebView 自己校验其缓存副本。`save_operators` 只在内容含有带名称的 `char_` 条目且与已保存副本不同时，才原子写入应用数据目录。`operators::current` 为 `operator_table` 和 `start_overlay` 选择名称表：先用下载的副本，否则用随附的副本，损坏的会被跳过并报告。CSP 的 `connect-src` 为此放行 `https:`，且必须保留 `'self' ipc: http://ipc.localhost`，否则 `invoke` 会失效|
+|`gui/src-tauri/src/operators.rs`、`gui/src/stores/operators.ts`、`tauri.conf.json`|干员名称表的更新。WebView 依次从 GitHub、jsDelivr、自定义地址下载 MAA 的 `battle_data.json`，使用 `fetch(url, { cache: 'no-cache' })`：raw.githubusercontent.com 不向脚本暴露 `ETag`，也拒绝 CORS 预检请求，因此由 WebView 自己校验其缓存副本。`save_operators` 只在内容含有带名称的 `char_` 条目且与已保存副本不同时，才原子写入应用数据目录。超过 8 MiB（`operators::MAX_BYTES`）的名称表报 `Error::OperatorsTooLarge`，超过 64 个字符的名称视为缺失；前端的 `download` 收到同样大小即停止接收，覆盖层的 `names.rs` 使用相同的两项限制。`operators::current` 为 `operator_table` 和 `start_overlay` 选择名称表：先用下载的副本，否则用随附的副本，损坏的会被跳过并报告。CSP 的 `connect-src` 为此放行 `https:`，且必须保留 `'self' ipc: http://ipc.localhost`，否则 `invoke` 会失效|
 |`overlay/win32/src/text.rs`、`names.rs`|覆盖层的英文和简体中文文字、采集器固定输出的翻译、`--lang` 取值、Windows 显示语言检测；从 `battle_data.json` 读取干员名称（`char_` 条目的 `name`、`name_en`、`profession`，逐个字段读取，形状不符的条目会被跳过而不是让整个文件失败，GUI 的校验也按同样方式读取；同名但职业不同的干员带上职业，例如 `Amiya (Guard)`）。覆盖层不会因名称表退出：`names::load` 依次尝试 `--operators`、随附的名称表，最后显示代号；无法读取或没有任何干员的名称表会被跳过（与 GUI 的规则一致），原因写到 stderr|
 
 ## 运行环境与工具

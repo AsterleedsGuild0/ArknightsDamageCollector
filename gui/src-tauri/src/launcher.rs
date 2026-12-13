@@ -423,6 +423,7 @@ mod proton {
     use crate::error::Error;
     use std::{
         fs, io,
+        os::unix::fs::MetadataExt,
         path::{Path, PathBuf},
         process::Command,
     };
@@ -451,7 +452,11 @@ mod proton {
         pub fn find() -> Result<Self, Error> {
             let mut games = Vec::new();
             for (_, path) in processes().map_err(Error::start)? {
-                if fs::read_to_string(path.join("comm")).is_ok_and(|comm| comm.trim() == GAME_COMM)
+                // Another user's process of that name is not this user's game: its environment
+                // cannot be read, and it must not keep the overlay from starting.
+                if own(&path)
+                    && fs::read_to_string(path.join("comm"))
+                        .is_ok_and(|comm| comm.trim() == GAME_COMM)
                 {
                     games.push(path);
                 }
@@ -513,6 +518,12 @@ mod proton {
                 .env("WINEDEBUG", "-all");
             command
         }
+    }
+
+    /// Whether the process at `path` in `/proc` runs as this user.
+    fn own(path: &Path) -> bool {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        fs::metadata(path).is_ok_and(|process| process.uid() == unsafe { libc::geteuid() })
     }
 
     /// Wine maps the Unix root to drive Z:.
@@ -597,6 +608,13 @@ mod proton {
         fn session_requires_a_prefix_and_a_runner() {
             assert!(Session::from_environ(b"STEAM_COMPAT_TOOL_PATHS=/r\0").is_err());
             assert!(Session::from_environ(b"WINEPREFIX=/p\0").is_err());
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn this_process_is_its_users_own_and_a_missing_one_is_not() {
+            assert!(own(Path::new("/proc/self")));
+            assert!(!own(Path::new("/proc/0")));
         }
 
         #[test]

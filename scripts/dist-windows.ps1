@@ -110,6 +110,9 @@ try {
             Assert-WindowsExecutable $file
             Copy-Item -LiteralPath $file -Destination $payload
         }
+        foreach ($notice in @('LICENSE', 'THIRD-PARTY-NOTICES.txt')) {
+            Copy-Item -LiteralPath (Join-Path $root $notice) -Destination $payload
+        }
 
         $upstream = 'https://raw.githubusercontent.com/MaaAssistantArknights/MaaResource/main'
         $operatorSource = "$upstream/resource/battle_data.json"

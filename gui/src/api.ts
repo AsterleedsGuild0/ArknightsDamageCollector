@@ -94,7 +94,8 @@ export type CommandError =
         | 'gameNotRunning'
         | 'multipleGames'
         | 'stopTimedOut'
-        | 'noOperators';
+        | 'noOperators'
+        | 'operatorsTooLarge';
     };
 
 export const loadSettings = () => invoke<Settings>('load_settings');

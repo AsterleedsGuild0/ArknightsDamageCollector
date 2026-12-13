@@ -317,6 +317,7 @@ const zhCN: Messages = {
     writeOperators: '无法写入 {path}：{detail}',
     invalidOperators: '不是有效的干员名称表：{detail}',
     noOperators: '干员名称表中没有任何干员。',
+    operatorsTooLarge: '干员名称表超过 8 MiB。',
   },
 };
 

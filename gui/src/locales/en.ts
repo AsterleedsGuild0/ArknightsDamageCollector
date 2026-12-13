@@ -332,6 +332,7 @@ const en = {
     writeOperators: 'Cannot write {path}: {detail}',
     invalidOperators: 'Not an operator name table: {detail}',
     noOperators: 'The operator name table names no operators.',
+    operatorsTooLarge: 'The operator name table is larger than 8 MiB.',
   } satisfies Record<CommandError['kind'], string>,
 };
 

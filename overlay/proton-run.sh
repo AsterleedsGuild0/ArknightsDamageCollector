@@ -4,8 +4,13 @@
 # Relies on the game's container sharing the host PID namespace and /tmp.
 # Usage: overlay/proton-run.sh 'Z:\path\to\program.exe' [args...]
 set -euo pipefail
-pid=$(pgrep -x Arknights.exe | head -n 1 || true)
-[[ -n $pid ]] || { echo "Arknights.exe is not running" >&2; exit 1; }
+# Only this user's game, and only when exactly one runs: the session must not be ambiguous.
+mapfile -t pids < <(pgrep -u "$(id -u)" -x Arknights.exe || true)
+case ${#pids[@]} in
+0) echo "Arknights.exe is not running" >&2; exit 1 ;;
+1) pid=${pids[0]} ;;
+*) echo "more than one Arknights.exe is running" >&2; exit 1 ;;
+esac
 env_of() { tr '\0' '\n' < "/proc/$pid/environ"; }
 runner=$(env_of | awk -F= '$1=="STEAM_COMPAT_TOOL_PATHS"{print substr($0, index($0,"=")+1)}')
 runner=${runner%%:*}

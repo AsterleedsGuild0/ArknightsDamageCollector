@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the Linux distribution into one folder: the Linux GUI, the overlay and the collector
-# cross-compiled for Windows with llvm-mingw, libunwind.dll (which those two load), and
-# operators.json, the bundled operator name table (MAA's battle_data.json).
+# cross-compiled for Windows with llvm-mingw, libunwind.dll (which those two load),
+# operators.json, the bundled operator name table (MAA's battle_data.json), and the licenses.
 #
 # Usage: scripts/dist-linux.sh [output-dir]   (default: dist/ in the repository)
 #
@@ -35,10 +35,19 @@ target=x86_64-pc-windows-gnullvm
 llvm_version=20261202
 llvm_name=llvm-mingw-$llvm_version-ucrt-ubuntu-22.04-x86_64
 llvm_sha256=a6e2251b0e80035795726afe6b8f5be7c095826ff28434188ce18c4b82f0802b
-operators_urls=(
-  https://raw.githubusercontent.com/MaaAssistantArknights/MaaResource/main/resource/battle_data.json
-  https://cdn.jsdelivr.net/gh/MaaAssistantArknights/MaaResource@main/resource/battle_data.json
+maa_sources=(
+  https://raw.githubusercontent.com/MaaAssistantArknights/MaaResource/main
+  https://cdn.jsdelivr.net/gh/MaaAssistantArknights/MaaResource@main
 )
+# maa <file in MaaResource> <output>
+maa() {
+  local source
+  for source in "${maa_sources[@]}"; do
+    curl -fsSL --retry 2 --max-time 120 -o "$2" "$source/$1" && return
+    rm -f "$2"
+  done
+  fail "cannot download $1 from MaaResource"
+}
 
 for tool in rustup cargo bun curl tar xz sha256sum; do
   command -v "$tool" >/dev/null || fail "missing $tool"
@@ -89,14 +98,14 @@ stage=$(mktemp -d "$out/.dist-linux.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 cp "$cargo_output/$target/release/arknights-damage-overlay.exe" \
   "$cargo_output/$target/release/arknights-damage-collector.exe" \
-  "$cargo_output/release/arknights-damage-gui" "$unwind" "$stage/"
+  "$cargo_output/release/arknights-damage-gui" "$unwind" \
+  "$root/LICENSE" "$root/THIRD-PARTY-NOTICES.txt" "$stage/"
 
-echo "Downloading operators.json"
-for url in "${operators_urls[@]}"; do
-  curl -fsSL --retry 2 --max-time 120 -o "$stage/operators.json" "$url" && break
-  rm -f "$stage/operators.json"
-done
-[[ -f $stage/operators.json ]] || fail "cannot download operators.json"
+echo "Downloading operators.json and its license"
+maa resource/battle_data.json "$stage/operators.json"
+maa LICENSE "$stage/MAA-OPERATORS-LICENSE.txt"
+grep -q 'GNU AFFERO GENERAL PUBLIC LICENSE' "$stage/MAA-OPERATORS-LICENSE.txt" ||
+  fail "the MAA license download is not the AGPL text"
 # The same rule as the GUI and the overlay: at least one char_ entry with a name.
 # shellcheck disable=SC2016 # JavaScript, not shell, expands the template literal.
 bun -e '

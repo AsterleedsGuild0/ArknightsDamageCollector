@@ -134,6 +134,7 @@ ShellRoot {
                     spacing: 4
 
                     Text {
+                        textFormat: Text.PlainText
                         color: "#00e676"
                         font.pixelSize: 14
                         text: root.game
@@ -146,6 +147,8 @@ ShellRoot {
 
                         Text {
                             required property var modelData
+                            // Names come from the capture file; never render them as markup.
+                            textFormat: Text.PlainText
                             color: "white"
                             font.pixelSize: 16
                             text: `${modelData.name}  ${Math.round(modelData.total)}  ${modelData.dps}`

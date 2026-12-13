@@ -79,6 +79,8 @@ pub enum Error {
         detail: String,
     },
     NoOperators,
+    /// A table over `operators::MAX_BYTES`.
+    OperatorsTooLarge,
 }
 
 impl Error {

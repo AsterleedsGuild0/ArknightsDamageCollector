@@ -453,6 +453,11 @@ pub fn no_operators() -> &'static str {
     text!("it names no operator", "其中没有任何干员")
 }
 
+/// Why a name table is passed over, after `cannot_read`'s path.
+pub fn operators_too_large() -> &'static str {
+    text!("it is larger than 8 MiB", "文件超过 8 MiB")
+}
+
 pub fn closed_from_tray() -> &'static str {
     text!("Closed from the tray menu.", "已从托盘菜单退出。")
 }

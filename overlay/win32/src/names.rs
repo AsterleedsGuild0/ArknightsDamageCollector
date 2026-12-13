@@ -7,12 +7,17 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
-    fs, io,
+    fs,
+    io::{self, Read},
     path::Path,
 };
 
 /// The name table's file name, both next to the programs and in the GUI's data directory.
 pub const FILE_NAME: &str = "operators.json";
+/// The largest table read, several times the size of MAA's file (about 0.7 MiB), and the longest
+/// name shown, in characters. The GUI's check has the same limits.
+const MAX_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_NAME: usize = 64;
 
 /// (Simplified Chinese, English) by operator key.
 #[derive(Debug, Default)]
@@ -35,9 +40,21 @@ struct BattleData {
     chars: HashMap<String, Value>,
 }
 
-/// A field of an entry, if it is a non-empty string.
+/// A field of an entry, if it is a non-empty string of at most `MAX_NAME` characters.
 fn text<'a>(entry: &'a Value, field: &str) -> Option<&'a str> {
-    entry.get(field)?.as_str().filter(|text| !text.is_empty())
+    entry
+        .get(field)?
+        .as_str()
+        .filter(|text| !text.is_empty() && text.chars().count() <= MAX_NAME)
+}
+
+/// The file's content, `None` if it is over `MAX_BYTES`, without reading that much.
+fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= MAX_BYTES).then_some(bytes))
 }
 
 /// A class's name (Simplified Chinese, English) by its `profession` code.
@@ -125,12 +142,13 @@ pub fn load(
         .into_iter()
         .chain(bundled.map(|path| (path, false)));
     for (path, required) in candidates {
-        let reason = match fs::read(path) {
-            Ok(bytes) => match Names::parse(&bytes) {
+        let reason = match read(path) {
+            Ok(Some(bytes)) => match Names::parse(&bytes) {
                 Ok(names) => return names,
                 Err(Invalid::Json(error)) => error.to_string(),
                 Err(Invalid::NoOperators) => text::no_operators().to_owned(),
             },
+            Ok(None) => text::operators_too_large().to_owned(),
             Err(error) if !required && error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => error.to_string(),
         };
@@ -197,6 +215,17 @@ mod tests {
     }
 
     #[test]
+    fn skips_names_too_long_to_show() {
+        let long = "x".repeat(MAX_NAME + 1);
+        let table = format!(
+            r#"{{"chars":{{"char_1":{{"name":"{long}"}},"char_2":{{"name":"乙","name_en":"{long}"}}}}}}"#
+        );
+        let names = Names::parse(table.as_bytes()).unwrap();
+        assert_eq!(names.get("char_1"), None);
+        assert_eq!(names.get("char_2"), Some(("乙", "乙")));
+    }
+
+    #[test]
     fn rejects_files_that_are_not_battle_data_or_name_no_operator() {
         assert!(matches!(
             Names::parse(b"<!DOCTYPE html>"),
@@ -234,6 +263,18 @@ mod tests {
         assert_eq!(names.get("char_143_ghost"), Some(("幽灵鲨", "Specter")));
         assert_eq!(reports.len(), 1);
         assert!(reports[0].contains("empty.json"));
+
+        // An oversized table is passed over as well, without being parsed.
+        let padded = format!(
+            r#"{{"chars":{{"char_143_ghost":{{"name":"甲"}}}}{}}}"#,
+            " ".repeat(MAX_BYTES as usize)
+        );
+        fs::write(&explicit, padded).unwrap();
+        let mut reports = Vec::new();
+        let names = load(Some(&explicit), Some(&bundled), |line| reports.push(line));
+        assert_eq!(names.get("char_143_ghost"), Some(("幽灵鲨", "Specter")));
+        assert_eq!(reports.len(), 1);
+        fs::write(&explicit, r#"{"chars":{}}"#).unwrap();
 
         // Without a usable table, codenames; a missing bundled file goes unreported.
         fs::remove_file(&bundled).unwrap();
