@@ -6,10 +6,12 @@
 
 static uint64_t race_address, race_clock;
 static BOOL switch_to_inactive;
+static uint64_t clear_also;
 void collector_test_after_read(uint64_t address) {
     if (address == race_address && race_clock) {
         uint32_t *value = (uint32_t *)(uintptr_t)race_clock;
         *value = switch_to_inactive ? 0 : *value + 1;
+        if (clear_also) *(uint32_t *)(uintptr_t)clear_also = 0;
         race_address = 0;
     }
 }
@@ -158,14 +160,32 @@ int main(void) {
         word(local+32, 1); qword(local+328, key); qword(local+976, tile); word(other+32, 2);
         word(controller+24, 1);
         NSDictionary *board = get_snapshot()[@"board"];
-        expect([board[@"units"] count] == 1 && [board[@"width"] isEqual:@3] && [board[@"height"] isEqual:@2], "Only this player's deployed character is placed");
+        expect([board[@"units"] count] == 1 && [board[@"width"] isEqual:@3] && [board[@"height"] isEqual:@2], "The internal board candidate is side-filtered, without proof of local ownership");
         NSDictionary *unit = [board[@"units"] firstObject];
         expect([unit[@"col"] isEqual:@1] && [unit[@"row"] isEqual:@1] && [unit[@"height"] isEqual:@1], "Unique map cell and high-ground height are preserved");
+        uint64_t unaligned = area(40) + 1;
+        memcpy((void *)(uintptr_t)unaligned, (const void *)(uintptr_t)dimensions, 32);
+        qword(grid+16, unaligned); sample = get_snapshot(); qword(grid+16, dimensions);
+        expect(sample[@"board"] == nil && sample[@"interrupted_after"] == nil && [sample[@"operators"] count] == 1,
+               "Misaligned board bounds omit only placement even with plausible contents");
         word(controller+24, 0); expect(get_snapshot()[@"board"] == nil, "Preparation does not show world labels"); word(controller+24, 1);
         word(chars+32, 1025); sample = get_snapshot();
         expect(sample[@"board"] == nil && [sample[@"operators"] count] == 1, "Invalid placement does not discard valid damage"); word(chars+32, 3);
         race_address = local+976; race_clock = chars+32; sample = get_snapshot(); race_clock = 0;
-        expect(sample[@"board"] == nil && [sample[@"status"] isEqual:@"live"], "Changing unit collections omit placement without corrupting counters"); word(chars+32, 3);
+        expect(sample[@"board"] == nil && [sample[@"status"] isEqual:@"live"] && !sample[@"interrupted_after"],
+               "A change confined to placement preserves counters and rate continuity"); word(chars+32, 3);
+        race_address = local+976; race_clock = chars+32; clear_also = controller+24;
+        sample = get_snapshot(); race_clock = clear_also = 0;
+        expect(sample[@"board"] == nil && [sample[@"interrupted_after"] boolValue] && [sample[@"operators"] count] == 1,
+               "An invalid placement cannot hide an observed interruption");
+        word(chars+32, 3); word(controller+24, 1);
+        word(clock+20, 240); switch_to_inactive = YES;
+        race_address = local+976; race_clock = clock+20; sample = get_snapshot();
+        race_clock = 0; switch_to_inactive = NO;
+        expect(sample[@"board"] == nil && [sample[@"interrupted_after"] boolValue] &&
+               [sample[@"frame"] intValue] == 240 && [sample[@"operators"] count] == 1,
+               "A rewind after acceptance keeps the measured frame but interrupts the rate window");
+        word(clock+20, 30);
         race_address = local+976; race_clock = clock+20; sample = get_snapshot(); race_clock = 0;
         expect(sample[@"board"] == nil && [sample[@"operators"][@"char_test"][@"healing"] doubleValue] == 750,
                "A clock tick during placement preserves previously validated damage and healing");

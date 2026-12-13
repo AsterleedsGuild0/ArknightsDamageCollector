@@ -204,8 +204,12 @@ final class DPSApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTa
         guard Date() >= retryAfter else { return }
         guard blockedPID != pid else { return }
         gameURL = url
-        if activePID != pid { history.disconnect(); activePID = pid; failures = 0 }
+        selectClient(pid)
         startReader(pid: pid, app: url)
+    }
+    func selectClient(_ pid: pid_t) {
+        guard activePID != pid else { return }
+        history.disconnect(); activePID = pid; blockedPID = nil; failures = 0
     }
     func stopReader() {
         generation = UUID()

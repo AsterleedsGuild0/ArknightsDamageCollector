@@ -45,14 +45,11 @@ final class LiveNames {
         "SUPPORT": ("辅助", "Supporter"), "SPECIAL": ("特种", "Specialist"),
     ]
 
-    private let fallback: [String: String]
     private let resolved: [String: (zh: String, en: String)]
     var language: String
 
-    init(resources: URL, tableURL: URL?, language: String) {
+    init(tableURL: URL?, language: String) {
         self.language = language
-        fallback = (try? Data(contentsOf: resources.appendingPathComponent("operator-names.json")))
-            .flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
         let raw = tableURL.flatMap { try? Data(contentsOf: $0) }
             .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["chars"]
             as? [String: Any] ?? [:]
@@ -80,7 +77,7 @@ final class LiveNames {
 
     func name(_ id: String) -> String {
         let name = resolved[id].map { language == "en" ? $0.en : $0.zh }
-            ?? (resolved.isEmpty ? fallback[id] : nil) ?? operatorCodename(id)
+            ?? operatorCodename(id)
         // Bound the final label (including profession) and JSON escaping overhead.
         guard !name.isEmpty, name.utf8.count <= 1024,
               !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return operatorCodename(id) }
@@ -149,10 +146,28 @@ struct PendingOverlayLayouts {
     }
 }
 
-// One in-flight write, one latest state and bounded layouts: no growing render backlog.
+// Coalesce redraws within a round. A busy pipe must still deliver its last
+// observation before the next round (or a no-rows transition) replaces it.
+struct PendingLiveFrames {
+    private var frames: [(round: Int?, data: Data)] = []
+
+    mutating func append(round: Int?, data: Data) {
+        if let last = frames.last, last.round == nil || last.round == round {
+            frames.removeLast()
+        }
+        frames.append((round, data))
+        // The dashboard holds the current group and up to 19 prior results.
+        if frames.count > 20 { frames.removeFirst() }
+    }
+
+    mutating func take() -> Data? {
+        frames.isEmpty ? nil : frames.removeFirst().data
+    }
+}
+
 final class LiveWriter {
     private let condition = NSCondition()
-    private var pending: Data?
+    private var pending = PendingLiveFrames()
     private var layouts = PendingOverlayLayouts()
     private var writing = false
     private var closed = false
@@ -173,7 +188,7 @@ final class LiveWriter {
         data.append(10)
         condition.lock()
         guard !closed else { condition.unlock(); return }
-        pending = data
+        pending.append(round: value.round, data: data)
         let start = !writing; writing = true
         condition.unlock()
         if start { DispatchQueue.global(qos: .utility).async { self.drain() } }
@@ -205,8 +220,8 @@ final class LiveWriter {
             let data: Data
             if let layout = layouts.take(), let json = try? JSONEncoder().encode(layout) {
                 var line = Data("layout ".utf8); line.append(json); line.append(10); data = line
-            } else if let value = pending {
-                data = value; pending = nil
+            } else if let value = pending.take() {
+                data = value
             } else {
                 writing = false; condition.broadcast(); condition.unlock(); return
             }

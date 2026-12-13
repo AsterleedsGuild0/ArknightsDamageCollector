@@ -94,6 +94,12 @@ do {
     try app.accept(next)
     try checked(app.totals.stringValue.contains("第 2 组") && app.totals.stringValue.contains("50.00"), "Next round does not add the previous round")
     let stall = DPSApp(chinese: false)
+    stall.selectClient(game.processIdentifier + 1)
+    stall.blockedPID = stall.activePID; stall.failures = 3
+    stall.selectClient(game.processIdentifier + 1)
+    try checked(stall.blockedPID == stall.activePID && stall.failures == 3, "Reselecting a blocked client preserves its failure")
+    stall.selectClient(game.processIdentifier)
+    try checked(stall.blockedPID == nil && stall.failures == 0, "A replacement client has independent health reporting")
     stall.reader = game; stall.monitoring = true
     try stall.accept(sample)
     var second = sample; second.frame = 11; second.game_seconds = 3

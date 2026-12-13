@@ -7,23 +7,35 @@ func runLiveTests() throws {
         Sample(status: "live", reason: nil, layout: "macos-copy-ios-2.8.01", battle_token: token, frame: frame, game_seconds: seconds, ended: ended,
                operators: damage < 0 ? [:] : ["char_example": Damage(physical: damage, arts: 0, true_damage: 0, elemental: 0)], observed_epoch: Double(frame))
     }
-    for end in [25.0, -1.0] {
-        let reset = DamageHistory()
-        reset.observe(sample(1, 1, 100))
-        var zero = sample(2, 2, 0); zero.battle_active = true
-        reset.observe(zero)
-        try expect(reset.display == nil, "An observed zero reset hides the previous group")
-        let changed = reset.observe(sample(3, 3, end, ended: 1))
-        try expect(reset.completed.first?.last.operators?["char_example"]?.total == 100 &&
-                   reset.completed.first?.last.ended == 0, "No settlement can reuse a pre-reset group")
-        try expect(end < 0 ? !changed && reset.display == nil : changed && reset.display?.number == 2,
-                   "Only fresh counters may settle a new group after reset")
+    for preparing in [false, true] {
+        for end in [25.0, -1.0] {
+            let reset = DamageHistory()
+            reset.observe(sample(1, 1, 100))
+            if preparing {
+                var empty = sample(2, 1.5, -1); empty.battle_active = false
+                reset.observe(empty)
+            }
+            var zero = sample(3, 2, 0); zero.battle_active = true
+            reset.observe(zero)
+            try expect(reset.display == nil, "An observed zero reset hides the previous group")
+            let changed = reset.observe(sample(4, 3, end, ended: 1))
+            try expect(reset.completed.first?.last.operators?["char_example"]?.total == 100 &&
+                       reset.completed.first?.last.ended == 0, "No settlement can reuse a pre-reset group")
+            try expect(end < 0 ? !changed && reset.display == nil : changed && reset.display?.number == 2,
+                       "Only fresh counters may settle a new group after reset")
+        }
     }
-    let direct = DamageHistory()
-    direct.observe(sample(10, 10, 600, ended: 1))
-    var newBattle = sample(1, 1, -1, "b"); newBattle.battle_active = true
-    direct.observe(newBattle)
-    try expect(direct.display == nil && direct.completed.count == 1, "A direct active reset hides but preserves history")
+    for reconnect in [false, true] {
+        let direct = DamageHistory()
+        direct.observe(sample(10, 10, 600, ended: 1))
+        if reconnect { direct.disconnect() }
+        var newBattle = sample(1, 1, -1, "b"); newBattle.battle_active = true
+        direct.observe(newBattle)
+        try expect(direct.display == nil && direct.completed.count == 1, "A direct active reset hides but preserves history")
+        newBattle.operators = sample(2, 2, 20).operators
+        direct.observe(newBattle)
+        try expect(direct.current?.number == 2, "Fresh counters appear in their own group after reconnect")
+    }
     let placementGap = DamageHistory()
     var interrupted = sample(10, 10, 100)
     interrupted.interrupted_after = true

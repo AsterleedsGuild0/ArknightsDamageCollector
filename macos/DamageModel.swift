@@ -48,6 +48,9 @@ struct OverlayUnit: Codable, Equatable {
     let col: Int
     let row: Int
     let height: Int
+    // An absent attestation is normal for the 2.8.01 side-only board.
+    // It cannot associate this unit with the local player's deployed card.
+    var verifiedLocal: Bool? = nil
 }
 
 struct OverlayPlacement: Codable, Equatable {
@@ -58,7 +61,7 @@ struct OverlayPlacement: Codable, Equatable {
     var valid: Bool {
         !level.isEmpty && level.utf8.count <= 256 && (1...256).contains(width) && (1...256).contains(height)
             && units.count <= 128 && units.allSatisfy {
-                $0.key.hasPrefix("char_") && $0.key.utf8.count <= 110 && (0..<width).contains($0.col)
+                $0.verifiedLocal == true && $0.key.hasPrefix("char_") && $0.key.utf8.count <= 110 && (0..<width).contains($0.col)
                     && (0..<height).contains($0.row) && (0...1).contains($0.height)
             }
     }
@@ -129,13 +132,14 @@ final class DamageHistory {
             // The active flag can change before the clock and counters reset.
             if let prep = preparation, !reset(sample, since: previous ?? prep) {
                 previous = sample
-                guard hasCounters else { return false }
-                // An empty preparation table can also be followed by the prior
-                // round's last positive snapshot before the clock restarts.
-                let prior = completed.last?.last
-                if prep.operators == sample.operators { return false }
-                if pendingNumber != nil, let prior = prior, !reset(sample, since: prior),
-                   prior.operators == sample.operators { return false }
+                guard !sample.operators!.isEmpty else { return false }
+                // Only stale positive rows can be a replay of the old group.
+                // A measured zero is a reset even when the clock advances.
+                if hasCounters {
+                    if prep.operators == sample.operators { return false }
+                    if pendingNumber != nil, let prior = completed.last?.last, !reset(sample, since: prior),
+                       prior.operators == sample.operators { return false }
+                }
             }
             finish()
             previous = nil; pendingNumber = nil; awaitingCounters = true
@@ -154,6 +158,10 @@ final class DamageHistory {
                 current?.last.board = sample.board
                 return false
             }
+        }
+        if previous == nil && sample.battle_active == true && sample.ended == 0 {
+            // Reattaching can start mid-battle with no preceding preparation.
+            awaitingCounters = true
         }
         previous = sample
         if sample.ended == 0 && sample.operators!.isEmpty {

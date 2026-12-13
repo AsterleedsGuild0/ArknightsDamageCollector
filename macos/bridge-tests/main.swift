@@ -4,7 +4,7 @@ do {
     var count = 0
     func expect(_ value: Bool, _ reason: String) throws { count += 1; try checked(value, reason) }
     let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
-    let names = LiveNames(resources: directory, tableURL: nil, language: "zh-CN")
+    let names = LiveNames(tableURL: nil, language: "zh-CN")
     let runtime = ExistingRuntime(gameURL: directory.appendingPathComponent("fixture.app"),
                                   collectorURL: directory.appendingPathComponent("reader"))
     try expect(runtime.matches(runtime.gameURL) && !runtime.matches(directory.appendingPathComponent("other/fixture.app")),
@@ -27,7 +27,7 @@ do {
     try expect(states.last?.total == 250 && states.last?.averageDps == 125 && states.last?.recentDps == 150,
                "Cumulative snapshots, game-time average, and team recent DPS reach the presentation")
     try expect(states.last?.rows.first?.recentDps == 150 && states.last?.phase == "live", "Recent DPS is streamed while live")
-    try expect(states.last?.rows.first?.name == "摆渡人", "The bridge reads bundled operator names")
+    try expect(states.last?.rows.first?.name == "varkis", "No usable GUI table means codenames, even with legacy resources")
     let json = try JSONEncoder().encode(states.last!)
     let decoded = try JSONDecoder().decode(LivePresentation.self, from: json)
     try expect(decoded.rateSegment == 0, "The GUI receives the initial continuity segment")
@@ -39,6 +39,11 @@ do {
     placementOnly.board = OverlayPlacement(level: "test", width: 2, height: 2,
         units: [OverlayUnit(key: "char_4166_varkis", col: 0, row: 1, height: 0)])
     try session.accept(placementOnly)
+    try expect(states.last?.board == nil && states.last?.total == 250,
+               "A same-side position matching the local operator key alone is never published")
+    placementOnly.board = OverlayPlacement(level: "test", width: 2, height: 2,
+        units: [OverlayUnit(key: "char_4166_varkis", col: 0, row: 1, height: 0, verifiedLocal: true)])
+    try session.accept(placementOnly)
     try expect(states.count == beforeDuplicate + 1 && states.last?.board == placementOnly.board,
                "A placement-only change still refreshes the overlay")
     var oversizedBoard = placementOnly
@@ -47,7 +52,7 @@ do {
     try expect(states.last?.board == nil && states.last?.total == 250,
                "An oversized UTF-8 level is omitted without dropping damage totals")
     let oversizedKey = OverlayPlacement(level: "test", width: 2, height: 2,
-        units: [OverlayUnit(key: "char_" + String(repeating: "中", count: 36), col: 0, row: 1, height: 0)])
+        units: [OverlayUnit(key: "char_" + String(repeating: "中", count: 36), col: 0, row: 1, height: 0, verifiedLocal: true)])
     try expect(!oversizedKey.valid, "Placement keys use the dashboard's byte limit")
     var rowLimit = placementOnly
     let id = "char_" + String(repeating: "中", count: 83) + "ab"
@@ -230,21 +235,22 @@ do {
     let tableFile = captureDirectory.appendingPathComponent("operators-disambiguation.json")
     try FileManager.default.createDirectory(at: captureDirectory, withIntermediateDirectories: true)
     try Data(#"{"chars":{"char_002_amiya":{"name":"阿米娅","name_en":"Amiya","profession":"CASTER"},"char_1001_amiya2":{"name":"阿米娅","name_en":"Amiya","profession":"WARRIOR"},"char_143_ghost":{"name":"幽灵鲨","name_en":"Specter","profession":"WARRIOR"}}}"#.utf8).write(to: tableFile)
-    let disambiguated = LiveNames(resources: directory, tableURL: tableFile, language: "zh-CN")
+    let disambiguated = LiveNames(tableURL: tableFile, language: "zh-CN")
     try expect(disambiguated.name("char_002_amiya") == "阿米娅（术师）" && disambiguated.name("char_1001_amiya2") == "阿米娅（近卫）" && disambiguated.name("char_143_ghost") == "幽灵鲨",
                "Shared Chinese names include class labels to match Windows")
     disambiguated.language = "en"
     try expect(disambiguated.name("char_002_amiya") == "Amiya (Caster)" && disambiguated.name("char_1001_amiya2") == "Amiya (Guard)" && disambiguated.name("char_143_ghost") == "Specter",
                "Shared English names include class labels to match Windows")
     try expect(disambiguated.name("char_4166_varkis") == "varkis" && disambiguated.name("char_123_x_y") == "x_y"
-               && names.name("char_4166_varkis") == "摆渡人", "A selected table owns lookups even when it lacks a particular key")
+               && LiveNames(tableURL: nil, language: "en").name("char_4166_varkis") == "varkis",
+               "A missing table or key falls back to codenames in either language")
     let oversized = String(repeating: "中", count: 342)
     let nearLimit = String(repeating: "a", count: 1022)
     try JSONSerialization.data(withJSONObject: ["chars": [
         "char_first": ["name": oversized, "name_en": nearLimit, "profession": "MEDIC"],
         "char_second": ["name": oversized, "profession": "WARRIOR"]
     ]]).write(to: tableFile)
-    let bounded = LiveNames(resources: directory, tableURL: tableFile, language: "zh-CN")
+    let bounded = LiveNames(tableURL: tableFile, language: "zh-CN")
     try expect(bounded.name("char_first") == "char_first", "Oversized UTF-8 names fall back to IDs")
     bounded.language = "en"
     try expect(bounded.name("char_first") == "char_first", "The limit includes profession suffixes")
@@ -253,6 +259,19 @@ do {
     large.rows = Array(repeating: row, count: 128)
     let compact = try LiveWriter.encodedFrame(large)
     try expect(compact != nil && compact!.count < 256 * 1024, "Escaped display names cannot drop the entire feed")
+    // Coalesce only within one group, even if the output pipe is still busy.
+    var pending = PendingLiveFrames()
+    pending.append(round: 1, data: Data([1]))
+    pending.append(round: 1, data: Data([2]))
+    pending.append(round: nil, data: Data([3]))
+    pending.append(round: 2, data: Data([4]))
+    pending.append(round: nil, data: Data([5]))
+    try expect(pending.take() == Data([2]) && pending.take() == Data([4]) &&
+               pending.take() == Data([5]) && pending.take() == nil,
+               "The last correction precedes the next battle and the final empty transition")
+    for i in 1...21 { pending.append(round: i, data: Data([UInt8(i)])) }
+    try expect(pending.take() == Data([2]), "A blocked feed retains at most 20 distinct rounds")
+
     let timer = Timer(timeInterval: 1, repeats: true) { _ in }
     session.timer = timer; session.preparing = true; session.resume()
     try expect(timer.isValid && session.timer === timer, "Resume during preparation preserves the polling timer")

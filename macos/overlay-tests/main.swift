@@ -109,6 +109,20 @@ do {
     history.observe(snapshot, now: 9)
     try expect(history.points.count == 1 && history.points[0].seconds == 0.5, "A new round cannot join the previous curve")
 
+    let corrected = OverlayHistory()
+    var revised = LivePresentation(phase: "live", gameSeconds: 2, round: 1, groupState: "active",
+                                   total: 600, recentDps: 500, totalHealing: 300, recentHps: 250)
+    revised.rows = [row("char_guard", damage: 600, healing: 300, rate: 500)]
+    corrected.observe(revised, now: 2)
+    revised.phase = "ended"; revised.groupState = "ended"
+    revised.total = 150; revised.totalHealing = 75; revised.recentDps = nil; revised.recentHps = nil
+    revised.rows = [row("char_guard", damage: 150, healing: 75, rate: nil)]
+    corrected.observe(revised, now: 3)
+    corrected.observe(revised, now: 4)
+    try expect(corrected.latest.recentDps == nil && corrected.latest.recentHps == nil &&
+               corrected.latest.rows.first?.recentDps == nil && corrected.latest.rows.first?.recentHps == nil,
+               "A same-clock correction invalidates rolling rates based on superseded totals")
+
     let retained = OverlayHistory()
     var result = LivePresentation(phase: "live", gameSeconds: 10, round: 1)
     result.rows = [row("char_guard", damage: 500, healing: 0, rate: 100),
@@ -160,7 +174,7 @@ do {
             ], observed_epoch: Double(i)))
     }
     let mixedHistory = OverlayHistory()
-    let liveNames = LiveNames(resources: Bundle.main.bundleURL, tableURL: nil, language: "en")
+    let liveNames = LiveNames(tableURL: nil, language: "en")
     let mixedValue = livePresentation(history: mixedRates, phase: "live", detail: nil,
                                       revision: 1, observedAt: nil, names: liveNames)
     mixedHistory.observe(mixedValue, now: 4)
@@ -206,15 +220,15 @@ do {
                "A carried settlement adds no observation and does not borrow a rate")
 
     let placement = OverlayPlacement(level: "Activities/ACT3AUTOCHESS/level_act3autochess_m01", width: 55, height: 36,
-                                    units: [OverlayUnit(key: "char_guard", col: 4, row: 31, height: 0)])
+                                    units: [OverlayUnit(key: "char_guard", col: 4, row: 31, height: 0, verifiedLocal: true)])
     let spot = OverlayCamera(placement: placement, size: CGSize(width: 5120, height: 2160))!.spot(placement.units[0])
     try expect(abs(spot.point.x - 2398.5) < 4 && abs(spot.point.y - 1032) < 5, "Camera matches the upstream measured battle position")
     try expect(OverlayCamera(placement: placement, size: CGSize(width: 1920, height: 1200)) == nil,
                "An uncalibrated narrow viewport does not display misleading labels")
-    let mixed = OverlayPlacement(level: placement.level, width: 55, height: 36, units: placement.units + [OverlayUnit(key: "char_medic", col: 5, row: 16, height: 0)])
+    let mixed = OverlayPlacement(level: placement.level, width: 55, height: 36, units: placement.units + [OverlayUnit(key: "char_medic", col: 5, row: 16, height: 0, verifiedLocal: true)])
     try expect(OverlayCamera(placement: mixed, size: CGSize(width: 1920, height: 1080)) == nil,
                "Mixed camera regions do not place labels")
-    let invalid = OverlayPlacement(level: placement.level, width: 55, height: 36, units: [OverlayUnit(key: "char_x", col: 999, row: 31, height: 0)])
+    let invalid = OverlayPlacement(level: placement.level, width: 55, height: 36, units: [OverlayUnit(key: "char_x", col: 999, row: 31, height: 0, verifiedLocal: true)])
     try expect(!invalid.valid, "Out-of-map tiles are rejected")
     let picture = overlayMeter(snapshot, widget: config.widget("meter"), chinese: true)
     try expect(picture.size.width > 0 && picture.size.height > 0 && picture.size.width < 2000,
@@ -255,9 +269,9 @@ do {
     dualSnap.rows = [row("char_guard", damage: 2000, healing: 0, rate: 2000),
                      row("char_medic", damage: 100, healing: 600, rate: 1000)]
     dualSnap.board = OverlayPlacement(level: placement.level, width: 55, height: 36, units: [
-        OverlayUnit(key: "char_guard", col: 4, row: 31, height: 0),
-        OverlayUnit(key: "char_guard", col: 6, row: 31, height: 0),
-        OverlayUnit(key: "char_medic", col: 5, row: 30, height: 1),
+        OverlayUnit(key: "char_guard", col: 4, row: 31, height: 0, verifiedLocal: true),
+        OverlayUnit(key: "char_guard", col: 6, row: 31, height: 0, verifiedLocal: true),
+        OverlayUnit(key: "char_medic", col: 5, row: 30, height: 1, verifiedLocal: true),
     ])
     dualHistory.observe(dualSnap, now: 1)
     dualSnap.gameSeconds = 2; dualHistory.observe(dualSnap, now: 2)

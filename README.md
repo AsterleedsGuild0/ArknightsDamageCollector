@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-The Apple Silicon [macOS real-time DPS/HPS app](macos/README.md) reuses an existing verified client, with the shared Tauri frontend and widget settings, automatic startup, and native damage/status/chart/operator-label windows. It is not a fresh-user installer; final settlement capture and game performance remain limited.
+The Apple Silicon [macOS real-time DPS/HPS app](macos/README.md) reuses an existing verified client, with the shared Tauri frontend and widget settings, automatic startup, and native damage, status and chart windows. Operator labels require verified local ownership, which the current Mac source cannot establish. It is not a fresh-user installer; final settlement capture and game performance remain limited.
 
 A standalone Windows x64 Rust console program. It reads only the cumulative damage and healing of each operator in the Garrison Protocol (卫戍协议) mode from the official Arknights PC client, and during battles the tiles your deployed operators stand on. It does not capture network traffic or produce per-hit logs. The first supported target is the battle layout of PC client `2.8.01`. Other game versions, and readings that fail validation, are not supported.
 

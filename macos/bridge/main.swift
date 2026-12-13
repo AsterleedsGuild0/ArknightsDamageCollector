@@ -18,7 +18,7 @@ do {
     let captures = option("--output-dir").map { URL(fileURLWithPath: $0, isDirectory: true) }
         ?? supportRoot.appendingPathComponent("Captures")
     let instance = try InstanceLock(path: supportRoot.appendingPathComponent("app.lock"))
-    let names = LiveNames(resources: resources, tableURL: option("--operators").map { URL(fileURLWithPath: $0) },
+    let names = LiveNames(tableURL: option("--operators").map { URL(fileURLWithPath: $0) },
                           language: option("--lang") ?? "en")
     let application = NSApplication.shared
     application.setActivationPolicy(.accessory)

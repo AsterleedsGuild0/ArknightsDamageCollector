@@ -33,13 +33,24 @@ final class OverlayHistory {
             // Retain the last measured rolling rates in the labelled previous result
             // between battles, without presenting them as ongoing collection.
             let previous = Dictionary(latest.rows.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+            // Replacing the counters at the measured tick also supersedes
+            // the rates derived from those counters, even with the same id.
+            let corrected = value.gameSeconds == latest.gameSeconds && value.groupState == "ended"
+            var changed = value.rows.count != previous.count || value.total != latest.total ||
+                value.totalHealing != latest.totalHealing
             for index in value.rows.indices {
                 let row = previous[value.rows[index].id]
+                if corrected && (row?.total != value.rows[index].total || row?.healing != value.rows[index].healing) {
+                    changed = true
+                    continue
+                }
                 if value.rows[index].recentDps == nil { value.rows[index].recentDps = row?.recentDps }
                 if value.rows[index].recentHps == nil { value.rows[index].recentHps = row?.recentHps }
             }
-            if value.recentDps == nil { value.recentDps = latest.recentDps }
-            if value.recentHps == nil { value.recentHps = latest.recentHps }
+            if !corrected || !changed {
+                if value.recentDps == nil { value.recentDps = latest.recentDps }
+                if value.recentHps == nil { value.recentHps = latest.recentHps }
+            }
         }
         if value.phase == "live" || value.groupState == "ended", let seconds = value.gameSeconds {
             // Only the meter retains rates. Settlement corrects the cumulative endpoint.

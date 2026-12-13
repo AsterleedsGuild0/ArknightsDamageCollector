@@ -122,8 +122,8 @@ static BOOL same_activity(uint32_t observed, uint32_t expected, BOOL *interrupte
     return observed == expected;
 }
 
-// Optional placement follows the upstream 2.8.01 board contract. Every managed type, extent,
-// ownership and stable reference is checked; unsupported placement never invalidates damage.
+// Candidate geometry only. A side match cannot attest local card ownership.
+// The bridge omits unverified candidates from the UI and public feed.
 static NSDictionary *board_snapshot(uint64_t controller, BOOL *interrupted) {
     if (!same_activity(u32(controller + 24), 1, interrupted)) return nil;
     uint64_t level = ptr(controller + 720);
@@ -131,7 +131,9 @@ static NSDictionary *board_snapshot(uint64_t controller, BOOL *interrupted) {
     NSString *identifier = board_string(level, 160);
     uint64_t map = ptr(controller + 360); check_object(map, "MapData", "Torappu");
     uint64_t grid = ptr(map + 16); check_object(grid, "Int16[,]", "System");
-    uint64_t dimensions = ptr(grid + 16), bounds[4]; read_bytes(dimensions, bounds, sizeof(bounds));
+    uint64_t dimensions = ptr(grid + 16), bounds[4];
+    require(pointer(dimensions), @"invalid board dimensions");
+    read_bytes(dimensions, bounds, sizeof(bounds));
     uint64_t rows = bounds[0], cols = bounds[2];
     require(rows > 0 && rows <= 128 && cols > 0 && cols <= 128 && bounds[1] == 0 && bounds[3] == 0 &&
             ptr(grid + 24) == rows * cols, @"invalid board dimensions");
@@ -190,8 +192,16 @@ static void same_battle(const uint64_t identities[][2], size_t count, uint64_t c
     for (size_t i = 0; i < count; i++)
         require(ptr(identities[i][0]) == identities[i][1], @"battle identity changed");
     uint8_t current[12]; read_bytes(statics + 20, current, sizeof(current));
-    require(!memcmp(tick, current, sizeof(current)) && u32(controller + 552) == state &&
-            same_activity(u32(controller + 24), side, interrupted), @"battle advanced during snapshot");
+    if (interrupted) {
+        uint32_t before, after;
+        int64_t oldTime, newTime;
+        memcpy(&before, tick, 4); memcpy(&after, current, 4);
+        memcpy(&oldTime, tick + 4, 8); memcpy(&newTime, current + 4, 8);
+        if (after < before || newTime < oldTime) *interrupted = YES;
+    }
+    BOOL active = same_activity(u32(controller + 24), side, interrupted);
+    require(active && !memcmp(tick, current, sizeof(current)) && u32(controller + 552) == state,
+            @"battle advanced during snapshot");
 }
 
 static NSDictionary *snapshot(void) {
@@ -285,11 +295,14 @@ static NSDictionary *snapshot(void) {
     NSDictionary *board = nil;
     if (state != 3 && side == 1) {
         @try {
-            NSDictionary *candidate = board_snapshot(controller, &interrupted);
-            if (candidate) same_battle(identities, identity_count, controller, statics, tick, state, side, &interrupted);
-            board = candidate;
+            board = board_snapshot(controller, &interrupted);
         }
-        @catch (NSException *error) { (void)error; /* Placement remains unavailable; damage stays valid. */ }
+        @catch (NSException *error) { (void)error; /* Bad geometry alone does not break a rate window. */ }
+        // An invalid slot may have thrown before the activity check.
+        @try {
+            same_battle(identities, identity_count, controller, statics, tick, state, side, &interrupted);
+        }
+        @catch (NSException *error) { (void)error; board = nil; }
     }
     NSString *identity = [NSString stringWithFormat:@"%llx-%llx-%llx-%llx-%llx-%llx", controller, native, logger, stats, level, mode];
     NSMutableDictionary *result = [@{@"status": @"live", @"layout": @"macos-copy-ios-2.8.01", @"battle_token": identity, @"frame": @(frame),

@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-The shared Vue/Vuetify/Tauri frontend runs on Apple Silicon. Native AppKit windows provide the damage meter, status, chart and operator labels. The bridge reuses the verified local 2.8.01 game copy. Windows and Linux/Proton use the same Live page with manual startup and data from the Win32 overlay.
+The shared Vue/Vuetify/Tauri frontend runs on Apple Silicon. Native AppKit windows provide the damage meter, status and chart. The bridge reuses the verified local 2.8.01 game copy. Windows and Linux/Proton use the same Live page with manual startup and data from the Win32 overlay.
 
 ## Use
 
@@ -20,7 +20,7 @@ Between battles, the native meter retains the last observed rolling DPS/HPS and 
 
 Panels follow the game window and normally show only while the game is in front; they never activate it. The chart supports DPS, HPS or cumulative damage, per operator or in total, over 10–600 game seconds. Unknown rates remain gaps. Native text rendering and the edit header differ from Win32; the shared settings and statistics have the same meaning.
 
-Operator labels use the upstream season-3 camera calibration and require a game content area at least 16:9, a recognized 55×36 map and consistent own-side deployed-unit positions. Unsupported views or unavailable placement hide labels without discarding DPS/HPS. The game camera is not read: an operator-details view or a different arena camera can misalign labels, as on Windows. Duplicate operators display the combined counter for their character key. Position data is live only and is not written to macOS JSONL captures.
+The 2.8.01 Mac source can identify a map side and character key, but cannot verify who owns each deployed card. The bridge hides unverified operator labels even when the key matches a row. The meter, chart and Windows labels are unaffected. Position data is excluded from macOS JSONL captures.
 
 Damage, healing and the battle clock are validated before optional board positions are read. A battle-state change during the placement read discards only placement and retains the already validated statistics, so label-read failures do not discard the entire damage frame.
 
