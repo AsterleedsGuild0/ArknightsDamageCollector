@@ -1688,7 +1688,7 @@ const errorMessages = computed(() => {
             :prepend-icon="mdiChartTimelineVariant"
             :variant="showTrend ? 'flat' : 'tonal'"
             :color="showTrend ? 'primary' : undefined"
-            :disabled="!hasTrend"
+            :disabled="!showTrend && !hasTrend"
             @click="toggleTrend"
             >{{ t('live.trendChart') }}</v-btn
           >

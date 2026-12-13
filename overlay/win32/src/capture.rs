@@ -357,6 +357,11 @@ impl Board {
             }
             return;
         }
+        // A fresh visible row supersedes the hidden endpoint of this very same
+        // marker. Do not discard other retired rounds or a late archive-only correction.
+        if self.prior.back().is_some_and(|prior| prior.id == round) {
+            self.prior.pop_back();
+        }
         // A skipped poll may be a duplicate or an interruption whose status is
         // still in the pipe. A carried total is not a baseline for a correction.
         if self.samples.back().is_some_and(|last| {
@@ -1383,6 +1388,10 @@ mod tests {
                 observe(&mut board, resume, 4.0, 200.0, now + keep);
             }
             assert_eq!(totals(&board), [200.0]);
+            assert!(
+                board.take_prior().is_empty(),
+                "resumed group is already visible"
+            );
             assert!(board.estimated() && board.rows()[0].estimated);
             assert!(board.rows()[0].dps.is_none());
             assert_eq!(board.placement().unwrap().units[0].col, 8);

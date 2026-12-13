@@ -147,16 +147,16 @@ export const useLiveStore = defineStore('live', () => {
     }
     // Retention can expire while spectating. A newer observation of the same
     // local round replaces its archived result, even if the first update is settlement.
-    const held = history.value[0];
-    if (
-      prev.round === null &&
-      next.rows.length > 0 &&
-      held &&
-      held.snapshot.sessionId === next.sessionId &&
-      held.round === next.round
-    ) {
-      history.value = history.value.slice(1);
-      if (held.snapshot.estimated === next.estimated) {
+    const held = next.rows.length
+      ? history.value.find(
+          (entry) => entry.snapshot.sessionId === next.sessionId && entry.round === next.round,
+        )
+      : undefined;
+    if (held) {
+      history.value = history.value.filter((entry) => entry !== held);
+      // A frozen display may never have received the intervening empty board.
+      // In that case the active series is newer than the archived endpoint.
+      if (prev.round === null && held.snapshot.estimated === next.estimated) {
         peakDps.value = held.peakDps;
         peakHps.value = held.peakHps;
         operatorPeaks.value = held.operatorPeaks;
@@ -195,7 +195,6 @@ export const useLiveStore = defineStore('live', () => {
         seconds - lastPoint.seconds > 3)
     ) {
       trend.value = [];
-      beforeTick = null;
     }
     plottedSegment = next.rateSegment;
     const current = trend.value;
@@ -214,7 +213,8 @@ export const useLiveStore = defineStore('live', () => {
       peakDps.value = beforeTick.dps;
       peakHps.value = beforeTick.hps;
       operatorPeaks.value = beforeTick.operators;
-    } else {
+    } else if (!beforeTick || lastPoint?.seconds !== seconds) {
+      // Restarting the line at the same clock must not checkpoint that tick's own peak.
       beforeTick = { dps: peakDps.value, hps: peakHps.value, operators: operatorPeaks.value };
     }
     updatePeaks(next);
@@ -242,7 +242,9 @@ export const useLiveStore = defineStore('live', () => {
     const current = snapshot.value;
     const fromDisplay =
       !value.archiveOnly ||
-      (current.sessionId === value.sessionId && current.round === value.round && !old);
+      (current.sessionId === value.sessionId &&
+        current.round === value.round &&
+        (!old || current.revision > old.snapshot.revision));
     const source = fromDisplay
       ? {
           snapshot: value.archiveOnly ? current : value,
@@ -277,7 +279,10 @@ export const useLiveStore = defineStore('live', () => {
       beforeTick: undo ? null : (retained?.beforeTick ?? null),
     };
     if (index >= 0) entries[index] = item;
-    else entries.unshift(item);
+    else entries.push(item);
+    // The overlay can retire B before switching the visible board from A to C.
+    // Both producers number rounds monotonically within a GUI session.
+    entries.sort((a, b) => b.snapshot.sessionId - a.snapshot.sessionId || b.round - a.round);
     history.value = entries.slice(0, MAX_HISTORY_ROUNDS);
   }
 

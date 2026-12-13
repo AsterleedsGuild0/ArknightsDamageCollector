@@ -466,6 +466,96 @@ test('silent macOS startup failures use the copied exit and the selected languag
   }
 });
 
+async function liveReplay() {
+  platform = 'windows';
+  setActivePinia(createPinia());
+  const live = useLiveStore();
+  await live.load();
+  await live.connect();
+  const base = {
+    ...live.snapshot,
+    sessionId: 8,
+    groupState: 'active',
+    phase: 'live',
+    estimated: true,
+  };
+  let revision = 0;
+  const tick = (round, gameSeconds, total, dps, changes = {}) => {
+    const rates = { recentDps: dps, recentHps: dps === null ? null : dps / 4 };
+    deliver({
+      ...base,
+      revision: ++revision,
+      round,
+      gameSeconds,
+      total,
+      totalHealing: total / 4,
+      rows: round === null ? [] : [{ id: 'a', total, healing: total / 4, ...rates }],
+      ...rates,
+      ...changes,
+    });
+  };
+  return { live, tick };
+}
+
+test('a hidden expiry and same-round return leave no duplicate and archive the latest peaks', async () => {
+  for (const oldEndpoint of [true, false]) {
+    const { live, tick } = await liveReplay();
+    tick(1, 1, 300, 100);
+    tick(1, 1, 300, null, { phase: 'paused' });
+    if (oldEndpoint) tick(1, 2, 400, null, { archiveOnly: true, groupState: 'lastObserved' });
+    tick(1, 3, 500, null, { rateSegment: 2 });
+    expect(live.history).toHaveLength(0);
+    tick(1, 4, 800, 300, { rateSegment: 2 });
+    tick(1, 5, 1100, 300, { rateSegment: 2 });
+    tick(1, 6.5, 1200, null, { archiveOnly: true, groupState: 'ended' });
+    tick(null, null, 0, null, { phase: 'waitingBattle' });
+    expect(live.history).toHaveLength(1);
+    expect(live.history[0]).toMatchObject({
+      peakDps: 300,
+      peakHps: 75,
+      operatorPeaks: { a: { dps: 300, hps: 75 } },
+      snapshot: { total: 1200, totalHealing: 300, groupState: 'ended' },
+    });
+  }
+});
+
+test('intermediate archives precede a displayed round even without its final amendment', async () => {
+  for (const pause of [true, false]) {
+    const { live, tick } = await liveReplay();
+    tick(1, 1, 100, 10);
+    if (pause) tick(1, 1, 100, null, { phase: 'paused' });
+    tick(2, 1, 20, null, { archiveOnly: true, groupState: 'ended' });
+    tick(3, 1, 30, null);
+    expect(live.history.map((item) => item.round)).toEqual([2, 1]);
+    for (let round = 4; round < 20; round++) tick(round, 1, round, null, { archiveOnly: true });
+    for (const round of [20, 21, 22]) tick(round, 1, round, null);
+    expect(live.history.map((item) => item.round)).toEqual(
+      Array.from({ length: 19 }, (_, i) => 21 - i),
+    );
+  }
+});
+
+test('same-clock resume breaks the chart but keeps the peak checkpoint for measured corrections', async () => {
+  for (const archiveOnly of [true, false]) {
+    const { live, tick } = await liveReplay();
+    tick(1, 1, 100, 20);
+    tick(1, 2, 600, 500);
+    tick(1, 2, 600, null, { phase: 'paused' });
+    tick(1, 2, 600, 500);
+    expect(live.trend.map((point) => point.seconds)).toEqual([2]);
+    expect(live.peakDps).toBe(500);
+    tick(1, 2, 150, null, { groupState: 'ended', phase: 'waitingBattle', archiveOnly });
+    tick(2, 1, 9, null);
+    expect(live.history[0]).toMatchObject({
+      peakDps: 20,
+      peakHps: 5,
+      operatorPeaks: { a: { dps: 20, hps: 5 } },
+      snapshot: { total: 150 },
+    });
+    expect(live.history[0].trend).toHaveLength(0);
+  }
+});
+
 test('batched endpoints are archived in order without flashing on the live board', async () => {
   platform = 'windows';
   setActivePinia(createPinia());
