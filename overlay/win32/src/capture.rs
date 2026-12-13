@@ -905,14 +905,43 @@ struct WireRow {
     share: f64,
 }
 
-/// Builds a `live <json>` line only when the displayed snapshot changes.
+/// Deduplicates display updates independently of unfinished observations during pause.
 #[derive(Default)]
 pub struct LiveOutput {
     last: Option<WireSnapshot>,
+    paused_at: Option<Position>,
 }
 
 impl LiveOutput {
-    pub fn next(
+    pub fn emit(
+        &mut self,
+        board: &mut Board,
+        paused: Option<&Board>,
+        (phase, detail): (&'static str, Option<String>),
+        operator_name: impl Fn(&str) -> String,
+        mut publish: impl FnMut(String),
+    ) {
+        let archives = if paused.is_some() {
+            board.take_paused()
+        } else {
+            board.take_prior()
+        };
+        for prior in archives {
+            if let Some(line) = self.next(&prior, "waitingBattle", None, &operator_name) {
+                publish(line);
+            }
+        }
+        if let Some(line) = self.next(paused.unwrap_or(board), phase, detail, &operator_name) {
+            publish(line);
+        }
+        if paused.is_some()
+            && let Some(line) = self.paused_observation(board, operator_name)
+        {
+            publish(line);
+        }
+    }
+
+    fn next(
         &mut self,
         board: &Board,
         phase: &'static str,
@@ -925,7 +954,35 @@ impl LiveOutput {
             return None;
         }
         payload.revision += 1;
-        let mut json = serde_json::to_string(&payload).expect("live snapshot serializes");
+        let line = Self::encode(&payload)?;
+        self.last = Some(payload);
+        Some(line)
+    }
+
+    /// Stop can terminate the overlay without another poll. Give the launcher
+    /// one copy of each new unfinished observation while the display is frozen.
+    /// Leave it unpublished on the board so normal retirement still works.
+    fn paused_observation(
+        &mut self,
+        board: &Board,
+        operator_name: impl Fn(&str) -> String,
+    ) -> Option<String> {
+        if !board.unpublished || board.ended || self.paused_at == Some(board.last_record) {
+            return None;
+        }
+        let last = self.last.as_mut()?;
+        let mut payload = live_snapshot(board, "paused", None, last.revision + 1, operator_name);
+        payload.archive_only = true;
+        payload.group_state = Some("lastObserved");
+        let line = Self::encode(&payload)?;
+        // Advance the wire revision without invalidating frozen display deduplication.
+        last.revision = payload.revision;
+        self.paused_at = Some(board.last_record);
+        Some(line)
+    }
+
+    fn encode(payload: &WireSnapshot) -> Option<String> {
+        let mut json = serde_json::to_string(payload).expect("live snapshot serializes");
         // Compare with the original labels on later ticks, even when escaping
         // forces the wire representation to fall back to operator IDs.
         const MAX_JSON: usize = 256 * 1024 - b"live \n".len();
@@ -940,7 +997,6 @@ impl LiveOutput {
                 return None;
             }
         }
-        self.last = Some(payload);
         Some(format!("live {json}"))
     }
 }
@@ -2060,6 +2116,59 @@ mod tests {
         assert_eq!(retired.len(), 1);
         assert_eq!(retired[0].total_damage(), 15.);
         assert!(board.take_paused().is_empty());
+    }
+
+    #[test]
+    fn a_paused_poll_stages_each_new_unfinished_observation_once_without_thawing_the_display() {
+        let mut board = Board::new(None);
+        let now = Instant::now();
+        let mut output = LiveOutput::default();
+        let mut poll = |board: &mut Board, paused: Option<&Board>| {
+            let mut snapshots = Vec::new();
+            let phase = if paused.is_some() { "paused" } else { "live" };
+            output.emit(board, paused, (phase, None), str::to_owned, |line| {
+                let json =
+                    serde_json::from_str::<serde_json::Value>(line.strip_prefix("live ").unwrap())
+                        .unwrap();
+                snapshots.push(json);
+            });
+            snapshots
+        };
+        observe(&mut board, live(1, 1), 1., 100., now);
+        poll(&mut board, None);
+        let frozen = board.freeze();
+        let paused = Some(&frozen);
+        assert_eq!(poll(&mut board, paused)[0]["total"], 100.);
+        for seq in [2, 3] {
+            observe(&mut board, live(seq, 1), seq as f64, seq as f64 * 100., now);
+            let updates = poll(&mut board, paused);
+            assert_eq!(updates.len(), 1);
+            let row = &updates[0];
+            assert_eq!(row["revision"], seq + 1);
+            assert_eq!(row["archiveOnly"], true);
+            assert_eq!(row["phase"], "paused");
+            assert_eq!(row["groupState"], "lastObserved");
+            assert_eq!(row["total"], seq as f64 * 100.);
+            assert_eq!(row["totalHealing"], seq as f64 * 25.);
+            assert!(
+                row["board"].is_null() && row["recentDps"].is_null() && row["recentHps"].is_null()
+            );
+            assert!(poll(&mut board, paused).is_empty());
+        }
+        // Retirement still reports the last row even without a settlement.
+        observe(&mut board, live(4, 2), 1., 15., now);
+        let updates = poll(&mut board, paused);
+        assert_eq!(updates.len(), 3);
+        assert_eq!(updates[0]["phase"], "waitingBattle");
+        assert_eq!(updates[0]["total"], 300.);
+        assert_eq!(updates[1]["total"], 100.);
+        assert_eq!(updates[2]["round"], 2);
+        assert_eq!(updates[2]["total"], 15.);
+        assert_eq!(updates[2]["archiveOnly"], true);
+        let resumed = poll(&mut board, None);
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0]["archiveOnly"], false);
+        assert_eq!(resumed[0]["total"], 15.);
     }
 
     #[test]

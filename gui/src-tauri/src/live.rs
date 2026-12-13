@@ -381,6 +381,7 @@ impl Readers {
 struct State {
     generation: u64,
     snapshot: Snapshot,
+    paused_observation: Option<Snapshot>,
     channel: Option<Channel<Snapshot>>,
 }
 
@@ -394,8 +395,23 @@ impl State {
         }
     }
 
+    // An archive amendment must never become the current board for a new
+    // subscriber, a restart or an exit transition.
+    fn archive(&mut self, mut snapshot: Snapshot) {
+        self.snapshot.revision += 1;
+        snapshot.revision = self.snapshot.revision;
+        if let Some(channel) = &self.channel
+            && channel.send(snapshot).is_err()
+        {
+            self.channel = None;
+        }
+    }
+
     /// Keep the last measured totals (and their session ID) until a new frame arrives.
     fn transition(&mut self, phase: &str, diagnostic: Option<&str>, detail: Option<String>) {
+        if let Some(observation) = self.paused_observation.take() {
+            self.archive(observation);
+        }
         self.snapshot.launcher_transition = true;
         self.snapshot.phase = phase.into();
         self.snapshot.diagnostic = diagnostic.map(str::to_owned);
@@ -425,6 +441,7 @@ impl Default for Feed {
                 phase: "stopped".into(),
                 ..Snapshot::default()
             },
+            paused_observation: None,
             channel: None,
         })))
     }
@@ -461,16 +478,25 @@ impl Feed {
         snapshot.overlay_id = state.snapshot.overlay_id;
         snapshot.launcher_transition = false;
         if snapshot.archive_only {
-            // Forward the archive amendment, but never cache it as the current
-            // board for a new subscriber, a restart or an exit transition.
-            state.snapshot.revision += 1;
-            snapshot.revision = state.snapshot.revision;
-            if let Some(channel) = &state.channel
-                && channel.send(snapshot).is_err()
-            {
-                state.channel = None;
+            // The overlay still owns retirement and settlement. Only a launcher
+            // transition during display pause needs the unfinished observation.
+            if snapshot.phase == "paused" {
+                snapshot.phase = "waitingBattle".into();
+                state.paused_observation = Some(snapshot);
+                return;
             }
+            if state
+                .paused_observation
+                .as_ref()
+                .is_some_and(|last| last.round == snapshot.round)
+            {
+                state.paused_observation = None;
+            }
+            state.archive(snapshot);
         } else {
+            if snapshot.phase != "paused" {
+                state.paused_observation = None;
+            }
             state.snapshot = snapshot;
             state.notify();
         }
@@ -565,6 +591,81 @@ mod tests {
         let s = feed.0.lock().unwrap();
         assert_eq!(s.snapshot.revision, revision + 1);
         assert!(s.snapshot.round.is_none() && !s.snapshot.archive_only);
+    }
+
+    #[test]
+    fn only_the_latest_unfinished_pause_observation_is_archived_on_stop() {
+        for action in ["stop", "exit", "restart", "resume", "settle"] {
+            let feed = Feed::default();
+            let generation = feed.begin(11);
+            let (send, recv) = std::sync::mpsc::channel();
+            feed.subscribe(Channel::new(move |body| {
+                let tauri::ipc::InvokeResponseBody::Json(data) = body else {
+                    panic!("expected a live snapshot");
+                };
+                send.send(serde_json::from_str::<serde_json::Value>(&data).unwrap())
+                    .unwrap();
+                Ok(())
+            }));
+            let frame = |phase: &str, round, total, archive_only| Snapshot {
+                phase: phase.into(),
+                round: Some(round),
+                total: Some(total),
+                archive_only,
+                group_state: Some(
+                    if archive_only {
+                        "lastObserved"
+                    } else {
+                        "active"
+                    }
+                    .into(),
+                ),
+                ..Default::default()
+            };
+            feed.publish(generation, frame("paused", 1, 100., false));
+            feed.publish(generation, frame("paused", 1, 200., true));
+            feed.publish(generation, frame("paused", 1, 300., true));
+            let visible: Vec<_> = recv.try_iter().collect();
+            assert_eq!(visible.len(), 2);
+            assert_eq!(visible[1]["total"], 100.);
+            match action {
+                "stop" => feed.stop(generation, None),
+                "exit" => feed.fail(generation, "silentExit", None),
+                "restart" => (),
+                "resume" => feed.publish(generation, frame("live", 1, 400., false)),
+                _ => {
+                    let mut settled = frame("waitingBattle", 1, 320., true);
+                    settled.group_state = Some("ended".into());
+                    feed.publish(generation, settled);
+                    feed.publish(generation, frame("paused", 2, 90., true));
+                    feed.stop(generation, None);
+                }
+            }
+            feed.begin(12);
+            let events: Vec<_> = recv.try_iter().collect();
+            assert!(
+                events.windows(2).all(|p| p[1]["revision"].as_u64().unwrap()
+                    == p[0]["revision"].as_u64().unwrap() + 1)
+            );
+            let archived: Vec<_> = events.iter().filter(|e| e["archiveOnly"] == true).collect();
+            if action == "resume" {
+                assert!(archived.is_empty());
+                assert_eq!(events.last().unwrap()["total"], 400.);
+                continue;
+            }
+            assert_eq!(archived.len(), if action == "settle" { 2 } else { 1 });
+            assert_eq!(
+                archived[0]["total"],
+                if action == "settle" { 320. } else { 300. }
+            );
+            let last = archived.last().unwrap();
+            assert_eq!(last["phase"], "waitingBattle");
+            assert_eq!(last["groupState"], "lastObserved");
+            assert_eq!(last["sessionId"], generation);
+            assert_eq!(last["overlayId"], 11);
+            assert_eq!(last["total"], if action == "settle" { 90. } else { 300. });
+            assert_eq!(events.last().unwrap()["total"], 100.);
+        }
     }
 
     #[test]

@@ -400,25 +400,17 @@ impl App {
         if !self.live {
             return;
         }
-        let (phase, detail) = self.live_phase();
-        let mut publish = |board: &Board, phase, detail| {
-            if let Some(line) = self
-                .live_output
-                .next(board, phase, detail, |id| text::operator(id).to_owned())
-            {
+        let status = self.live_phase();
+        self.live_output.emit(
+            &mut self.board,
+            self.paused.as_ref(),
+            status,
+            |id| text::operator(id).to_owned(),
+            |line| {
                 let mut out = io::stdout().lock();
                 let _ = writeln!(out, "{line}").and_then(|()| out.flush());
-            }
-        };
-        let archives = if self.paused.is_some() {
-            self.board.take_paused()
-        } else {
-            self.board.take_prior()
-        };
-        for prior in archives {
-            publish(&prior, "waitingBattle", None);
-        }
-        publish(self.paused.as_ref().unwrap_or(&self.board), phase, detail);
+            },
+        );
     }
 
     /// Edit mode: a press starts a drag, the pointer moves the widget until release, and the
