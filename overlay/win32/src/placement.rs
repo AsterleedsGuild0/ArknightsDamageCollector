@@ -1,11 +1,25 @@
 //! Screen coordinates, independent of Win32. Only explicit gestures change saved positions.
 use crate::{
-    config::{Config, Dock, Position, WidgetId},
+    config::{Config, Dock, Position, SCALE, WidgetId},
     view::Rect,
 };
 
 type Point = (i32, i32);
 const GAP: i32 = 6;
+
+pub fn compact_scale(width: i32) -> f32 {
+    (width as f32 / 200.0).max(0.68)
+}
+
+/// One notch changes the displayed size by 10%. Fitting alone never edits
+/// the preference, even if the user scrolls up against an existing cap.
+pub fn wheel_scale(saved: f32, delta: i32, base: f32, compact_width: Option<i32>) -> f32 {
+    let limit = compact_width.map_or(SCALE.1, |w| (compact_scale(w) / base).min(SCALE.1));
+    if delta == 0 || limit <= SCALE.0 || (delta > 0 && saved >= limit) {
+        return saved;
+    }
+    (saved.min(limit) * 1.1_f32.powf(delta as f32 / 120.0)).clamp(SCALE.0, limit)
+}
 
 /// The visible game frame includes the title bar. The client area remains the scale reference.
 #[derive(Clone, Copy, Debug)]
@@ -318,6 +332,22 @@ mod tests {
         right: 1204,
         bottom: 704,
     };
+
+    #[test]
+    fn wheel_zoom_follows_the_visible_scale_without_saving_hidden_steps() {
+        let mut saved = 1.0;
+        for _ in 0..10 {
+            saved = wheel_scale(saved, 120, 1.0, Some(150));
+        }
+        assert_eq!(saved, 1.0);
+        let smaller = wheel_scale(saved, -120, 1.0, Some(150));
+        assert!((smaller - 0.75 / 1.1).abs() < f32::EPSILON);
+        assert_eq!(wheel_scale(0.7, 120, 1.0, Some(150)), 0.75);
+        assert_eq!(wheel_scale(1.0, 120, 0.75, Some(171)), 1.1);
+        assert_eq!(wheel_scale(1.0, -120, 3.0, Some(96)), 1.0);
+        assert_eq!(wheel_scale(saved, 120, 1.0, None), 1.1);
+        assert_eq!(wheel_scale(SCALE.1, 120, 1.0, None), SCALE.1);
+    }
 
     #[test]
     fn only_narrow_docks_get_a_temporary_fitted_width() {
