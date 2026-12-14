@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { env } from 'node:process';
 
 const root = resolve(import.meta.dir, '../..');
 
@@ -20,7 +21,7 @@ function generate() {
     const run = spawnSync(
       'bun',
       ['scripts/third-party-licenses.js', output, `${target}=arknights-damage-gui`],
-      { cwd: root, encoding: 'utf8', env: { ...process.env, CARGO_NET_OFFLINE: 'true' } },
+      { cwd: root, encoding: 'utf8', env: { ...env, CARGO_NET_OFFLINE: 'true' } },
     );
     if (run.status !== 0) throw new Error(run.stderr);
     return readFileSync(output, 'utf8');
