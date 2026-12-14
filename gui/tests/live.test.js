@@ -98,9 +98,11 @@ test('validation failures lead to the affected tab and disappear when the draft 
     };
     expect(await settings.save()).toBe(false);
     expect(settings.invalidTab).toBe(tab);
-    expect(settings.error).toBeTruthy();
+    expect(settings.fieldError).toBe(errorText({ kind }));
+    expect(settings.error).toBeNull();
     settings.revert();
     expect(settings.invalidTab).toBeNull();
+    expect(settings.fieldError).toBeNull();
     expect(settings.error).toBeNull();
     expect(settings.dirty).toBe(false);
   }
@@ -120,9 +122,10 @@ for (const [kind, field, tab] of [
     expect(await settings.save()).toBe(false);
     settings.draft.overlay.keepSeconds = 60;
     expect(settings.invalidTab).toBe(tab);
-    expect(settings.error).toBe(errorText({ kind }));
+    expect(settings.fieldError).toBe(errorText({ kind }));
     settings.draft[field] = original;
     expect(settings.dirty).toBe(true);
+    expect(settings.fieldError).toBeNull();
     expect(settings.error).toBeNull();
     expect(settings.invalidTab).toBeNull();
     settings.draft.overlay.keepSeconds = settings.saved.overlay.keepSeconds;
@@ -143,9 +146,10 @@ test('an action using invalid saved settings still reports the failure with a co
   };
   expect(await settings.restorePositions()).toBe(false);
   expect(settings.invalidTab).toBe('capture');
-  expect(settings.error).toBeTruthy();
+  expect(settings.fieldError).toBe(errorText({ kind: 'relativeCaptureDir' }));
   onSave = (args) => receipt(args, 1);
   expect(await settings.save()).toBe(true);
+  expect(settings.fieldError).toBeNull();
   expect(settings.error).toBeNull();
   expect(settings.invalidTab).toBeNull();
 });
@@ -214,6 +218,57 @@ const customized = {
 function receipt(args, sequence, overlay = args.settings.overlay, deliveryError = null) {
   return { sequence, settings: { ...args.settings, overlay }, layout: {}, deliveryError };
 }
+
+for (const [action, run] of [
+  ['language change', (store) => store.setLanguage('en')],
+  ['position reset', (store) => store.restorePositions()],
+]) {
+  test(action + ' reports a failed write without losing a rejected draft', async () => {
+    const store = freshSettings(customized);
+    store.draft.outputDir = 'relative';
+    const disk = { kind: 'writeSettings', path: 'settings.json', detail: 'disk full' };
+    onSave = ({ settings }) => {
+      throw settings.outputDir === 'relative' ? { kind: 'relativeCaptureDir' } : disk;
+    };
+    expect(await store.save()).toBe(false);
+    expect(await run(store)).toBe(false);
+    expect(store.error).toBe(errorText(disk));
+    expect(store.fieldError).toBe(errorText({ kind: 'relativeCaptureDir' }));
+    expect(store.invalidTab).toBe('capture');
+    expect(store.saved.language).toBe('system');
+    expect(store.saved.overlay).toEqual(fillOverlay(customized));
+    store.revert();
+    expect(store.fieldError).toBeNull();
+    expect(store.error).toBe(errorText(disk));
+    onSave = (args) => receipt(args, 1);
+    expect(await store.restorePositions()).toBe(true);
+    expect(store.error).toBeNull();
+  });
+}
+
+test('a saved reset reports failed delivery alongside field validation and keeps Undo', async () => {
+  const store = freshSettings(customized);
+  store.draft.operatorsUrl = 'invalid';
+  const delivery = { kind: 'overlayConfig', detail: 'disconnected' };
+  onSave = (args) => {
+    if (args.settings.operatorsUrl === 'invalid') throw { kind: 'operatorsUrl' };
+    return args.undo ? receipt(args, 2, customized) : receipt(args, 1, overlayDefaults, delivery);
+  };
+  expect(await store.save()).toBe(false);
+  const undo = await store.restoreOverlayDefaults();
+  expect(store.error).toBe(errorText(delivery));
+  expect(store.fieldError).toBe(errorText({ kind: 'operatorsUrl' }));
+  expect(store.invalidTab).toBe('operators');
+  expect(store.overlayAtDefaults).toBe(true);
+  expect(store.canUndoOverlay).toBe(true);
+  expect(await undo()).toBe(true);
+  expect(store.saved.overlay).toEqual(fillOverlay(customized));
+  expect(store.error).toBeNull();
+  expect(store.fieldError).toBe(errorText({ kind: 'operatorsUrl' }));
+  expect(store.draft.operatorsUrl).toBe('invalid');
+  store.revert();
+  expect(store.fieldError).toBeNull();
+});
 
 test('the position action resets only coordinates and docking, including after a delayed layout report', async () => {
   const store = freshSettings(customized);

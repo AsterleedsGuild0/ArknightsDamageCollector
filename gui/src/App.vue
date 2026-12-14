@@ -136,6 +136,7 @@ onUnmounted(() => {
       </header>
 
       <SessionAlerts />
+      <SettingsIssue v-if="!settingsOpen" class="live-settings-issues" @open="openSettings" />
       <main ref="workspace" class="workspace">
         <v-container max-width="1120">
           <v-alert
@@ -147,7 +148,6 @@ onUnmounted(() => {
           >
             {{ t('control.unsaved') }}
           </v-alert>
-          <SettingsIssue v-if="!settingsOpen" class="mb-3" @open="openSettings" />
           <v-alert
             v-if="!settingsOpen && operators.skipped.length"
             type="warning"
@@ -227,6 +227,13 @@ onUnmounted(() => {
 .edit-hint {
   padding: 6px 16px;
   text-align: center;
+}
+.live-settings-issues {
+  flex: none;
+  width: 100%;
+  max-width: 1120px;
+  margin-inline: auto;
+  padding: 12px 16px 0;
 }
 .workspace {
   min-height: 0;

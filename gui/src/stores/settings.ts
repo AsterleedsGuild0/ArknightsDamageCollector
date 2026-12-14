@@ -75,9 +75,12 @@ export const useSettingsStore = defineStore('settings', () => {
     if (draft.value?.[field] !== value && saved.value?.[field] !== value) return null;
     return field === 'outputDir' ? 'capture' : 'operators';
   });
-  /** The last failure, in the current language. */
+  // A write using saved settings can fail or miss the running overlay
+  // while an unrelated field in the draft still needs correction.
+  const fieldError = computed(() =>
+    invalidTab.value && rejected.value ? errorText(rejected.value.cause) : null,
+  );
   const error = computed(() => {
-    if (invalidTab.value && rejected.value) return errorText(rejected.value.cause);
     if (failure.value != null) return errorText(failure.value);
     let latest = startedThrough.value;
     let message = null;
@@ -235,7 +238,7 @@ export const useSettingsStore = defineStore('settings', () => {
       }
       // A disk change may be detected before its layout notice reaches us.
       if (kind === 'overlayChanged') reset.value = null;
-      rejected.value = null;
+      if (settings === draft.value) rejected.value = null;
       failure.value = cause;
       return false;
     } finally {
@@ -298,6 +301,7 @@ export const useSettingsStore = defineStore('settings', () => {
     saved,
     draft,
     error,
+    fieldError,
     invalidTab,
     saving,
     dirty,

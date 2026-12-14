@@ -193,7 +193,10 @@ async function save() {
           class="text-body-small"
           :class="settings.dirty ? 'text-primary' : 'text-medium-emphasis'"
         >
-          {{ settings.dirty ? t('settings.unsaved') : settings.error ? '' : t('settings.saved') }}
+          <template v-if="settings.dirty">{{ t('settings.unsaved') }}</template>
+          <template v-else-if="!settings.error && !settings.fieldError">{{
+            t('settings.saved')
+          }}</template>
         </span>
         <v-btn
           variant="text"
@@ -215,7 +218,7 @@ async function save() {
     </footer>
   </section>
   <v-snackbar v-model="restored" location="top end" min-width="0" timeout="6000">
-    {{ t('settings.defaultsRestored') }}
+    {{ t('settings.defaultsSaved') }}
     <template #actions>
       <v-btn v-if="settings.canUndoOverlay" :disabled="settings.saving" @click="undoRestore">
         {{ t('settings.undo') }}

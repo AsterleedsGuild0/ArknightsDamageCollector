@@ -186,7 +186,7 @@ const zhCN: Messages = {
     captureDirHint:
       '填写绝对路径；留空则使用采集器默认目录。在 Proton 下，Linux 路径会以 Z: 路径传给采集器。',
     restoreDefaults: '恢复浮窗默认配置',
-    defaultsRestored: '已恢复浮窗默认配置',
+    defaultsSaved: '已保存浮窗默认配置',
     unsaved: '有未保存的更改',
     undo: '撤销',
     retryUndo: '重试撤销',

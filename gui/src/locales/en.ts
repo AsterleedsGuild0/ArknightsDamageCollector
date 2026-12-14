@@ -193,7 +193,7 @@ const en = {
     captureDirHint:
       'An absolute path; leave empty for the collector default. Under Proton, Linux paths are passed as Z: paths.',
     restoreDefaults: 'Restore overlay defaults',
-    defaultsRestored: 'Overlay defaults restored',
+    defaultsSaved: 'Overlay defaults saved',
     unsaved: 'Unsaved changes',
     undo: 'Undo',
     retryUndo: 'Retry undo',
