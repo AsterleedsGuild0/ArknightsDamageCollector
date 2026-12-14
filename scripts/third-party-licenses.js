@@ -18,17 +18,27 @@ if (!output || builds.length === 0 || builds.some((build) => !/^[^=]+=[^=]+$/.te
   process.exit(2);
 }
 
-/** name, version, license (SPDX expression, may be empty), dir, by `name version`. */
+/** name, version, license (SPDX expression, may be empty), repository, dir, by `name version`. */
 const components = new Map();
 
-function add(kind, name, version, license, dir) {
+function add(kind, name, version, license, repository, dir) {
   components.set(`${kind} ${name} ${version}`, {
     kind,
     name,
     version,
     license: license ?? '',
+    repository: repository ?? '',
     dir,
   });
+}
+
+/** The commit a crate was published from, which Cargo records in the package. */
+function revision(dir) {
+  try {
+    return JSON.parse(readFileSync(join(dir, '.cargo_vcs_info.json'))).git.sha1 ?? '';
+  } catch {
+    return '';
+  }
 }
 
 for (const build of builds) {
@@ -52,7 +62,8 @@ for (const build of builds) {
     const id = queue.pop();
     const item = packages.get(id);
     if (!members.has(id)) {
-      add('crate', item.name, item.version, item.license, dirname(item.manifest_path));
+      const dir = dirname(item.manifest_path);
+      add('crate', item.name, item.version, item.license, item.repository, dir);
     }
     for (const dep of nodes.get(id).deps) {
       const linked =
@@ -98,7 +109,8 @@ while (pending.length > 0) {
   visited.add(found.dir);
   const { manifest, dir } = found;
   const license = typeof manifest.license === 'string' ? manifest.license : manifest.license?.type;
-  add('package', manifest.name, manifest.version, license, dir);
+  const repository = manifest.repository?.url ?? manifest.repository;
+  add('package', manifest.name, manifest.version, license, repository, dir);
   for (const [field, optional] of [
     ['dependencies', false],
     ['optionalDependencies', true],
@@ -127,14 +139,22 @@ const sorted = [...components.values()].sort(
 /** Identical texts, such as the Apache License, are printed once for all that use them. */
 const texts = new Map();
 const index = [];
-let bare = 0;
+/** Components whose package ships no license file: only the license it states is known here. */
+const bare = [];
 for (const component of sorted) {
   const label = `${component.name} ${component.version}`;
   const files = notices(component.dir);
   if (!component.license && files.length === 0) {
     throw new Error(`${label} states no license and ships no license file`);
   }
-  if (files.length === 0) bare += 1;
+  if (files.length === 0) {
+    const commit = revision(component.dir);
+    bare.push(
+      `${label}: ${component.license}` +
+        (component.repository ? `, ${component.repository}` : '') +
+        (commit ? `, revision ${commit}` : ''),
+    );
+  }
   index.push(
     `${component.kind === 'crate' ? 'Rust crate' : 'npm package'}: ${label} (${component.license || 'see its license file'})`,
   );
@@ -159,10 +179,22 @@ const parts = [
   '',
   ...index,
 ];
+if (bare.length > 0) {
+  parts.push(
+    '',
+    'The packages of the following components ship no license file, so their license',
+    'texts and copyright notices are NOT reproduced below. Each is under the license',
+    'named here; its text is in its repository, at the revision it was published from',
+    'where the package records one.',
+    '',
+    ...bare,
+  );
+}
 for (const [text, users] of texts) {
   parts.push('', rule, users.join(', '), rule, '', text);
 }
 writeFileSync(output, parts.join('\n') + '\n');
 console.log(
-  `${output}: ${sorted.length} components, ${texts.size} license texts, ${bare} with a license name only`,
+  `${output}: ${sorted.length} components, ${texts.size} license texts, ${bare.length} without a license file`,
 );
+for (const line of bare) console.log(`  no license file: ${line}`);

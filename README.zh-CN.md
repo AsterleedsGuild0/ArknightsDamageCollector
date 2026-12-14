@@ -110,4 +110,4 @@ macOS 统计沿用 v1/v2 的累计字段。现有数据源没有 v3 的采样序
 
 版权归 Arknights Damage Collector 贡献者所有。本程序是自由软件：你可以依据自由软件基金会发布的 GNU 通用公共许可证第 3 版或（由你选择的）任何更新版本重新分发和修改它。本程序不提供任何担保；详见 [LICENSE](LICENSE)。
 
-第三方内容及其许可见 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)；macOS 应用另见 [macos/THIRD-PARTY-NOTICES.txt](macos/THIRD-PARTY-NOTICES.txt)。干员名称表是 MAA 以 AGPL-3.0 发布的数据，发行包原样附带它和它的许可证。发行包还带有打包时生成的 `THIRD-PARTY-LICENSES.txt`，列出编入程序的 Rust crate 和前端包的许可证。本项目与鹰角网络没有关联，也未获其认可；《明日方舟》及其游戏数据归各自的权利人所有。
+第三方内容及其许可见 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)；macOS 应用另见 [macos/THIRD-PARTY-NOTICES.txt](macos/THIRD-PARTY-NOTICES.txt)。干员名称表是 MAA 以 AGPL-3.0 发布的数据，发行包原样附带它和它的许可证。发行包还带有打包时生成的 `THIRD-PARTY-LICENSES.txt`，列出编入程序的 Rust crate 和前端包的许可证，并指出少数包内不带许可文本的依赖。本项目与鹰角网络没有关联，也未获其认可；《明日方舟》及其游戏数据归各自的权利人所有。

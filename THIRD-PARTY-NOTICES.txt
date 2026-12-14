@@ -7,9 +7,10 @@ and their respective rights holders.
 
 The programs are built from the Rust crates in Cargo.lock and the JavaScript
 packages in gui/bun.lock, each under its own license. Packages built by
-scripts/dist-linux.sh and scripts/dist-windows.ps1 list them, with their
-license texts, in THIRD-PARTY-LICENSES.txt; scripts/third-party-licenses.js
-generates that file. The Linux package also has LLVM-MINGW-LICENSE.txt, the
+scripts/dist-linux.sh and scripts/dist-windows.ps1 list them in
+THIRD-PARTY-LICENSES.txt with the license files their packages ship; the few
+whose package ships none are named there with their license and repository.
+scripts/third-party-licenses.js generates that file. The Linux package also has LLVM-MINGW-LICENSE.txt, the
 license of the llvm-mingw toolchain: it covers libunwind.dll and the runtime
 linked into the Windows programs built with it.
 
