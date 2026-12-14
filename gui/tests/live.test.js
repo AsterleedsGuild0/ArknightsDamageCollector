@@ -15,6 +15,7 @@ let platform;
 let deliver;
 let readStatus;
 let starts;
+let startFailure;
 let onSave;
 mock.module('@tauri-apps/api/core', () => ({
   Channel: class {
@@ -29,7 +30,10 @@ mock.module('@tauri-apps/api/core', () => ({
       return { nativeStats: true, autoStart: platform === 'macos', platform };
     if (command === 'subscribe_live') deliver = args.onEvent.onmessage;
     if (command === 'overlay_status') return readStatus?.() ?? { state: 'stopped' };
-    if (command === 'start_overlay') starts++;
+    if (command === 'start_overlay') {
+      starts++;
+      if (startFailure) throw startFailure;
+    }
   },
 }));
 const { useLiveStore } = await import('../src/stores/live');
@@ -100,6 +104,69 @@ test('validation failures lead to the affected tab and disappear when the draft 
     expect(settings.error).toBeNull();
     expect(settings.dirty).toBe(false);
   }
+});
+
+for (const [kind, field, tab] of [
+  ['relativeCaptureDir', 'outputDir', 'capture'],
+  ['operatorsUrl', 'operatorsUrl', 'operators'],
+]) {
+  test(kind + ' tracks only the rejected value when the field is undone', async () => {
+    const settings = freshSettings();
+    const original = settings.saved[field];
+    settings.draft[field] = 'invalid';
+    onSave = () => {
+      throw { kind };
+    };
+    expect(await settings.save()).toBe(false);
+    settings.draft.overlay.keepSeconds = 60;
+    expect(settings.invalidTab).toBe(tab);
+    expect(settings.error).toBe(errorText({ kind }));
+    settings.draft[field] = original;
+    expect(settings.dirty).toBe(true);
+    expect(settings.error).toBeNull();
+    expect(settings.invalidTab).toBeNull();
+    settings.draft.overlay.keepSeconds = settings.saved.overlay.keepSeconds;
+    expect(settings.dirty).toBe(false);
+    expect(settings.error).toBeNull();
+    settings.draft[field] = field === 'outputDir' ? '/other' : 'https://example.org/';
+    expect(settings.invalidTab).toBeNull();
+  });
+}
+
+test('an action using invalid saved settings still reports the failure with a corrected draft', async () => {
+  const settings = freshSettings();
+  // Loading an existing file does not run native validation.
+  settings.saved.outputDir = 'relative';
+  settings.draft.outputDir = '/corrected';
+  onSave = () => {
+    throw { kind: 'relativeCaptureDir' };
+  };
+  expect(await settings.restorePositions()).toBe(false);
+  expect(settings.invalidTab).toBe('capture');
+  expect(settings.error).toBeTruthy();
+  onSave = (args) => receipt(args, 1);
+  expect(await settings.save()).toBe(true);
+  expect(settings.error).toBeNull();
+  expect(settings.invalidTab).toBeNull();
+});
+
+test('an undone field ignores late validation without clearing an outstanding disk failure', async () => {
+  const settings = freshSettings();
+  settings.draft.outputDir = '/pending';
+  onSave = () => {
+    throw { kind: 'writeSettings', path: 'settings.json', detail: 'disk full' };
+  };
+  await settings.save();
+  const validation = Promise.withResolvers();
+  onSave = () => validation.promise;
+  settings.draft.outputDir = 'relative';
+  const pending = settings.save();
+  settings.draft.outputDir = settings.saved.outputDir;
+  validation.reject({ kind: 'relativeCaptureDir' });
+  expect(await pending).toBe(false);
+  expect(settings.invalidTab).toBeNull();
+  expect(settings.error).toContain('disk full');
+  expect(settings.dirty).toBe(false);
 });
 
 test('discarding a draft does not hide a disk failure', async () => {
@@ -1546,6 +1613,31 @@ test('a roster change at a paused tick rolls back the team peak independently of
       peakHps: null,
       operatorPeaks: { a: { dps: 500, hps: 125 } },
     });
+  }
+});
+
+test('a rejected start reports its cause while stopped and clears on retry', async () => {
+  setActivePinia(createPinia());
+  const overlay = useOverlayStore();
+  const live = useLiveStore();
+  platform = 'linux';
+  await live.load();
+  try {
+    startFailure = { kind: 'gameNotRunning' };
+    await live.start();
+    await overlay.refresh();
+    expect(overlay.running).toBe(false);
+    expect(overlay.reportableExit).toBeNull();
+    expect(overlay.error).toBe(errorText(startFailure));
+    expect(sessionAction(live, overlay.running)?.action).toBe('start');
+    startFailure = undefined;
+    readStatus = () => ({ state: 'running', editing: false });
+    await live.start();
+    expect(overlay.error).toBeNull();
+    expect(overlay.running).toBe(true);
+  } finally {
+    startFailure = undefined;
+    readStatus = undefined;
   }
 });
 

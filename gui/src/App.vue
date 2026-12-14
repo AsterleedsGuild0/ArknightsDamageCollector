@@ -32,7 +32,8 @@ function runPrimary() {
 }
 
 const statusColor = computed(() => {
-  if (overlay.failed || live.snapshot.phase === 'error') return 'error';
+  if (overlay.failed || overlay.error || live.error || live.snapshot.phase === 'error')
+    return 'error';
   if (!live.nativeStats) return overlay.running ? 'primary' : undefined;
   if (live.snapshot.phase === 'live') return 'success';
   if (['paused', 'delayed', 'stalled'].includes(live.snapshot.phase)) return 'warning';
@@ -134,9 +135,9 @@ onUnmounted(() => {
         </div>
       </header>
 
+      <SessionAlerts />
       <main ref="workspace" class="workspace">
         <v-container max-width="1120">
-          <SessionAlerts />
           <v-alert
             v-if="!settingsOpen && settings.dirty"
             type="info"

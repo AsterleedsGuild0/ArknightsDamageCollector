@@ -51,6 +51,9 @@ const errorMessages = computed(() => {
     const clean = text?.trim();
     if (clean && !list.includes(clean)) list.push(clean);
   };
+  // Keep a rejected toolbar command ahead of older snapshot diagnostics.
+  push(overlay.error);
+  push(live.error);
   // Status and the channel can arrive in either order. Never pair a new
   // troubleshooting report with diagnostics from the previous process.
   const exit = overlay.reportableExit;
@@ -67,36 +70,56 @@ const errorMessages = computed(() => {
     const diagnostic = exitDiagnostic(exit);
     if (diagnostic) push(t('live.diagnostics.' + diagnostic));
   }
-  push(live.error);
-  push(overlay.error);
   push(exit?.message);
   return list;
 });
 </script>
 
 <template>
-  <v-alert v-if="snapshotWarning" type="warning" variant="tonal" density="compact" class="mb-3">{{
-    snapshotWarning
-  }}</v-alert>
-  <v-alert
-    v-if="errorMessages.length > 0 || overlay.reportableExit"
-    type="error"
-    variant="tonal"
-    density="compact"
-    class="mb-3"
+  <!-- New command feedback must begin at the top even after scrolling a long warning. -->
+  <v-container
+    v-if="errorMessages.length || overlay.reportableExit || snapshotWarning"
+    :key="overlay.error ?? live.error ?? ''"
+    max-width="1120"
+    class="session-alerts"
   >
-    <template v-if="errorMessages.length > 0">
-      <div v-for="message in errorMessages" :key="message">{{ message }}</div>
-    </template>
-    <div v-else>{{ t('control.exitedSilently') }}</div>
-    <p v-if="overlay.reportableExit" class="text-caption mt-2">
-      {{ t('report.contents') }}
-    </p>
-    <div v-if="overlay.reportableExit" class="d-flex align-center flex-wrap ga-2 mt-1">
-      <v-btn :prepend-icon="mdiContentCopy" variant="text" size="small" @click="copyExitReport">
-        {{ t('report.copy') }}
-      </v-btn>
-      <span v-if="reportCopyNote" class="text-caption">{{ reportCopyNote }}</span>
-    </div>
-  </v-alert>
+    <v-alert
+      v-if="errorMessages.length > 0 || overlay.reportableExit"
+      type="error"
+      variant="tonal"
+      density="compact"
+    >
+      <template v-if="errorMessages.length > 0">
+        <div v-for="message in errorMessages" :key="message">{{ message }}</div>
+      </template>
+      <div v-else>{{ t('control.exitedSilently') }}</div>
+      <p v-if="overlay.reportableExit" class="text-caption mt-2">
+        {{ t('report.contents') }}
+      </p>
+      <div v-if="overlay.reportableExit" class="d-flex align-center flex-wrap ga-2 mt-1">
+        <v-btn :prepend-icon="mdiContentCopy" variant="text" size="small" @click="copyExitReport">
+          {{ t('report.copy') }}
+        </v-btn>
+        <span v-if="reportCopyNote" class="text-caption">{{ reportCopyNote }}</span>
+      </div>
+    </v-alert>
+    <v-alert v-if="snapshotWarning" type="warning" variant="tonal" density="compact">{{
+      snapshotWarning
+    }}</v-alert>
+  </v-container>
 </template>
+
+<style scoped>
+/* Keep feedback next to the toolbar without letting a long diagnostic
+   push the workspace or the save bar out of a small window. */
+.session-alerts {
+  flex: none;
+  max-height: 32vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding-block: 12px 0;
+}
+.session-alerts > .v-alert + .v-alert {
+  margin-top: 8px;
+}
+</style>

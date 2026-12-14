@@ -60,17 +60,24 @@ export const useSettingsStore = defineStore('settings', () => {
   const reset = shallowRef<{ sequence: number; retry?: () => Promise<boolean> } | null>(null);
   const canUndoOverlay = computed(() => reset.value !== null && overlayAtDefaults.value);
   const retryOverlayUndo = computed(() => (canUndoOverlay.value ? reset.value?.retry : undefined));
-  // Route only native field validation failures. A write or delivery error
-  // can still matter after the user discards a draft.
+  // A field error belongs to the exact value submitted, even if the user
+  // edits it before the reply. Keep unrelated write failures separately.
+  const rejected = shallowRef<{
+    field: 'outputDir' | 'operatorsUrl';
+    value: string;
+    cause: unknown;
+  } | null>(null);
   const invalidTab = computed(() => {
-    const cause = failure.value;
-    if (!saved.value || !cause || typeof cause !== 'object' || !('kind' in cause)) return null;
-    if (cause.kind === 'relativeCaptureDir') return 'capture';
-    if (cause.kind === 'operatorsUrl') return 'operators';
-    return null;
+    const issue = rejected.value;
+    if (!issue) return null;
+    const { field, value } = issue;
+    // Position resets and language changes submit saved values, not the draft.
+    if (draft.value?.[field] !== value && saved.value?.[field] !== value) return null;
+    return field === 'outputDir' ? 'capture' : 'operators';
   });
   /** The last failure, in the current language. */
   const error = computed(() => {
+    if (invalidTab.value && rejected.value) return errorText(rejected.value.cause);
     if (failure.value != null) return errorText(failure.value);
     let latest = startedThrough.value;
     let message = null;
@@ -151,6 +158,7 @@ export const useSettingsStore = defineStore('settings', () => {
   }
 
   async function load() {
+    rejected.value = null;
     try {
       const raw = await loadSettings();
       const settings = { ...raw, overlay: fillOverlay(raw.overlay) };
@@ -166,9 +174,10 @@ export const useSettingsStore = defineStore('settings', () => {
   async function write(settings: DisplaySettings, restore?: Restore) {
     if (saving.value || !saved.value) return false;
     saving.value = true;
+    let sent: DisplaySettings | undefined;
     try {
       // Keep a detached snapshot; edits made while the file is being written stay in the draft.
-      const sent = structuredClone(toRaw(settings));
+      sent = structuredClone(toRaw(settings));
       const current = saved.value.overlay.widgets;
       const base: Layout = {};
       // Omit the fields being reset from the comparison base so a late drag cannot
@@ -214,12 +223,19 @@ export const useSettingsStore = defineStore('settings', () => {
       if (restore?.scope === 'overlay') reset.value = undo ? null : { sequence: result.sequence };
       else if (!matchesFields(overlay, overlayDefaults)) reset.value = null;
       if (!result.deliveryError) noteLayout(result.layout, result.sequence);
+      if (settings === draft.value) rejected.value = null;
       failure.value = result.deliveryError;
       return result;
     } catch (cause) {
+      const kind = cause && typeof cause === 'object' && 'kind' in cause ? cause.kind : null;
+      if (sent && (kind === 'relativeCaptureDir' || kind === 'operatorsUrl')) {
+        const field = kind === 'relativeCaptureDir' ? 'outputDir' : 'operatorsUrl';
+        rejected.value = { field, value: sent[field], cause };
+        return false;
+      }
       // A disk change may be detected before its layout notice reaches us.
-      if (cause && typeof cause === 'object' && 'kind' in cause && cause.kind === 'overlayChanged')
-        reset.value = null;
+      if (kind === 'overlayChanged') reset.value = null;
+      rejected.value = null;
       failure.value = cause;
       return false;
     } finally {
@@ -275,7 +291,6 @@ export const useSettingsStore = defineStore('settings', () => {
   }
 
   function revert() {
-    if (invalidTab.value) failure.value = null;
     if (saved.value) draft.value = structuredClone(toRaw(saved.value));
   }
 
