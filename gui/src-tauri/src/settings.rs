@@ -613,6 +613,40 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_undo_write_leaves_the_reset_available_for_one_retry() {
+        let dir = scratch("undo-write-failure");
+        let path = dir.join(FILE_NAME);
+        let disk = Settings {
+            overlay: serde_json::from_str(
+                r#"{"keepSeconds":175,"widgets":{"meter":{"dock":1,"scale":1.8}}}"#,
+            )
+            .unwrap(),
+            ..Settings::default()
+        };
+        save(&path, &disk).unwrap();
+        let mut order = LayoutOrder::default();
+        let empty = OverlayConfig::new();
+        let scope = Some(RestoreScope::Overlay);
+        let mut form = Settings::default();
+        let (_, _, id, _) = order
+            .save_form(&path, &mut form, &empty, scope, None)
+            .unwrap();
+        let reset = load(&path).unwrap();
+        assert_ne!(reset.overlay, disk.overlay);
+
+        let temporary = dir.join(format!("{FILE_NAME}.tmp"));
+        fs::create_dir(&temporary).unwrap();
+        let mut undo = || order.save_form(&path, &mut reset.clone(), &empty, scope, Some(id));
+        assert!(matches!(undo(), Err(Error::WriteSettings { .. })));
+        assert_eq!(load(&path).unwrap(), reset);
+        fs::remove_dir(&temporary).unwrap();
+        undo().unwrap();
+        assert_eq!(load(&path).unwrap().overlay, disk.overlay);
+        assert!(matches!(undo(), Err(Error::OverlayChanged)));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn undo_restores_the_exact_pre_reset_overlay_once_and_keeps_other_settings() {
         let dir = scratch("undo-snapshot");
         let path = dir.join(FILE_NAME);

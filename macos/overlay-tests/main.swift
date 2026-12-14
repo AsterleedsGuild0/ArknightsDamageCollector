@@ -186,6 +186,31 @@ do {
         }
     }
 
+    let defaults = try OverlayConfiguration(data: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])))
+    for chinese in [false, true] {
+        for ended in [false, true] {
+            var sample = LivePresentation(phase: ended ? "ended" : "live", gameSeconds: 123.4,
+                                          round: 1, groupState: ended ? "ended" : "active")
+            sample.rows = [row("char_guard", damage: 600, healing: 150, rate: 125)]
+            var values = defaults.widget("meter").values
+            values["scale"] = 171.0 / 200
+            let picture = overlayMeter(sample, widget: OverlayWidget(id: "meter", values: values),
+                                       chinese: chinese, maxWidth: 171)
+            let note = chinese ? "归属未验证" : "Attribution unknown"
+            let title = overlayLabel(ended ? "lastBattle" : "damage", chinese: chinese)
+            var headings: [CGRect] = []
+            for op in picture.operations {
+                guard case let .text(text, rect, style, _) = op,
+                      text.contains(note) || text.contains(title) || text.contains("123.4") else { continue }
+                try expect(style.font.pointSize >= 11 && style.width(text) <= rect.width &&
+                           !headings.contains(where: { $0.intersects(rect) }),
+                           "Readable narrow meter heading: \(text), \(style.font.pointSize) pt")
+                headings.append(rect)
+            }
+            try expect(headings.count >= 2, "The attribution warning and timed heading have their own space")
+        }
+    }
+
     let retained = OverlayHistory()
     var result = LivePresentation(phase: "live", gameSeconds: 10, round: 1)
     result.rows = [row("char_guard", damage: 500, healing: 0, rate: 100),

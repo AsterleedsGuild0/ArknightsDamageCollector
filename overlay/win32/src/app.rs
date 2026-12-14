@@ -62,8 +62,6 @@ const GAME_GONE: Duration = Duration::from_secs(5);
 const GAME_WAIT: Duration = Duration::from_secs(60);
 const MENU_TOGGLE: i32 = 1;
 const MENU_EXIT: i32 = 2;
-/// The scale changes by this factor per wheel notch in edit mode.
-const WHEEL_STEP: f32 = 1.1;
 /// How far above its health bar a label goes, in tile widths there: about an operator's height.
 const HEAD_HEIGHT: f64 = 1.3;
 
@@ -433,14 +431,18 @@ impl App {
                     }
                 }
                 Input::Wheel(hwnd, delta) if self.edit => {
-                    if let Some(&(id, _)) = find(hwnd) {
-                        let common = self.config.common_mut(id);
+                    if let Some((id, window)) = find(hwnd) {
+                        let common = self.config.common_mut(*id);
                         let before = common.scale;
-                        common.scale = (before * WHEEL_STEP.powf(delta as f32 / 120.0))
-                            .clamp(config::SCALE.0, config::SCALE.1);
+                        common.scale = placement::wheel_scale(
+                            before,
+                            delta,
+                            self.base,
+                            window.compact_width(),
+                        );
                         if common.scale != before {
                             self.rebuild = true;
-                            report(id, self.layout_revision, [("scale", common.scale)]);
+                            report(*id, self.layout_revision, [("scale", common.scale)]);
                         }
                     }
                 }
@@ -739,7 +741,7 @@ impl Scene<'_> {
             return None;
         }
         let scale = base * common.scale;
-        let scale = width.map_or(scale, |w| scale.min((w as f32 / 200.0).max(0.68)));
+        let scale = width.map_or(scale, |w| scale.min(placement::compact_scale(w)));
         let widgets = &self.config.widgets;
         let any = self.edit || !self.board.is_empty();
         let mut picture = match id {

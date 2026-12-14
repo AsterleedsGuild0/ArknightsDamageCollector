@@ -203,6 +203,10 @@ func checkDocking(resources: URL, expect: (Bool, String) throws -> Void) throws 
     client.origin.x = work.minX + 116
     overlay.language("zh-CN")
     try expect(panel.frame.width == 110 && panel.frame.minX == client.maxX + 6, "A centered game fits a narrower column")
+    let reportCount = reports.count
+    for _ in 0..<10 { view.scrolled?(1) }
+    try expect(reports.count == reportCount && overlay.configuration.widget("meter").scale == 1.1025,
+               "Scrolling above the fitted width cannot silently enlarge the saved scale")
     client.origin.x = work.minX + 55
     overlay.language("zh-CN")
     try expect(panel.frame.width == 171 && panel.frame.minX == client.maxX + 6, "Moving the game restores the available width")
@@ -214,7 +218,7 @@ func checkDocking(resources: URL, expect: (Bool, String) throws -> Void) throws 
     try expect(!panel.isVisible, "Preview disappears outside edit mode without live data")
     let status = NSApp.windows.first(where: { $0.title == "Arknights · status" })
     try expect(status?.ignoresMouseEvents == true && status?.isKeyWindow == false, "Status remains click-through")
-    var sample = LivePresentation(phase: "live", gameSeconds: 88, round: 1)
+    var sample = LivePresentation(phase: "live", gameSeconds: 88, round: 1, groupState: "active")
     for i in 1...12 {
         sample.rows.append(LiveRow(id: "char_\(i)", name: "Operator \(i)", total: Double(i * 100000), averageDps: 2000,
             recentDps: Double(i * 1050), healing: Double(i * 300), averageHps: 3, recentHps: Double(i * 150),

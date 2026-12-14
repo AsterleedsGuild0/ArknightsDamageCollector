@@ -31,6 +31,11 @@ struct OverlayGameWindow {
     let pid: pid_t
     let space: OverlaySpace
     var frame: NSRect { space.client }
+    var baseScale: Double { min(3, max(0.75, frame.height / 1080)) }
+
+    func scaleLimit(width: Double?) -> Double {
+        width.map { max(0.68, $0 / 200) / baseScale } ?? .infinity
+    }
 
     static func find(runtime: ExistingRuntime?) -> OverlayGameWindow? {
         guard let runtime = runtime else { return nil }
@@ -179,8 +184,7 @@ final class NativeOverlay {
     private func picture(_ original: OverlayWidget, in game: OverlayGameWindow, examples: Bool,
                          width: Double? = nil) -> OverlayPicture {
         var values = original.values
-        let scale = original.scale * min(3, max(0.75, game.frame.height / 1080))
-        values["scale"] = width.map { min(scale, max(0.68, $0 / 200)) } ?? scale
+        values["scale"] = min(original.scale, game.scaleLimit(width: width)) * game.baseScale
         let widget = OverlayWidget(id: original.id, values: values)
         let source = examples ? preview : history
         switch widget.id {
@@ -250,7 +254,7 @@ final class NativeOverlay {
                 guard let row = history.latest.rows.first(where: { $0.id == unit.key }) else { continue }
                 let spot = camera.spot(unit)
                 // Same tile-relative scale and offset convention as the upstream labels.
-                let scale = widget.scale * min(3, max(0.75, game.frame.height / 1080))
+                let scale = widget.scale * game.baseScale
                 guard scale.isFinite, scale > 0,
                       let picture = overlayHead(row, widget: widget, scale: scale, chinese: chinese,
                                                 totalHealing: history.latest.totalHealing,
@@ -295,9 +299,12 @@ final class NativeOverlay {
                 if finished { self.finishDrag(id, window); self.refresh() }
             }
             window.canvas.scrolled = { [weak self, weak window] amount in
-                guard let self = self, self.editing, window?.drag == nil else { return }
+                guard let self, self.editing, let window, window.drag == nil, let game = self.game else { return }
                 let previous = self.configuration.widget(id).scale
-                let layout = self.configuration.move(id, scale: previous * pow(1.1, amount))
+                let limit = game.scaleLimit(width: window.shownWidth.map { Double($0) })
+                guard amount != 0, limit > 0.25, amount < 0 || previous < limit else { return }
+                let scale = min(limit, min(previous, limit) * pow(1.1, amount))
+                let layout = self.configuration.move(id, scale: scale)
                 guard self.configuration.widget(id).scale != previous else { return }
                 self.version += 1; self.refresh(); self.onLayout(self.configuration.revision, id, layout)
             }

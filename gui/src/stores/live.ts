@@ -29,19 +29,20 @@ interface TickCheckpoint {
 // Changes of damage type or label do not change a DPS or HPS baseline.
 function counterChanges({ measured }: TickCheckpoint, next: LiveSnapshot) {
   const rows = new Map(next.rows.map((row) => [row.id, row]));
-  const rosterChanged = measured.rows.length !== rows.size;
-  let dps = rosterChanged || measured.total !== next.total;
-  let hps = rosterChanged || measured.totalHealing !== next.totalHealing;
+  let rosterChanged = measured.rows.length !== rows.size;
   const operators = new Map<string, { dps: boolean; hps: boolean }>();
   for (const old of measured.rows) {
     const row = rows.get(old.id);
+    if (!row) rosterChanged = true;
     const damage = !row || old.total !== row.total;
     const healing = !row || old.healing !== row.healing;
     if (damage || healing) operators.set(old.id, { dps: damage, hps: healing });
-    dps ||= damage;
-    hps ||= healing;
   }
-  return dps || hps ? { dps, hps, operators } : null;
+  // With the same roster, corrections can redistribute counters without
+  // changing the team's rate. The individual series still need rollback.
+  const dps = rosterChanged || measured.total !== next.total;
+  const hps = rosterChanged || measured.totalHealing !== next.totalHealing;
+  return dps || hps || operators.size ? { dps, hps, operators } : null;
 }
 
 export interface LiveRoundRecord {
@@ -278,12 +279,20 @@ export const useLiveStore = defineStore('live', () => {
         next.groupState === 'ended' ||
         next.groupState === 'carriedForward' ||
         next.groupState === 'lastObserved';
-      if (held.snapshot.estimated === next.estimated && (prev.round === null || endpoint)) {
+      // A poll may finish on a later live sample, after archiving a correction
+      // to the last displayed tick. Carry the rollback into that sample too.
+      const amendedTick =
+        held.snapshot.groupState === 'lastObserved' &&
+        held.snapshot.gameSeconds === beforeTick?.measured.gameSeconds;
+      if (
+        held.snapshot.estimated === next.estimated &&
+        (prev.round === null || endpoint || amendedTick)
+      ) {
         peakDps.value = held.peakDps;
         peakHps.value = held.peakHps;
         operatorPeaks.value = held.operatorPeaks;
         beforeTick = held.beforeTick;
-        if (endpoint) {
+        if (endpoint || amendedTick) {
           trend.value = held.trend;
         }
       }

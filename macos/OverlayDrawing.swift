@@ -205,8 +205,22 @@ func overlayMeter(_ snapshot: LivePresentation, widget: OverlayWidget, chinese: 
     let headingKey = hpsOnly
         ? (result ? "lastHealing" : "healing")
         : (result ? "lastBattle" : (bothModes ? "damageHealing" : "damage"))
-    let prefix = attributionNote(snapshot, chinese: chinese).map { $0 + " · " } ?? ""
-    let heading = prefix + overlayLabel(headingKey, chinese: chinese) + (snapshot.gameSeconds.map { String(format: " · %.1f", $0) + overlayLabel("seconds", chinese: chinese) } ?? "")
+    let note = attributionNote(snapshot, chinese: chinese)
+    let label = overlayLabel(headingKey, chinese: chinese)
+    let clock = snapshot.gameSeconds.map { String(format: "%.1f", $0) + overlayLabel("seconds", chinese: chinese) }
+    let heading = [note, label, clock].compactMap { $0 }.joined(separator: " · ")
+    var headingLines = [heading]
+    if let maxWidth, title.width(heading) > maxWidth - 2 * pad {
+        // Keep the attribution warning readable without losing the metric or elapsed time.
+        let timedLabel = [label, clock].compactMap { $0 }.joined(separator: " · ")
+        headingLines = [note].compactMap { $0 }
+        if let clock, title.width(timedLabel) > maxWidth - 2 * pad {
+            headingLines += [label, clock]
+        } else {
+            headingLines.append(timedLabel)
+        }
+    }
+    let headingHeight = CGFloat(headingLines.count) * title.line
 
     let teamSummary: String?
     if hpsOnly {
@@ -273,7 +287,7 @@ func overlayMeter(_ snapshot: LivePresentation, widget: OverlayWidget, chinese: 
     let rowHeight = compact ? nameStyle.line + CGFloat(compactLines.count) * summaryStyle.line + 4 * scale : max(name.line, value.line)
     let headerHeight = compact ? CGFloat(summaryLines.count) * summaryStyle.line : (rows.isEmpty || fields.isEmpty ? 0 : header.line)
     let dividerGap = rows.isEmpty ? 0 : 4 * scale
-    let body = pad + title.line + headerHeight + dividerGap
+    let body = pad + headingHeight + headerHeight + dividerGap
     let width = maxWidth ?? max(2 * pad + inset * 2 + nameWidth + widths.reduce(0, +) + gap * Double(fields.count),
                     title.width(heading) + summaryWidth + 2 * pad)
     var picture = OverlayPicture(size: NSSize(width: width, height: body + rowHeight * Double(rows.count) + pad))
@@ -358,9 +372,13 @@ func overlayMeter(_ snapshot: LivePresentation, widget: OverlayWidget, chinese: 
 
     if compact {
         let available = width - 2 * pad
-        picture.text(heading, NSRect(x: pad, y: pad, width: available, height: title.line), title.fitting(heading, in: available))
+        for (index, line) in headingLines.enumerated() {
+            let top = pad + CGFloat(index) * title.line
+            picture.text(line, NSRect(x: pad, y: top, width: available, height: title.line),
+                         title.fitting(line, in: available))
+        }
         for (index, line) in summaryLines.enumerated() {
-            let top = pad + title.line + CGFloat(index) * summaryStyle.line
+            let top = pad + headingHeight + CGFloat(index) * summaryStyle.line
             picture.text(line, NSRect(x: pad, y: top, width: available, height: summaryStyle.line),
                          summaryStyle.fitting(line, in: available))
         }

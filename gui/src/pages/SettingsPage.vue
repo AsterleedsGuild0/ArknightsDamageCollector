@@ -32,8 +32,9 @@ async function restoreDefaults() {
 }
 
 async function undoRestore() {
+  if (!undo.value || settings.saving || !settings.canUndoOverlay) return;
   restored.value = false;
-  await undo.value?.();
+  await undo.value();
 }
 
 /** A source by its host, which is enough to tell GitHub, jsDelivr, and a mirror apart. */
@@ -182,6 +183,13 @@ async function save() {
         @click="restoreDefaults"
       >
         {{ t('settings.restoreDefaults') }}
+      </v-btn>
+      <v-btn
+        v-if="tab === 'overlay' && settings.retryOverlayUndo"
+        :disabled="settings.saving"
+        @click="settings.retryOverlayUndo()"
+      >
+        {{ t('settings.retryUndo') }}
       </v-btn>
       <v-spacer />
       <v-btn variant="text" :disabled="!settings.dirty || settings.saving" @click="settings.revert">

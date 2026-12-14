@@ -200,6 +200,11 @@ impl Window {
             .or(self.natural.as_ref())
     }
 
+    pub fn compact_width(&self) -> Option<i32> {
+        self.use_compact
+            .and_then(|side| self.compact[side].as_ref().map(|p| p.width))
+    }
+
     /// Sets what the widget shows; it is painted when shown, and only if it changed.
     pub fn set(&mut self, content: Option<Picture>) {
         self.set_layout(content, [None, None]);

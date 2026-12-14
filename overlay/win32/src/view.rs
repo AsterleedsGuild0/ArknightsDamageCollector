@@ -1149,14 +1149,12 @@ pub fn curve(
         });
     let estimate_line = max_width.is_some() && board.estimated();
     let badge_height = if estimate_line { title.line() } else { 0 };
-    let title_height = badge_height + title.line();
     let top_tick_half = axis.line() / 2;
     let axis_header_height = if dual_active {
         axis_title.line() + top_tick_half + px(2.0, scale)
     } else {
         top_tick_half + px(2.0, scale)
     };
-    let plot_top = pad + title_height + axis_header_height;
     let legend_height = axis.line() * entries.len() as i32;
     let right_margin = if dual_active {
         y_gap + right_axis_width
@@ -1169,13 +1167,13 @@ pub fn curve(
         text::metric(metric)
     };
     let title_text = text::qualify(title_text, board.estimated() && !estimate_line);
-    let duration_text = if max_width.is_some_and(|w| w < 145) {
-        format!("{}s", cfg.window_seconds)
-    } else {
-        text::seconds(cfg.window_seconds)
-    };
+    let duration_text = text::seconds(cfg.window_seconds);
     let header_min_width =
         2 * pad + measure.width(&title_text, &title) + gap + measure.width(&duration_text, &title);
+    // This is an upper bound, even when the battle is only a few seconds old.
+    let stack_limit = max_width.is_some_and(|width| width < header_min_width);
+    let title_height = badge_height + title.line() * if stack_limit { 2 } else { 1 };
+    let plot_top = pad + title_height + axis_header_height;
     let width = (pad + left_axis_width + y_gap + plot_width + right_margin + legend_width + pad)
         .max(header_min_width);
     let width = max_width.unwrap_or(width);
@@ -1274,27 +1272,42 @@ pub fn curve(
     if estimate_line {
         picture.estimate_line(pad, &title, title_color, measure);
     }
-    let title_end = if max_width.is_some() {
-        (width - pad - gap - measure.width(&duration_text, &title)).max(pad + 1)
-    } else {
+    let title_end = if stack_limit {
         width - pad
+    } else {
+        width - pad - gap - measure.width(&duration_text, &title)
     };
-    let heading_font = if max_width.is_some() {
+    let heading_font = if stack_limit {
         title.fitted(&title_text, title_end - pad, measure)
     } else {
         title.clone()
     };
+    let duration_font = if stack_limit {
+        title.fitted(&duration_text, width - 2 * pad, measure)
+    } else {
+        title.clone()
+    };
     picture.text(
-        rect(pad, pad + badge_height, title_end, pad + title_height),
+        rect(
+            pad,
+            pad + badge_height,
+            title_end,
+            pad + badge_height + title.line(),
+        ),
         title_text.into_owned(),
         &heading_font,
         title_color,
         Align::Left,
     );
     picture.text(
-        rect(pad, pad + badge_height, width - pad, pad + title_height),
+        rect(
+            pad,
+            pad + title_height - title.line(),
+            width - pad,
+            pad + title_height,
+        ),
         duration_text,
-        &title,
+        &duration_font,
         title_color,
         Align::Right,
     );
@@ -1934,6 +1947,51 @@ mod tests {
         };
         assert_eq!((font(&small).px, font(&large).px), (15, 30));
         assert_eq!(font(&small).face, text::font_face());
+    }
+
+    #[test]
+    fn narrow_charts_keep_the_time_limit_without_overlapping_the_title() {
+        let board = Board::sample();
+        let mut cfg = Config::default().widgets.curve;
+        cfg.window_seconds = 60;
+        cfg.dual_axis = true;
+        for width in [96, 110, 144, 145, 171] {
+            let picture = curve(
+                &board,
+                &cfg,
+                (width as f32 / 200.).max(0.68),
+                Some(width),
+                &mut Fixed,
+            );
+            let bounds = |label: &str| {
+                picture
+                    .ops
+                    .iter()
+                    .find_map(|op| match op {
+                        Op::Text {
+                            text,
+                            rect,
+                            font,
+                            align,
+                            ..
+                        } if text == label => {
+                            let length = Fixed.width(text, font);
+                            assert!(length <= rect.right - rect.left);
+                            let x = if *align == Align::Right {
+                                rect.right - length
+                            } else {
+                                rect.left
+                            };
+                            Some((x, x + length, rect.top, rect.bottom))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {label} at {width}"))
+            };
+            let limit = bounds(&text::seconds(60));
+            let title = bounds(text::dual_axis());
+            assert!(title.1 <= limit.0 || title.3 <= limit.2);
+        }
     }
 
     #[test]
