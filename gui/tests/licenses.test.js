@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test';
+import { beforeAll, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -30,9 +30,15 @@ function generate() {
   }
 }
 
+// Generated once for both tests. Reading a few hundred packages takes several seconds on
+// Windows, so this setup alone gets a longer limit than Bun's 5 seconds.
+let text;
+beforeAll(() => {
+  text = generate();
+}, 120_000);
+
 // Both crates are dependencies of the GUI on every supported host.
 test('includes a license that covers part of a crate, from below its root', () => {
-  const text = generate();
   // regex-syntax ships the license of its Unicode tables as src/unicode_tables/LICENSE-UNICODE.
   expect(text).toMatch(/^Rust crate: regex-syntax /m);
   expect(text).toContain('UNICODE, INC. LICENSE AGREEMENT - DATA FILES AND SOFTWARE');
@@ -44,7 +50,6 @@ test('includes a license that covers part of a crate, from below its root', () =
 });
 
 test('names the dependencies whose packages ship no license text', () => {
-  const text = generate();
   const section = text.slice(text.indexOf('NOT reproduced below'), text.indexOf('='.repeat(78)));
   expect(section).toMatch(
     /^alloc-stdlib \S+: BSD-3-Clause, https:\/\/\S+, revision [0-9a-f]{40}$/m,
