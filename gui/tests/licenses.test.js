@@ -6,15 +6,21 @@ import { join, resolve } from 'node:path';
 
 const root = resolve(import.meta.dir, '../..');
 
-/** The generated file for the GUI built for `target`. Needs Cargo's downloaded crates. */
-function generate(target) {
+/**
+ * The generated file for the GUI built for this host. Cargo runs offline, so the test needs the
+ * crates a host build of the GUI downloads and never fetches any itself.
+ */
+function generate() {
+  const rustc = spawnSync('rustc', ['-vV'], { encoding: 'utf8' });
+  const target = /^host: (.+)$/m.exec(rustc.stdout)?.[1];
+  if (!target) throw new Error('rustc did not report its host');
   const dir = mkdtempSync(join(tmpdir(), 'adc-licenses-'));
   try {
     const output = join(dir, 'THIRD-PARTY-LICENSES.txt');
     const run = spawnSync(
       'bun',
       ['scripts/third-party-licenses.js', output, `${target}=arknights-damage-gui`],
-      { cwd: root, encoding: 'utf8' },
+      { cwd: root, encoding: 'utf8', env: { ...process.env, CARGO_NET_OFFLINE: 'true' } },
     );
     if (run.status !== 0) throw new Error(run.stderr);
     return readFileSync(output, 'utf8');
@@ -23,9 +29,9 @@ function generate(target) {
   }
 }
 
-// The same crates on every host: Cargo resolves for the named target, not for this machine.
+// Both crates are dependencies of the GUI on every supported host.
 test('includes a license that covers part of a crate, from below its root', () => {
-  const text = generate('x86_64-pc-windows-msvc');
+  const text = generate();
   // regex-syntax ships the license of its Unicode tables as src/unicode_tables/LICENSE-UNICODE.
   expect(text).toMatch(/^Rust crate: regex-syntax /m);
   expect(text).toContain('UNICODE, INC. LICENSE AGREEMENT - DATA FILES AND SOFTWARE');
@@ -37,7 +43,9 @@ test('includes a license that covers part of a crate, from below its root', () =
 });
 
 test('names the dependencies whose packages ship no license text', () => {
-  const text = generate('x86_64-pc-windows-msvc');
+  const text = generate();
   const section = text.slice(text.indexOf('NOT reproduced below'), text.indexOf('='.repeat(78)));
-  expect(section).toMatch(/^webview2-com \S+: MIT, https:\/\/\S+, revision [0-9a-f]{40}$/m);
+  expect(section).toMatch(
+    /^alloc-stdlib \S+: BSD-3-Clause, https:\/\/\S+, revision [0-9a-f]{40}$/m,
+  );
 });
