@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds the Linux distribution into one folder: the Linux GUI, the overlay and the collector
 # cross-compiled for Windows with llvm-mingw, libunwind.dll (which those two load),
-# operators.json, the bundled operator name table (MAA's battle_data.json), and the licenses.
+# operators.json, the bundled operator name table (MAA's battle_data.json), and the licenses,
+# including those of the dependencies built into the programs.
 #
 # Usage: scripts/dist-linux.sh [output-dir]   (default: dist/ in the repository)
 #
@@ -100,6 +101,11 @@ cp "$cargo_output/$target/release/arknights-damage-overlay.exe" \
   "$cargo_output/$target/release/arknights-damage-collector.exe" \
   "$cargo_output/release/arknights-damage-gui" "$unwind" \
   "$root/LICENSE" "$root/THIRD-PARTY-NOTICES.txt" "$stage/"
+# llvm-mingw's license covers libunwind.dll and the runtime linked into the Windows programs.
+cp "$LLVM_MINGW/LICENSE.TXT" "$stage/LLVM-MINGW-LICENSE.txt"
+host=$(rustc -vV | sed -n 's/^host: //p')
+bun "$root/scripts/third-party-licenses.js" "$stage/THIRD-PARTY-LICENSES.txt" \
+  "$target=arknights-damage-collector,arknights-damage-overlay" "$host=arknights-damage-gui"
 
 echo "Downloading operators.json and its license"
 maa resource/battle_data.json "$stage/operators.json"

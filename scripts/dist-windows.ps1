@@ -113,6 +113,10 @@ try {
         foreach ($notice in @('LICENSE', 'THIRD-PARTY-NOTICES.txt')) {
             Copy-Item -LiteralPath (Join-Path $root $notice) -Destination $payload
         }
+        Invoke-Step 'Dependency licenses' {
+            Invoke-Checked bun @('scripts/third-party-licenses.js',
+                (Join-Path $payload 'THIRD-PARTY-LICENSES.txt'), "$target=$(($packages + $gui) -join ',')")
+        }
 
         $upstream = 'https://raw.githubusercontent.com/MaaAssistantArknights/MaaResource/main'
         $operatorSource = "$upstream/resource/battle_data.json"

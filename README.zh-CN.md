@@ -59,13 +59,13 @@ GUI 和覆盖层提供英文和简体中文界面。默认跟随系统语言：�
 
 将同一版的 `arknights-damage-gui`、`arknights-damage-overlay.exe`、`arknights-damage-collector.exe` 与 `operators.json`（MAA `battle_data.json` 的副本）放在同一目录。构建需要 Rust 1.90+ 和支持当前锁文件的 [Bun](https://bun.sh) 1.4+。Linux 上还需要 Tauri 的 WebKitGTK 依赖。Windows 上的 GUI 需要 Microsoft Edge WebView2 Runtime：Windows 11 自带；Windows 10 若没有，请从 Microsoft 安装 Evergreen Runtime。
 
-在装有 MSVC 工具链的 Windows x64 上，进入要打包的检出目录，运行 `pwsh -File scripts/dist-windows.ps1`。脚本按锁文件构建当前代码，将未签名的便携 ZIP 写入 `dist/windows-x64/`，也可用 `-OutputDirectory` 指定目录。先完整解压，再启动 GUI。ZIP 包含三个程序、本项目的许可证和第三方声明、MAA 干员名称表及其许可证、构建信息及 SHA-256 校验值。脚本默认从 MAA 下载名称表与许可证；也可用 `-OperatorNamesDirectory` 指定已存有 `operators.json` 和 `MAA-OPERATORS-LICENSE.txt` 的目录。脚本不会启动程序。
+在装有 MSVC 工具链的 Windows x64 上，进入要打包的检出目录，运行 `pwsh -File scripts/dist-windows.ps1`。脚本按锁文件构建当前代码，将未签名的便携 ZIP 写入 `dist/windows-x64/`，也可用 `-OutputDirectory` 指定目录。先完整解压，再启动 GUI。ZIP 包含三个程序、本项目的许可证和第三方声明、编入程序的依赖的许可证（`THIRD-PARTY-LICENSES.txt`）、MAA 干员名称表及其许可证、构建信息及 SHA-256 校验值。脚本默认从 MAA 下载名称表与许可证；也可用 `-OperatorNamesDirectory` 指定已存有 `operators.json` 和 `MAA-OPERATORS-LICENSE.txt` 的目录。脚本不会启动程序。
 
 重复打包时，保留同一检出目录、`gui/node_modules` 和 Cargo 构建目录（默认 `target/`）。Cargo 和 Bun 每次都会检查输入，只重新构建或安装有变化的部分。脚本也使用已有的 `CARGO_HOME`、`CARGO_TARGET_DIR` 和 `BUN_INSTALL_CACHE_DIR` 配置。打包不会拉取代码或切换分支；若有未提交的修改，ZIP 文件名会带 `dirty`。
 
 在 Linux 上用 Proton 运行游戏时，把 Linux 版 GUI 与 Windows 版覆盖层和采集器放在一起。先启动游戏：GUI 会把覆盖层启动到游戏所在的 Wine/Proton 会话中，覆盖层和采集器因此能看到游戏。GUI 只加入以当前用户身份运行的那一个 `Arknights.exe` 进程所在的会话，忽略其他用户的进程。此时组件要等鼠标移到游戏上才出现；记录目录若填写 Linux 绝对路径，会以 `Z:` 路径传给采集器。
 
-在 Linux x86-64 上运行 `scripts/dist-linux.sh`；也可在 WSL2 Ubuntu 上只做构建验收。输出默认放在 `dist/`，也可指定目录，例如 `scripts/dist-linux.sh ~/adc-dist`。脚本构建 Linux 版 GUI，用 llvm-mingw 交叉编译 Windows 版覆盖层和采集器（除非 `LLVM_MINGW` 指向现成的工具链，否则会下载一次固定版本并校验 SHA-256），再放入这两个程序要加载的 `libunwind.dll`、最新的 `operators.json` 及 MAA 的许可证（`MAA-OPERATORS-LICENSE.txt`），以及本项目的许可证和第三方声明。需要 rustup、Bun、curl 和 [Tauri 的 WebKitGTK 依赖](https://v2.tauri.app/start/prerequisites/#linux)。重复构建时保留同一检出目录、`gui/node_modules` 和 Cargo 构建目录；可用 `CARGO_TARGET_DIR` 指向固定的 Linux 构建目录。所有内容都构建完成后才会逐个替换输出文件，不影响从该目录启动的 GUI 或其他文件。
+在 Linux x86-64 上运行 `scripts/dist-linux.sh`；也可在 WSL2 Ubuntu 上只做构建验收。输出默认放在 `dist/`，也可指定目录，例如 `scripts/dist-linux.sh ~/adc-dist`。脚本构建 Linux 版 GUI，用 llvm-mingw 交叉编译 Windows 版覆盖层和采集器（除非 `LLVM_MINGW` 指向现成的工具链，否则会下载一次固定版本并校验 SHA-256），再放入这两个程序要加载的 `libunwind.dll`、最新的 `operators.json` 及 MAA 的许可证（`MAA-OPERATORS-LICENSE.txt`），本项目的许可证和第三方声明、编入程序的依赖的许可证（`THIRD-PARTY-LICENSES.txt`），以及 llvm-mingw 的许可证（`LLVM-MINGW-LICENSE.txt`，适用于 `libunwind.dll`）。需要 rustup、Bun、curl 和 [Tauri 的 WebKitGTK 依赖](https://v2.tauri.app/start/prerequisites/#linux)。重复构建时保留同一检出目录、`gui/node_modules` 和 Cargo 构建目录；可用 `CARGO_TARGET_DIR` 指向固定的 Linux 构建目录。所有内容都构建完成后才会逐个替换输出文件，不影响从该目录启动的 GUI 或其他文件。
 
 ## JSONL v3（Windows 和 Linux/Proton）
 
@@ -110,4 +110,4 @@ macOS 统计沿用 v1/v2 的累计字段。现有数据源没有 v3 的采样序
 
 版权归 Arknights Damage Collector 贡献者所有。本程序是自由软件：你可以依据自由软件基金会发布的 GNU 通用公共许可证第 3 版或（由你选择的）任何更新版本重新分发和修改它。本程序不提供任何担保；详见 [LICENSE](LICENSE)。
 
-第三方内容及其许可见 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)；macOS 应用另见 [macos/THIRD-PARTY-NOTICES.txt](macos/THIRD-PARTY-NOTICES.txt)。干员名称表是 MAA 以 AGPL-3.0 发布的数据，发行包原样附带它和它的许可证。本项目与鹰角网络没有关联，也未获其认可；《明日方舟》及其游戏数据归各自的权利人所有。
+第三方内容及其许可见 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)；macOS 应用另见 [macos/THIRD-PARTY-NOTICES.txt](macos/THIRD-PARTY-NOTICES.txt)。干员名称表是 MAA 以 AGPL-3.0 发布的数据，发行包原样附带它和它的许可证。发行包还带有打包时生成的 `THIRD-PARTY-LICENSES.txt`，列出编入程序的 Rust crate 和前端包的许可证。本项目与鹰角网络没有关联，也未获其认可；《明日方舟》及其游戏数据归各自的权利人所有。

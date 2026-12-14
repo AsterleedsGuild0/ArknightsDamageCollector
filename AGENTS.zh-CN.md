@@ -46,7 +46,7 @@ JSONL v3 规则（见 `src/record.rs`、`README.zh-CN.md`）：
 - `src/`：采集器的全部代码。单元测试位于各文件末尾的 `#[cfg(test)] mod tests`。
 - `gui/`：Tauri 2 配置 GUI（Bun、Vue 3、TypeScript、Vuetify `md3` blueprint、Pinia、vue-i18n）。`gui/src-tauri` 是 crate `arknights-damage-gui`：负责应用配置目录下的设置 JSON、应用数据目录下的干员名称表，以及覆盖层启动器（Windows 上直接启动；Linux 上启动到正在运行的游戏所在的 Wine/Proton 会话中），启动器总会传 `--allow-uac`。前端位于 `gui/src`，界面文字在 `gui/src/locales/`。
 - `overlay/`：实验性覆盖层，不参与采集器构建。`win32/`（crate `arknights-damage-overlay`）在关闭即结束的 Job Object 中启动采集器，追读其 JSONL，采集器退出时覆盖层带着其退出摘要一起退出。每个组件都是游戏窗口上独立的点击穿透分层窗口。上一场的统计保留到己方下一场战斗开始或 `keepSeconds` 到期（`0` 表示不限时）。其他工具：`quickshell/shell.qml`（niri 下读取 JSONL 记录的 layer-shell 覆盖层）、`win32-probe/`（workspace 外的独立分层窗口探针）、`proton-run.sh`（在游戏的 Proton 会话中运行 Windows 程序）。用法见各文件开头注释。
-- `scripts/dist-linux.sh [dir]`：构建 Linux 发布目录（Linux 版 GUI；用固定版本、校验过 SHA-256 并缓存在 `~/.cache/adc-toolchain` 的 llvm-mingw 交叉编译的 Windows 版覆盖层和采集器；`libunwind.dll`；最新的 `operators.json` 及 MAA 的许可证；`LICENSE` 和 `THIRD-PARTY-NOTICES.txt`），输出到 `dist/` 或 `dir`，所有步骤成功后才逐个文件用重命名替换。
+- `scripts/dist-linux.sh [dir]`：构建 Linux 发布目录（Linux 版 GUI；用固定版本、校验过 SHA-256 并缓存在 `~/.cache/adc-toolchain` 的 llvm-mingw 交叉编译的 Windows 版覆盖层和采集器；`libunwind.dll`；最新的 `operators.json` 及 MAA 的许可证；`LICENSE`、`THIRD-PARTY-NOTICES.txt`、生成的 `THIRD-PARTY-LICENSES.txt` 和 llvm-mingw 的许可证），输出到 `dist/` 或 `dir`，所有步骤成功后才逐个文件用重命名替换。
 - 生成物（`target/`、`dist/`、`captures/`、`*.jsonl`）已被 Git 忽略。仓库没有 `tests/`、`docs/` 目录，也没有 CI、工具链版本锁定或 rustfmt/clippy 配置。
 
 ## 开发命令
@@ -134,7 +134,7 @@ scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版
 |`src/uac.rs`|提权检测、`runas` 启动、命名管道和就绪事件、握手、消息分帧|
 |`src/record.rs`|`Frame`/`OperatorDamage`、含 `UnitTile` 条目的可选 `Board`、`RoundHistory`、`Recorder`、JSONL v3 的 `Entry`|
 |`README.md`、`README.zh-CN.md`|用户文档（英文、简体中文）：用法、UAC 行为、组件及 JSONL v3 字段表；两份内容保持一致|
-|`LICENSE`、`THIRD-PARTY-NOTICES.txt`|项目采用 GPL-3.0-or-later（各 `Cargo.toml` 和 `gui/package.json` 的 `license`）。声明文件列出移植或随包分发的第三方内容（镜头模型、MAA 名称表；macOS 应用另见 `macos/THIRD-PARTY-NOTICES.txt`）。两个发布脚本都把这两个文件和 `MAA-OPERATORS-LICENSE.txt` 一起放进发行包；移植或随包分发新内容时要补充条目|
+|`LICENSE`、`THIRD-PARTY-NOTICES.txt`|项目采用 GPL-3.0-or-later（各 `Cargo.toml` 和 `gui/package.json` 的 `license`）。声明文件列出移植或随包分发的第三方内容（镜头模型、MAA 名称表；macOS 应用另见 `macos/THIRD-PARTY-NOTICES.txt`）。两个发布脚本都运行 `scripts/third-party-licenses.js <output> <target>=<packages>...` 生成 `THIRD-PARTY-LICENSES.txt`：各程序在其目标平台上链接的 crate（取自 `cargo metadata --filter-platform` 的普通依赖，不含过程宏和构建脚本）以及前端 `dependencies` 及其全部依赖的许可证；某个依赖既没有许可名称也没有许可文件时脚本失败。`dist-linux.sh` 另把 llvm-mingw 的许可证放为 `LLVM-MINGW-LICENSE.txt`。两个发布脚本都把这两个文件和 `MAA-OPERATORS-LICENSE.txt` 一起放进发行包；移植或随包分发新内容时要补充条目|
 |`AGENTS.md`、`AGENTS.zh-CN.md`|本指南的英文版和简体中文版；两份内容保持一致|
 |`Cargo.toml`、`Cargo.lock`|workspace 成员、最低工具链版本、采集器依赖和 `windows-sys` 特性列表，以及 `static_vcruntime` 的 `[patch.crates-io]` 来源（其 3.0.0 发布包在 Windows 上无法解包）；整个 workspace 共用一个已提交的锁文件|
 |`overlay/win32/src/capture.rs`|只读取 JSONL v3。分开记录伤害和 `healing`，仅在 `Phase::Capturing` 阶段提供由 `board` 解析的 `Placement`。曲线图保留 605 秒游戏时间的样本；若有更早的样本，还保留位于截止点或其之前的一个基准样本。DPS/HPS 选取至少 5 秒前的最近样本，否则用最早样本；跨度不足 1 秒不计算|
