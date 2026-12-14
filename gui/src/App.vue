@@ -1,22 +1,14 @@
 <script setup lang="ts">
-import {
-  mdiChartBar,
-  mdiCog,
-  mdiMenu,
-  mdiPlayCircleOutline,
-  mdiPulse,
-  mdiThemeLightDark,
-  mdiTranslate,
-  mdiWeatherNight,
-  mdiWeatherSunny,
-} from '@mdi/js';
-import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { mdiChartBar, mdiCog, mdiPlay, mdiPause, mdiTune, mdiCheck, mdiPulse } from '@mdi/js';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useTheme } from 'vuetify';
-import type { Language } from './api';
-import ControlPage from './pages/ControlPage.vue';
+import SessionMenu from './components/SessionMenu.vue';
+import SessionAlerts from './components/SessionAlerts.vue';
+import SettingsIssue from './components/SettingsIssue.vue';
 import SettingsPage from './pages/SettingsPage.vue';
 import LivePage from './pages/LivePage.vue';
+import { sessionAction } from './liveControls';
 import { useLiveStore } from './stores/live';
 import { useOperatorsStore } from './stores/operators';
 import { useOverlayStore } from './stores/overlay';
@@ -26,63 +18,19 @@ const { t } = useI18n();
 const theme = useTheme();
 const live = useLiveStore();
 
-type ThemeMode = 'system' | 'light' | 'dark';
-const THEME_STORAGE_KEY = 'adc-theme';
-const themeModes: { value: ThemeMode; title: string; icon: string }[] = [
-  { value: 'system', title: 'live.themeSystem', icon: mdiThemeLightDark },
-  { value: 'light', title: 'live.themeLight', icon: mdiWeatherSunny },
-  { value: 'dark', title: 'live.themeDark', icon: mdiWeatherNight },
-];
+const settingsOpen = ref(!live.nativeStats);
+const settingsTab = ref<'overlay' | 'capture' | 'operators'>('overlay');
+const workspace = ref<HTMLElement>();
+const overlay = useOverlayStore();
+const primary = computed(() => sessionAction(live, overlay.running));
 
-function readSavedTheme(): ThemeMode {
-  if (typeof window === 'undefined') return 'system';
-  try {
-    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-    if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
-  } catch {
-    // Ignore storage restrictions and follow system theme.
-  }
-  return 'system';
+function runPrimary() {
+  const action = primary.value?.action;
+  if (!action) return;
+  if (action === 'start') return live.nativeStats ? live.start() : overlay.start();
+  return live.action(action);
 }
 
-const themeMode = ref<ThemeMode>(readSavedTheme());
-if (themeMode.value !== 'system') {
-  void theme.change(themeMode.value);
-}
-
-const themeIcon = computed(() => {
-  if (themeMode.value === 'light') return mdiWeatherSunny;
-  if (themeMode.value === 'dark') return mdiWeatherNight;
-  return mdiThemeLightDark;
-});
-
-function changeTheme(mode: ThemeMode) {
-  themeMode.value = mode;
-  void theme.change(mode);
-  try {
-    window.localStorage.setItem(THEME_STORAGE_KEY, mode);
-  } catch {
-    // Ignore storage restrictions.
-  }
-}
-
-const pages = [
-  { id: 'live', title: 'pages.live', icon: mdiPulse, component: LivePage },
-  { id: 'control', title: 'pages.control', icon: mdiPlayCircleOutline, component: ControlPage },
-  { id: 'settings', title: 'pages.settings', icon: mdiCog, component: SettingsPage },
-] as const;
-type PageId = (typeof pages)[number]['id'];
-
-const visiblePages = computed(() => pages.filter((item) => item.id !== 'live' || live.nativeStats));
-const current = ref<PageId>(live.nativeStats ? 'live' : 'control');
-const narrowQuery = typeof window !== 'undefined' ? window.matchMedia('(max-width: 1040px)') : null;
-const rail = ref(narrowQuery ? narrowQuery.matches : false);
-const onNarrowChange = (event: MediaQueryListEvent) => {
-  rail.value = event.matches;
-};
-const page = computed(
-  () => pages.find((item) => item.id === current.value) ?? visiblePages.value[0],
-);
 const statusColor = computed(() => {
   if (overlay.failed || live.snapshot.phase === 'error') return 'error';
   if (!live.nativeStats) return overlay.running ? 'primary' : undefined;
@@ -96,25 +44,20 @@ const statusText = computed(() => {
   return live.label;
 });
 
-const overlay = useOverlayStore();
 const settings = useSettingsStore();
 const operators = useOperatorsStore();
 
-/** Languages are named in their own language; only "Follow system" is translated. */
-const languages: { value: Language; name?: string }[] = [
-  { value: 'system' },
-  { value: 'en', name: 'English' },
-  { value: 'zh-CN', name: '简体中文' },
-];
-const languageFailed = ref(false);
-
-async function changeLanguage(language: Language) {
-  languageFailed.value = !(await settings.setLanguage(language));
+function openSettings(tab: 'operators' | 'capture') {
+  settingsTab.value = tab;
+  settingsOpen.value = true;
 }
+
+watch(settingsOpen, () => {
+  if (workspace.value) workspace.value.scrollTop = 0;
+});
 
 let timer: ReturnType<typeof setInterval> | undefined;
 onMounted(() => {
-  narrowQuery?.addEventListener('change', onNarrowChange);
   if (live.nativeStats) void live.connect();
   else void overlay.refresh();
   // The overlay can exit on its own (game closed, collector failure); keep the status current.
@@ -125,89 +68,217 @@ onMounted(() => {
 });
 onUnmounted(() => {
   clearInterval(timer);
-  narrowQuery?.removeEventListener('change', onNarrowChange);
 });
 </script>
 
 <template>
   <v-app>
-    <v-navigation-drawer permanent :rail="rail">
-      <v-list nav>
-        <v-list-item
-          :prepend-icon="mdiChartBar"
-          :title="t('app.title')"
-          :subtitle="t('app.subtitle')"
-        />
-      </v-list>
-      <v-divider />
-      <v-list nav>
-        <v-list-item
-          v-for="item in visiblePages"
-          :key="item.id"
-          :prepend-icon="item.icon"
-          :title="t(item.title)"
-          :active="item.id === current"
-          color="primary"
-          @click="current = item.id"
-        />
-      </v-list>
-    </v-navigation-drawer>
-
-    <v-app-bar>
-      <template #prepend>
-        <v-app-bar-nav-icon :icon="mdiMenu" @click="rail = !rail" />
-      </template>
-      <v-app-bar-title>{{ t(page.title) }}</v-app-bar-title>
-      <template #append>
-        <v-chip :color="statusColor" :size="live.nativeStats ? 'small' : undefined" class="mr-2">
-          {{ statusText }}
-        </v-chip>
-        <v-menu location="bottom end">
-          <template #activator="{ props }">
-            <v-btn v-bind="props" :icon="themeIcon" :title="t('live.theme')" class="mr-1" />
-          </template>
-          <v-list density="compact">
-            <v-list-item
-              v-for="item in themeModes"
-              :key="item.value"
-              :prepend-icon="item.icon"
-              :title="t(item.title)"
-              :active="themeMode === item.value"
-              color="primary"
-              @click="changeTheme(item.value)"
-            />
-          </v-list>
-        </v-menu>
-        <v-menu location="bottom end">
-          <template #activator="{ props }">
+    <div class="app-shell" :class="{ 'app-shell--dark': theme.global.current.value.dark }">
+      <header class="topbar">
+        <div class="toolbar-inner">
+          <div class="brand">
+            <v-icon :icon="mdiChartBar" color="primary" size="24" />
+            <span>{{ t('app.title') }}</span>
+          </div>
+          <nav v-if="live.nativeStats" class="page-picker">
             <v-btn
-              v-bind="props"
-              :icon="mdiTranslate"
-              :title="t('app.language')"
-              :disabled="!settings.saved || settings.saving"
-              class="mr-2"
-            />
-          </template>
-          <v-list density="compact">
-            <v-list-item
-              v-for="item in languages"
-              :key="item.value"
-              :title="item.name ?? t('language.system')"
-              :active="settings.language === item.value"
-              color="primary"
-              @click="changeLanguage(item.value)"
-            />
-          </v-list>
-        </v-menu>
-      </template>
-    </v-app-bar>
+              :prepend-icon="mdiPulse"
+              size="small"
+              variant="text"
+              :aria-pressed="!settingsOpen"
+              @click="settingsOpen = false"
+              >{{ t('pages.live') }}</v-btn
+            >
+            <v-btn
+              :prepend-icon="mdiCog"
+              size="small"
+              variant="text"
+              :aria-pressed="settingsOpen"
+              @click="settingsOpen = true"
+              >{{ t('pages.settings') }}</v-btn
+            >
+          </nav>
+          <span v-else class="font-weight-medium">{{ t('pages.settings') }}</span>
 
-    <v-main>
-      <v-container :max-width="live.nativeStats && current === 'live' ? 1120 : 880">
-        <component :is="page.component" />
-      </v-container>
-    </v-main>
+          <v-chip class="session-status" :title="statusText" :color="statusColor" size="small">
+            <span class="text-truncate">{{ statusText }}</span>
+          </v-chip>
+          <v-btn
+            v-if="primary"
+            size="small"
+            :prepend-icon="primary.action === 'pause' ? mdiPause : mdiPlay"
+            :variant="primary.action === 'start' ? 'flat' : 'tonal'"
+            color="primary"
+            :loading="overlay.busy || live.busy"
+            :disabled="overlay.busy || live.busy"
+            @click="runPrimary"
+          >
+            {{ t(primary.label) }}
+          </v-btn>
+          <v-btn
+            size="small"
+            :prepend-icon="overlay.editing ? mdiCheck : mdiTune"
+            :variant="overlay.editing ? 'flat' : 'tonal'"
+            color="primary"
+            :aria-pressed="overlay.editing"
+            :disabled="!overlay.running || overlay.busy || overlay.changingEdit"
+            :loading="overlay.changingEdit"
+            @click="overlay.setEdit(!overlay.editing)"
+          >
+            {{ t(overlay.editing ? 'control.done' : 'live.editOverlay') }}
+          </v-btn>
+          <SessionMenu />
+        </div>
+        <div v-if="overlay.editing" class="edit-hint bg-primary-container text-body-small">
+          {{ t('control.editHint') }}
+        </div>
+      </header>
 
-    <v-snackbar v-model="languageFailed" color="error">{{ settings.error }}</v-snackbar>
+      <main ref="workspace" class="workspace">
+        <v-container max-width="1120">
+          <SessionAlerts />
+          <v-alert
+            v-if="!settingsOpen && settings.dirty"
+            type="info"
+            variant="tonal"
+            density="compact"
+            class="mb-3"
+          >
+            {{ t('control.unsaved') }}
+          </v-alert>
+          <SettingsIssue v-if="!settingsOpen" class="mb-3" @open="openSettings" />
+          <v-alert
+            v-if="!settingsOpen && operators.skipped.length"
+            type="warning"
+            variant="tonal"
+            density="compact"
+            class="mb-3"
+          >
+            {{ t('operators.checkNames') }}
+            <v-btn size="small" variant="text" @click="openSettings('operators')">{{
+              t('settings.operatorsTab')
+            }}</v-btn>
+          </v-alert>
+          <LivePage v-if="live.nativeStats" :active="!settingsOpen" />
+          <KeepAlive>
+            <SettingsPage v-if="settingsOpen" v-model:tab="settingsTab" />
+          </KeepAlive>
+        </v-container>
+      </main>
+    </div>
   </v-app>
 </template>
+
+<style scoped>
+.app-shell {
+  --card-border: rgba(var(--v-theme-outline-variant), 0.72);
+  --card-shadow: 0 1px 3px rgba(15, 23, 42, 0.05), 0 4px 12px rgba(15, 23, 42, 0.03);
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+}
+.app-shell--dark {
+  --card-border: rgba(255, 255, 255, 0.09);
+  --card-shadow: 0 2px 10px rgba(0, 0, 0, 0.24);
+}
+.topbar {
+  border-bottom: 1px solid var(--card-border);
+  background: rgb(var(--v-theme-surface));
+}
+.toolbar-inner,
+.brand,
+.page-picker {
+  display: flex;
+  align-items: center;
+}
+.toolbar-inner {
+  max-width: 1120px;
+  margin-inline: auto;
+  padding: 10px 16px;
+  gap: 6px;
+}
+.brand {
+  gap: 8px;
+  font-weight: 600;
+  margin-right: 10px;
+  white-space: nowrap;
+}
+.page-picker {
+  background: rgb(var(--v-theme-surface-container));
+  border-radius: 30px;
+  padding: 3px;
+  gap: 2px;
+}
+.page-picker .v-btn[aria-pressed='true'] {
+  background: rgb(var(--v-theme-surface));
+  color: rgb(var(--v-theme-primary));
+  box-shadow: var(--card-shadow);
+  font-weight: 600;
+}
+.session-status {
+  min-width: 0;
+  margin-left: auto;
+  flex-shrink: 1;
+}
+.session-status :deep(.v-chip__content) {
+  min-width: 0;
+}
+.edit-hint {
+  padding: 6px 16px;
+  text-align: center;
+}
+.workspace {
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+  scroll-padding-block-end: 80px;
+  scrollbar-gutter: stable;
+}
+.workspace :deep(.surface-card) {
+  border-radius: 14px;
+  background: rgb(var(--v-theme-surface));
+  border: 1px solid var(--card-border);
+  box-shadow: var(--card-shadow);
+}
+@media (max-width: 990px) {
+  .brand:lang(en) span {
+    display: none;
+  }
+}
+@media (max-width: 920px) {
+  .brand span {
+    display: none;
+  }
+  .brand {
+    margin-right: 0;
+  }
+}
+@media (max-width: 800px) {
+  .brand {
+    display: none;
+  }
+  .toolbar-inner {
+    padding-inline: 10px;
+    gap: 4px;
+  }
+  .toolbar-inner .v-btn:not(.v-btn--icon) {
+    padding-inline: 10px;
+  }
+}
+@media (max-width: 780px) {
+  .page-picker .v-btn :deep(.v-btn__prepend) {
+    display: none;
+  }
+  .toolbar-inner .v-btn {
+    font-size: 0.85rem;
+  }
+}
+@media (max-width: 680px) {
+  .toolbar-inner {
+    flex-wrap: wrap;
+  }
+  .session-status {
+    max-width: 40vw;
+  }
+}
+</style>

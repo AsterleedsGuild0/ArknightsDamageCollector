@@ -4,15 +4,13 @@ import type { CommandError } from '../api';
 const en = {
   app: {
     title: 'Arknights Damage',
-    subtitle: 'Garrison protocol',
     language: 'Language',
   },
   language: {
     system: 'Follow system',
   },
   pages: {
-    live: 'Live DPS / HPS',
-    control: 'Overlay',
+    live: 'Live data',
     settings: 'Settings',
   },
   status: {
@@ -161,33 +159,32 @@ const en = {
     },
   },
   control: {
-    title: 'Damage overlay',
-    subtitle: 'Status: {status}',
-    description:
-      'Starts the overlay with the saved settings. The overlay runs the collector and draws per-operator damage over the game window; stopping it also stops the collector.',
-    unsaved: 'Settings have unsaved changes; the overlay uses the saved settings.',
+    more: 'More actions',
+    done: 'Done editing',
+    unsaved: 'Changes are pending. The overlay still uses your saved settings.',
     exited: 'The overlay exited: {message}',
-    editMode: 'Edit mode',
-    restorePositions: 'Restore default positions',
+    restorePositions: 'Reset positions only',
     positionsRestored:
       'Widgets are back at their default positions. Scale and style are unchanged.',
     editHint:
-      'Drag past the left or right edge to dock outside. Drag back inside to undock. Scroll to resize. Changes save automatically. Turn off edit mode when done.',
+      'Editing · Drag past the left or right edge to dock. Drag back inside to undock. Scroll to resize. Changes save automatically.',
     exitedSilently: 'The overlay exited without an error message.',
-    start: 'Start',
-    stop: 'Stop',
+    stop: 'Stop statistics and overlay',
+    stopHint: 'This stops collection and closes the overlay. Continue?',
+    cancel: 'Cancel',
+    confirmStop: 'Stop',
   },
   settings: {
     overlayTab: 'Overlay',
     captureTab: 'Capture',
     operatorsTab: 'Operator names',
-    keep: "Keep the last battle's damage",
+    keep: 'After battle',
     keepHint:
-      'Turn off the switch to set a timeout. Your totals remain after battle or while spectating until that timeout or your next battle.',
-    keepUntilNext: 'Keep until your next battle',
-    keepUntilNextMac: 'Keep until the next battle',
-    keepHintMac:
-      'Turn off the switch to set a timeout after the battle ends. A new battle clears the previous totals.',
+      'Keep your totals after battle or while spectating until the timeout or your next battle.',
+    keepUntilNext: 'Until your next battle',
+    keepUntilNextMac: 'Until the next battle',
+    keepHintMac: 'Keep totals until the timeout or the next battle, whichever comes first.',
+    timed: 'Set a duration',
     keepSeconds: '{seconds} s',
     estimateHint:
       'Recording pauses while you spectate. If you join mid-battle, switch back or miss samples, the overlay marks totals as estimated when they may include another player’s counters.',
@@ -195,8 +192,9 @@ const en = {
     captureDirPlaceholder: 'Collector default',
     captureDirHint:
       'An absolute path; leave empty for the collector default. Under Proton, Linux paths are passed as Z: paths.',
-    restoreDefaults: 'Restore defaults',
+    restoreDefaults: 'Restore overlay defaults',
     defaultsRestored: 'Overlay defaults restored',
+    unsaved: 'Unsaved changes',
     undo: 'Undo',
     retryUndo: 'Retry undo',
     revert: 'Discard changes',
@@ -210,8 +208,12 @@ const en = {
       curve: 'Chart',
       heads: 'Operator labels',
     },
-    enabled: 'Enabled',
-    disabled: 'Disabled',
+    list: 'Widgets',
+    enable: 'Enable {name}',
+    moreStyles: 'More styles',
+    headsUnsupported: 'Unavailable in this version',
+    noPlacement: 'Position unavailable',
+    followOperator: 'Follows operators',
     scale: 'Widget scale',
     opacity: 'Opacity',
     opacityHint:
@@ -255,6 +257,7 @@ const en = {
       "Labels show during battles on garrison protocol season 3 maps, in a game window at least as wide as 16:9. They are misplaced while an operator's details are open or the arena is not in panorama view.",
   },
   operators: {
+    checkNames: 'Some name tables could not be read. Check operator settings.',
     downloaded: 'Downloaded table: {count} operators, last changed {time}.',
     bundled: 'Table bundled with the program: {count} operators.',
     none: 'No name table: operators show their codenames, such as ghost.',

@@ -1,6 +1,25 @@
 import { computed, ref, watch, type Ref } from 'vue';
+import type { LivePhase } from './api';
 import type { Messages } from './locales/en';
 import type { OverlayConfig } from './overlayConfig';
+
+// Stopping terminates the process. Pausing only affects the display on Windows
+// and Proton, and only a running macOS reader can resume after a connection error.
+export function sessionAction(
+  live: { nativeStats: boolean; isMacos: boolean; snapshot: { phase: LivePhase } },
+  running: boolean,
+) {
+  if (!running)
+    return { action: 'start', label: live.isMacos ? 'live.start' : 'live.startOverlay' } as const;
+  if (!live.nativeStats) return null;
+  if (live.snapshot.phase === 'paused' || (live.isMacos && live.snapshot.phase === 'error')) {
+    return {
+      action: 'resume',
+      label: live.isMacos ? 'live.resume' : 'live.resumeDisplay',
+    } as const;
+  }
+  return { action: 'pause', label: live.isMacos ? 'live.pause' : 'live.pauseDisplay' } as const;
+}
 
 type MetricTab = 'damage' | 'healing' | 'all';
 export type DamageTypeKey = 'physical' | 'arts' | 'trueDamage' | 'elemental';

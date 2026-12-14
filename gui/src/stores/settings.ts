@@ -60,6 +60,15 @@ export const useSettingsStore = defineStore('settings', () => {
   const reset = shallowRef<{ sequence: number; retry?: () => Promise<boolean> } | null>(null);
   const canUndoOverlay = computed(() => reset.value !== null && overlayAtDefaults.value);
   const retryOverlayUndo = computed(() => (canUndoOverlay.value ? reset.value?.retry : undefined));
+  // Route only native field validation failures. A write or delivery error
+  // can still matter after the user discards a draft.
+  const invalidTab = computed(() => {
+    const cause = failure.value;
+    if (!saved.value || !cause || typeof cause !== 'object' || !('kind' in cause)) return null;
+    if (cause.kind === 'relativeCaptureDir') return 'capture';
+    if (cause.kind === 'operatorsUrl') return 'operators';
+    return null;
+  });
   /** The last failure, in the current language. */
   const error = computed(() => {
     if (failure.value != null) return errorText(failure.value);
@@ -266,6 +275,7 @@ export const useSettingsStore = defineStore('settings', () => {
   }
 
   function revert() {
+    if (invalidTab.value) failure.value = null;
     if (saved.value) draft.value = structuredClone(toRaw(saved.value));
   }
 
@@ -273,6 +283,7 @@ export const useSettingsStore = defineStore('settings', () => {
     saved,
     draft,
     error,
+    invalidTab,
     saving,
     dirty,
     overlayAtDefaults,
