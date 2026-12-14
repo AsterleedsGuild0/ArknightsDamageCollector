@@ -106,12 +106,19 @@ maa resource/battle_data.json "$stage/operators.json"
 maa LICENSE "$stage/MAA-OPERATORS-LICENSE.txt"
 grep -q 'GNU AFFERO GENERAL PUBLIC LICENSE' "$stage/MAA-OPERATORS-LICENSE.txt" ||
   fail "the MAA license download is not the AGPL text"
-# The same rule as the GUI and the overlay: at least one char_ entry with a name.
+# The same rules as the GUI and the overlay: at most 8 MiB, and at least one char_ entry with a
+# name of at most 64 characters. Other entries are skipped there, so they do not fail the table.
 # shellcheck disable=SC2016 # JavaScript, not shell, expands the template literal.
 bun -e '
-  const data = JSON.parse(await Bun.file(Bun.argv.at(-1)).text());
+  const file = Bun.file(Bun.argv.at(-1));
+  if (file.size > 8 * 1024 * 1024) throw new Error("operators.json is larger than 8 MiB");
+  const data = JSON.parse(await file.text());
   const named = Object.entries(data.chars ?? {}).filter(
-    ([key, entry]) => key.startsWith("char_") && typeof entry?.name === "string" && entry.name !== "",
+    ([key, entry]) =>
+      key.startsWith("char_") &&
+      typeof entry?.name === "string" &&
+      entry.name !== "" &&
+      [...entry.name].length <= 64,
   );
   if (named.length === 0) throw new Error("operators.json names no operator");
   console.log(`operators.json: ${named.length} operators`);

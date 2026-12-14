@@ -165,8 +165,9 @@ fn table(path: &Path, origin: Origin) -> Result<Option<Table>, Error> {
 /// it, so its modification time is when the names last changed.
 pub fn save(path: &Path, bytes: &[u8]) -> Result<Saved, Error> {
     let count = count(bytes)?;
-    let changed = match fs::read(path) {
-        Ok(saved) => saved != bytes,
+    // `bytes` passed `count`, so a saved table over the limit differs without being read whole.
+    let changed = match read(path) {
+        Ok(saved) => saved.is_none_or(|saved| saved != bytes),
         Err(error) if error.kind() == io::ErrorKind::NotFound => true,
         Err(error) => return Err(Error::read_operators(path, error)),
     };
@@ -257,6 +258,9 @@ mod tests {
         let found = current(&path, None);
         assert!(found.table.is_none());
         assert!(matches!(found.skipped[0].error, Error::OperatorsTooLarge));
+        // A download replaces it.
+        assert!(save(&path, TABLE.as_bytes()).unwrap().changed);
+        assert_eq!(fs::read(&path).unwrap(), TABLE.as_bytes());
         fs::remove_dir_all(dir).unwrap();
     }
 

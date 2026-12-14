@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
 import {
+  type CommandError,
   type CurrentOperatorTable,
   type OperatorTable,
   operatorTable,
@@ -40,7 +41,10 @@ async function download(url: string): Promise<string> {
     received += value.byteLength;
     if (received > MAX_BYTES) {
       void reader.cancel();
-      throw new Error('Larger than 8 MiB');
+      // Carries the backend's kind for such a table, so it shows in the user's language.
+      throw Object.assign(new Error('Larger than 8 MiB'), {
+        kind: 'operatorsTooLarge',
+      } satisfies CommandError);
     }
     text += decoder.decode(value, { stream: true });
   }
