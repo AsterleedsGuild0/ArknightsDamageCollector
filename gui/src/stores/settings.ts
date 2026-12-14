@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia';
-import { computed, ref, shallowReactive, toRaw, watch } from 'vue';
+import { computed, ref, shallowReactive, shallowRef, toRaw, watch } from 'vue';
 import {
   type Language,
   type Settings,
@@ -55,8 +55,11 @@ export const useSettingsStore = defineStore('settings', () => {
       matchesFields(saved.value?.overlay, overlayDefaults) &&
       matchesFields(draft.value?.overlay, overlayDefaults),
   );
-  const resetSequence = ref<number | null>(null);
-  const canUndoOverlay = computed(() => resetSequence.value !== null && overlayAtDefaults.value);
+  // Keep failed undo with its reset, so navigation cannot lose it and a
+  // newer layout cannot revive it. Never persist the draft to disk.
+  const reset = shallowRef<{ sequence: number; retry?: () => Promise<boolean> } | null>(null);
+  const canUndoOverlay = computed(() => reset.value !== null && overlayAtDefaults.value);
+  const retryOverlayUndo = computed(() => (canUndoOverlay.value ? reset.value?.retry : undefined));
   /** The last failure, in the current language. */
   const error = computed(() => {
     if (failure.value != null) return errorText(failure.value);
@@ -104,11 +107,11 @@ export const useSettingsStore = defineStore('settings', () => {
     // A post-reset drag consumes Undo even if a later event (or save
     // receipt) has already put the same fields back at their defaults.
     if (
-      resetSequence.value !== null &&
-      sequence > resetSequence.value &&
+      reset.value !== null &&
+      sequence > reset.value.sequence &&
       !matchesFields(layout, overlayDefaults.widgets)
     )
-      resetSequence.value = null;
+      reset.value = null;
     if (sequence <= savedThrough) return;
     if (saving.value) {
       pending.push({ layout, sequence });
@@ -142,7 +145,7 @@ export const useSettingsStore = defineStore('settings', () => {
     try {
       const raw = await loadSettings();
       const settings = { ...raw, overlay: fillOverlay(raw.overlay) };
-      resetSequence.value = null;
+      reset.value = null;
       saved.value = settings;
       draft.value = structuredClone(settings);
       failure.value = null;
@@ -199,15 +202,15 @@ export const useSettingsStore = defineStore('settings', () => {
         mergeLayout(layout);
       }
       saved.value = { ...result.settings, overlay };
-      if (restore?.scope === 'overlay') resetSequence.value = undo ? null : result.sequence;
-      else if (!matchesFields(overlay, overlayDefaults)) resetSequence.value = null;
+      if (restore?.scope === 'overlay') reset.value = undo ? null : { sequence: result.sequence };
+      else if (!matchesFields(overlay, overlayDefaults)) reset.value = null;
       if (!result.deliveryError) noteLayout(result.layout, result.sequence);
       failure.value = result.deliveryError;
       return result;
     } catch (cause) {
       // A disk change may be detected before its layout notice reaches us.
       if (cause && typeof cause === 'object' && 'kind' in cause && cause.kind === 'overlayChanged')
-        resetSequence.value = null;
+        reset.value = null;
       failure.value = cause;
       return false;
     } finally {
@@ -235,13 +238,23 @@ export const useSettingsStore = defineStore('settings', () => {
       { scope: 'overlay' },
     );
     if (!result) return;
-    return async () => {
-      if (!saved.value || !canUndoOverlay.value || resetSequence.value !== result.sequence)
+    const { sequence } = result;
+    return async function undo() {
+      if (
+        !saved.value ||
+        saving.value ||
+        !canUndoOverlay.value ||
+        reset.value?.sequence !== sequence
+      )
         return false;
-      return !!(await write(saved.value, {
+      const committed = await write(saved.value, {
         scope: 'overlay',
-        undo: { id: result.sequence, form, saved: previous },
-      }));
+        undo: { id: sequence, form, saved: previous },
+      });
+      // A write can be superseded by a drag or rejected as stale. Delivery
+      // errors after a successful disk write have already consumed Undo.
+      if (!committed && reset.value?.sequence === sequence) reset.value = { sequence, retry: undo };
+      return !!committed;
     };
   }
 
@@ -264,6 +277,7 @@ export const useSettingsStore = defineStore('settings', () => {
     dirty,
     overlayAtDefaults,
     canUndoOverlay,
+    retryOverlayUndo,
     language,
     load,
     save,

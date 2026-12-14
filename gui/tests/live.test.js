@@ -211,12 +211,62 @@ test('a failed undo can retry the same reset until a new layout supersedes it', 
     expect(await undo()).toBe(false);
     expect(store.canUndoOverlay).toBe(true);
     expect(store.saved.overlay).toEqual(overlayDefaults);
+    const retry = store.retryOverlayUndo;
     if (drag) store.applyLayout({ meter: { scale: 1.2 } }, 2);
-    expect(await undo()).toBe(!drag);
+    expect(await retry()).toBe(!drag);
     expect(store.canUndoOverlay).toBe(false);
+    expect(store.retryOverlayUndo).toBeUndefined();
     expect(store.saved.overlay.widgets.meter.scale).toBe(drag ? 1.2 : 1.8);
     expect(store.draft.overlay.widgets.meter.scale).toBe(drag ? 1.2 : 2);
     expect(writes).toEqual(drag ? [undefined, 1] : [undefined, 1, 1]);
+  }
+});
+
+test('returning to settings during an undo still exposes a late write failure for retry', async () => {
+  const original = { ...customized, keepSeconds: 175 };
+  const store = freshSettings(original);
+  const pending = Promise.withResolvers();
+  const requests = [];
+  onSave = (args) => {
+    requests.push(args.undo);
+    if (requests.length === 2) return pending.promise;
+    return receipt(args, requests.length, args.undo ? original : overlayDefaults);
+  };
+  const undo = await store.restoreOverlayDefaults();
+  const write = undo();
+  // Navigation drops the page-local snackbar and callback, but keeps this Pinia instance.
+  const returned = useSettingsStore();
+  expect(returned.saving).toBe(true);
+  expect(returned.retryOverlayUndo).toBeUndefined();
+  pending.reject(new Error('write failed'));
+  expect(await write).toBe(false);
+  expect(returned.error).toBe('write failed');
+  const retry = returned.retryOverlayUndo;
+  expect(typeof retry).toBe('function');
+  expect(await retry()).toBe(true);
+  expect(returned.error).toBeNull();
+  expect(returned.saved.overlay).toEqual(fillOverlay(original));
+  expect(returned.retryOverlayUndo).toBeUndefined();
+  expect(await retry()).toBe(false);
+  expect(requests).toEqual([undefined, 1, 1]);
+});
+
+test('a delayed failure cannot restore a retry after a drag or a committed undo', async () => {
+  for (const drag of [true, false]) {
+    const store = freshSettings(customized);
+    onSave = (args) => {
+      if (!args.undo) return receipt(args, 1);
+      if (drag) {
+        store.applyLayout({ meter: { scale: 1.2 } }, 2);
+        throw new Error('write failed');
+      }
+      return receipt(args, 2, customized, { kind: 'overlayConfig', detail: 'delivery failed' });
+    };
+    const undo = await store.restoreOverlayDefaults();
+    expect(await undo()).toBe(!drag);
+    expect(store.canUndoOverlay).toBe(false);
+    expect(store.retryOverlayUndo).toBeUndefined();
+    expect(store.saved.overlay.widgets.meter.scale).toBe(drag ? 1.2 : 1.8);
   }
 });
 
@@ -429,6 +479,7 @@ test('a refused stale undo leaves the new drag intact when its notification arri
   };
   expect(await undo()).toBe(false);
   expect(store.canUndoOverlay).toBe(false);
+  expect(store.retryOverlayUndo).toBeUndefined();
   store.applyLayout({ meter: { dock: 2, dockY: 0.4 } }, 3);
   expect(store.saved.overlay.widgets.meter.dock).toBe(2);
   expect(store.dirty).toBe(false);

@@ -23,12 +23,10 @@ const live = useLiveStore();
 const tab = ref<'overlay' | 'capture' | 'operators'>('overlay');
 const saved = ref(false);
 const restored = ref(false);
-const retryUndo = ref(false);
 const undo = shallowRef<() => Promise<boolean>>();
 
 async function restoreDefaults() {
   saved.value = false;
-  retryUndo.value = false;
   undo.value = await settings.restoreOverlayDefaults();
   restored.value = !!undo.value;
 }
@@ -36,9 +34,7 @@ async function restoreDefaults() {
 async function undoRestore() {
   if (!undo.value || settings.saving || !settings.canUndoOverlay) return;
   restored.value = false;
-  // Keep a failed disk write retryable after the snackbar times out. A
-  // committed undo (even with a delivery error) consumes the reset.
-  retryUndo.value = !(await undo.value());
+  await undo.value();
 }
 
 /** A source by its host, which is enough to tell GitHub, jsDelivr, and a mirror apart. */
@@ -189,9 +185,9 @@ async function save() {
         {{ t('settings.restoreDefaults') }}
       </v-btn>
       <v-btn
-        v-if="tab === 'overlay' && retryUndo && settings.canUndoOverlay"
+        v-if="tab === 'overlay' && settings.retryOverlayUndo"
         :disabled="settings.saving"
-        @click="undoRestore"
+        @click="settings.retryOverlayUndo()"
       >
         {{ t('settings.retryUndo') }}
       </v-btn>
