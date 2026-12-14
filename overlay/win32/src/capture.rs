@@ -410,11 +410,12 @@ impl Board {
                 self.pending.pop_back();
             }
         }
-        if entry.ended
-            && self.unpublished
+        // Save the replacement of a published tick before the clock advances.
+        // A poll can include more live rows between that correction and settlement.
+        if self.unpublished
             && let Some(last) = self.samples.back()
             && !last.carried
-            && (self.ended
+            && ((self.ended && entry.ended)
                 || self.published_tick == Some((self.display_round, last.seconds))
                     && (entry.counters_carried_forward || entry.game_seconds != last.seconds))
             && let Some(endpoint) = self.endpoint(round)
@@ -2280,6 +2281,60 @@ mod tests {
             );
             assert!(poll(&mut board).is_empty());
         }
+    }
+
+    #[test]
+    fn a_later_live_row_in_the_same_poll_cannot_hide_a_published_tick_correction() {
+        let dir = scratch("roster-amendment");
+        let path = dir.join("1-7.jsonl");
+        for last_in_poll in [4, 5, 6] {
+            let mut file = File::create(&path).unwrap();
+            let mut tail = Tail::open(&path).unwrap();
+            let mut board = Board::new(None);
+            let mut output = LiveOutput::default();
+            let mut frames = Vec::new();
+            for (event, seconds, a, b) in [
+                (live(1, 1), 1., 100., 0.),
+                (live(2, 1), 2., 600., 0.),
+                (live(3, 1), 2., 600., 20.),
+                (live(4, 1), 2.5, 620., 25.),
+                (event(5, 1, Phase::Settling), 3., 650., 30.),
+                (live(6, 2), 1., 10., 0.),
+            ] {
+                let mut row = frame(event, seconds, a);
+                if b > 0. {
+                    row["operators"][KEY]["healing"] = 150.into();
+                    row["operators"]["char_b"] = frame(event, seconds, b)["operators"][KEY].clone();
+                    row["operators"]["char_b"]["healing"] = 5.into();
+                }
+                writeln!(file, "{row}").unwrap();
+                if event.sequence > 2 && event.sequence < last_in_poll {
+                    continue;
+                }
+                tail.poll(&mut board, Instant::now()).unwrap();
+                let phase = board.live_phase(true);
+                output.emit(&mut board, None, (phase, None), str::to_owned, |line| {
+                    frames.push(
+                        serde_json::from_str::<serde_json::Value>(
+                            line.strip_prefix("live ").unwrap(),
+                        )
+                        .unwrap(),
+                    );
+                });
+            }
+            assert_eq!(frames[1]["recentDps"], 500.);
+            assert_eq!(frames[2]["total"], 620., "batch through {last_in_poll}");
+            assert_eq!(frames[2]["groupState"], "lastObserved");
+            assert_eq!(frames[2]["archiveOnly"], true);
+            assert!(frames[2]["recentDps"].is_null() && frames[2]["board"].is_null());
+            let end = &frames[frames.len() - 2];
+            assert_eq!(end["groupState"], "ended");
+            assert_eq!(end["total"], 680.);
+            assert_eq!(end["totalHealing"], 155.);
+            assert_eq!(frames.last().unwrap()["round"], 2);
+            assert_eq!(frames.len(), if last_in_poll == 4 { 6 } else { 5 });
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

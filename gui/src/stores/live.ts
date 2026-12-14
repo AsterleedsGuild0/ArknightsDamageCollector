@@ -279,12 +279,20 @@ export const useLiveStore = defineStore('live', () => {
         next.groupState === 'ended' ||
         next.groupState === 'carriedForward' ||
         next.groupState === 'lastObserved';
-      if (held.snapshot.estimated === next.estimated && (prev.round === null || endpoint)) {
+      // A poll may finish on a later live sample, after archiving a correction
+      // to the last displayed tick. Carry the rollback into that sample too.
+      const amendedTick =
+        held.snapshot.groupState === 'lastObserved' &&
+        held.snapshot.gameSeconds === beforeTick?.measured.gameSeconds;
+      if (
+        held.snapshot.estimated === next.estimated &&
+        (prev.round === null || endpoint || amendedTick)
+      ) {
         peakDps.value = held.peakDps;
         peakHps.value = held.peakHps;
         operatorPeaks.value = held.operatorPeaks;
         beforeTick = held.beforeTick;
-        if (endpoint) {
+        if (endpoint || amendedTick) {
           trend.value = held.trend;
         }
       }

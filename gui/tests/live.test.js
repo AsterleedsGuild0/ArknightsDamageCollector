@@ -1236,6 +1236,45 @@ test('a roster amendment before settlement drops only the invalid team peaks', a
   }
 });
 
+test('a batched roster amendment survives a live update before settlement', async () => {
+  const { live, tick } = await liveReplay();
+  const rows = (a, b) => [
+    { id: 'a', total: a, healing: 150, recentDps: null, recentHps: null },
+    { id: 'b', total: b, healing: 5, recentDps: null, recentHps: null },
+  ];
+  tick(1, 1, 100, null);
+  tick(1, 2, 600, 500);
+  tick(1, 2, 620, null, {
+    phase: 'waitingBattle',
+    groupState: 'lastObserved',
+    archiveOnly: true,
+    rows: rows(600, 20),
+  });
+  expect(live.snapshot.total).toBe(600);
+  tick(1, 2.5, 645, null, { rows: rows(620, 25), totalHealing: 155 });
+  expect(live.history).toHaveLength(0);
+  expect([live.peakDps, live.peakHps]).toEqual([null, null]);
+  expect(live.trend.find((point) => point.seconds === 2)).toMatchObject({
+    recentDps: null,
+    recentHps: null,
+    operators: { a: { dps: 500, hps: 125 } },
+  });
+  tick(1, 3, 680, null, {
+    phase: 'ended',
+    groupState: 'ended',
+    rows: rows(650, 30),
+    totalHealing: 155,
+  });
+  tick(2, 1, 10, null);
+  expect(live.history).toHaveLength(1);
+  expect(live.history[0]).toMatchObject({
+    peakDps: null,
+    peakHps: null,
+    operatorPeaks: { a: { dps: 500, hps: 125 } },
+    snapshot: { total: 680, totalHealing: 155 },
+  });
+});
+
 test('offsetting corrections change operator peaks independently of team peaks', async () => {
   for (const archiveOnly of [true, false])
     for (const change of ['damage', 'healing', 'roster']) {
