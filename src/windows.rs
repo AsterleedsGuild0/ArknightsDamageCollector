@@ -22,6 +22,7 @@ use windows_sys::Win32::Security::WinTrust::{
     WTD_STATEACTION_VERIFY, WTD_UI_NONE, WTHelperGetProvCertFromChain,
     WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
 };
+use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
@@ -39,6 +40,8 @@ use clients::{GAME_EXE, end_of_snapshot, snapshot, wide_eq_ascii, wide_prefix};
 pub(crate) use clients::{Target, discover};
 const GAME_ASSEMBLY: &str = "GameAssembly.dll";
 const PUBLISHER: &str = "Shanghai Hypergryph Network Technology Co., Ltd.";
+/// `GetDriveTypeW` result for a network drive.
+const DRIVE_REMOTE: u32 = 4;
 
 #[derive(Debug)]
 pub(crate) struct AttachFailure {
@@ -65,6 +68,16 @@ pub(crate) struct Game {
 impl Game {
     pub(crate) fn attach(pid: u32) -> Result<Option<Self>, AttachFailure> {
         let Some(query) = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)
+            .map_err(|error| {
+                // The game grants this access even when started as administrator, which is why
+                // the UAC path begins at `open_read_handle`. A process that denies it cannot be
+                // identified, so it is passed over like any other program of that name.
+                if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+                    unsupported("the process named Arknights.exe denies identification")
+                } else {
+                    error
+                }
+            })
             .map_err(AttachFailure::at("query_process"))?
         else {
             return Ok(None);
@@ -99,6 +112,14 @@ impl Game {
         {
             return Err(AttachFailure::at("query_image")(unsupported(
                 "process image is not Arknights.exe",
+            )));
+        }
+
+        // Any program can take the game's name. Opening its image on a network share would
+        // contact a server of its choosing with this user's credentials.
+        if !on_local_drive(&full_name) {
+            return Err(AttachFailure::at("query_image")(unsupported(
+                "Arknights.exe is not on a local drive",
             )));
         }
 
@@ -294,7 +315,11 @@ fn verify_publisher(file: &File, path: &[u16]) -> io::Result<()> {
     });
     let status = state.call();
     if status != 0 {
-        return Err(io::Error::from_raw_os_error(status));
+        // An unsigned or tampered file is some other program, not a reason to stop collecting.
+        return Err(unsupported(format!(
+            "Arknights.exe has no valid Authenticode signature (WinVerifyTrust 0x{:08X})",
+            status as u32
+        )));
     }
 
     // SAFETY: The trust state and file info remain alive throughout the lookups.
@@ -313,7 +338,10 @@ fn verify_publisher(file: &File, path: &[u16]) -> io::Result<()> {
             ));
         }
         if (*signer).dwError != 0 {
-            return Err(io::Error::from_raw_os_error((*signer).dwError as i32));
+            return Err(unsupported(format!(
+                "Arknights.exe has no valid Authenticode signer (0x{:08X})",
+                (*signer).dwError
+            )));
         }
         if (*signer).pChainContext.is_null() {
             return Err(unsupported(
@@ -348,6 +376,28 @@ fn verify_publisher(file: &File, path: &[u16]) -> io::Result<()> {
             "Arknights.exe has an unexpected Authenticode publisher",
         ))
     }
+}
+
+/// The root (`X:\`, terminated) of a path that starts with a drive letter. UNC and device paths
+/// have none.
+fn drive_root(path: &[u16]) -> Option<[u16; 4]> {
+    const COLON: u16 = b':' as u16;
+    const BACKSLASH: u16 = b'\\' as u16;
+    match *path {
+        [letter, COLON, BACKSLASH, ..]
+            if u8::try_from(letter).is_ok_and(|letter| letter.is_ascii_alphabetic()) =>
+        {
+            Some([letter, COLON, BACKSLASH, 0])
+        }
+        _ => None,
+    }
+}
+
+fn on_local_drive(path: &[u16]) -> bool {
+    drive_root(path).is_some_and(|root| {
+        // SAFETY: root is a terminated UTF-16 string that lives through the call.
+        unsafe { GetDriveTypeW(root.as_ptr()) != DRIVE_REMOTE }
+    })
 }
 
 struct TrustState(WINTRUST_DATA);
@@ -400,5 +450,24 @@ mod tests {
             !AttachFailure::at("open_read_handle")(io::ErrorKind::PermissionDenied.into())
                 .should_request_uac()
         );
+    }
+
+    #[test]
+    fn only_drive_letter_paths_have_a_drive_root() {
+        let wide = |path: &str| path.encode_utf16().collect::<Vec<_>>();
+        assert_eq!(
+            drive_root(&wide(r"d:\Games\Arknights.exe")),
+            Some([b'd'.into(), b':'.into(), b'\\'.into(), 0])
+        );
+        for path in [
+            r"\\server\share\Arknights.exe",
+            r"\\?\C:\Games\Arknights.exe",
+            r"\Device\Mup\server\share\Arknights.exe",
+            r"C:Arknights.exe",
+            r"1:\Arknights.exe",
+            "",
+        ] {
+            assert_eq!(drive_root(&wide(path)), None, "{path}");
+        }
     }
 }

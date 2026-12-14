@@ -8,12 +8,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
 
 pub const FILE_NAME: &str = "operators.json";
+/// The largest table accepted, several times the size of MAA's file (about 0.7 MiB). The
+/// overlay's `names.rs` has the same limits.
+pub const MAX_BYTES: usize = 8 * 1024 * 1024;
+/// The longest name shown, in characters. An entry with a longer one counts as unnamed.
+const MAX_NAME: usize = 64;
 
 #[derive(Deserialize)]
 struct BattleData {
@@ -81,9 +87,12 @@ pub fn bundled() -> Option<PathBuf> {
         .map(|exe| exe.with_file_name(FILE_NAME))
 }
 
-/// Operators in `bytes`: `chars` entries with a `char_` key and a name. A table naming none, or
-/// anything else (an error page, a truncated download), is refused.
+/// Operators in `bytes`: `chars` entries with a `char_` key and a name. A table naming none, one
+/// over `MAX_BYTES`, or anything else (an error page, a truncated download), is refused.
 pub fn count(bytes: &[u8]) -> Result<usize, Error> {
+    if bytes.len() > MAX_BYTES {
+        return Err(Error::OperatorsTooLarge);
+    }
     let data: BattleData =
         serde_json::from_slice(bytes).map_err(|error| Error::InvalidOperators {
             detail: error.to_string(),
@@ -96,7 +105,7 @@ pub fn count(bytes: &[u8]) -> Result<usize, Error> {
                 && entry
                     .get("name")
                     .and_then(Value::as_str)
-                    .is_some_and(|name| !name.is_empty())
+                    .is_some_and(|name| !name.is_empty() && name.chars().count() <= MAX_NAME)
         })
         .count();
     if count == 0 {
@@ -138,8 +147,9 @@ pub fn current(downloaded: &Path, bundled: Option<&Path>) -> Current {
 
 /// The table at `path`; `None` if there is no file.
 fn table(path: &Path, origin: Origin) -> Result<Option<Table>, Error> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
+    let bytes = match read(path) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Err(Error::OperatorsTooLarge),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(Error::read_operators(path, error)),
     };
@@ -155,8 +165,9 @@ fn table(path: &Path, origin: Origin) -> Result<Option<Table>, Error> {
 /// it, so its modification time is when the names last changed.
 pub fn save(path: &Path, bytes: &[u8]) -> Result<Saved, Error> {
     let count = count(bytes)?;
-    let changed = match fs::read(path) {
-        Ok(saved) => saved != bytes,
+    // `bytes` passed `count`, so a saved table over the limit differs without being read whole.
+    let changed = match read(path) {
+        Ok(saved) => saved.is_none_or(|saved| saved != bytes),
         Err(error) if error.kind() == io::ErrorKind::NotFound => true,
         Err(error) => return Err(Error::read_operators(path, error)),
     };
@@ -172,6 +183,15 @@ pub fn save(path: &Path, bytes: &[u8]) -> Result<Saved, Error> {
             path: path.to_owned(),
         },
     })
+}
+
+/// The file's content, `None` if it is over `MAX_BYTES`, without reading that much.
+fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok((bytes.len() <= MAX_BYTES).then_some(bytes))
 }
 
 fn modified(path: &Path) -> io::Result<u64> {
@@ -213,6 +233,35 @@ mod tests {
         let odd =
             r#"{"chars":{"char_1":{"name":"甲","name_en":7},"char_2":null,"char_3":{"name":5}}}"#;
         assert_eq!(count(odd.as_bytes()).unwrap(), 1);
+        // As are names too long to show.
+        let long = format!(
+            r#"{{"chars":{{"char_1":{{"name":"{}"}}}}}}"#,
+            "x".repeat(MAX_NAME + 1)
+        );
+        assert!(matches!(count(long.as_bytes()), Err(Error::NoOperators)));
+    }
+
+    #[test]
+    fn refuses_an_oversized_table_as_a_download_and_as_a_file() {
+        let padded = format!(
+            r#"{{"chars":{{"char_1":{{"name":"甲"}}}}{}}}"#,
+            " ".repeat(MAX_BYTES)
+        );
+        assert!(matches!(
+            count(padded.as_bytes()),
+            Err(Error::OperatorsTooLarge)
+        ));
+        let dir = scratch("oversized");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE_NAME);
+        fs::write(&path, padded).unwrap();
+        let found = current(&path, None);
+        assert!(found.table.is_none());
+        assert!(matches!(found.skipped[0].error, Error::OperatorsTooLarge));
+        // A download replaces it.
+        assert!(save(&path, TABLE.as_bytes()).unwrap().changed);
+        assert_eq!(fs::read(&path).unwrap(), TABLE.as_bytes());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

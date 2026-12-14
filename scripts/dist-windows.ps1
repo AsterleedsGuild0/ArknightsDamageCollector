@@ -110,6 +110,13 @@ try {
             Assert-WindowsExecutable $file
             Copy-Item -LiteralPath $file -Destination $payload
         }
+        foreach ($notice in @('LICENSE', 'THIRD-PARTY-NOTICES.txt')) {
+            Copy-Item -LiteralPath (Join-Path $root $notice) -Destination $payload
+        }
+        Invoke-Step 'Dependency licenses' {
+            Invoke-Checked bun @('scripts/third-party-licenses.js',
+                (Join-Path $payload 'THIRD-PARTY-LICENSES.txt'), "$target=$(($packages + $gui) -join ',')")
+        }
 
         $upstream = 'https://raw.githubusercontent.com/MaaAssistantArknights/MaaResource/main'
         $operatorSource = "$upstream/resource/battle_data.json"
@@ -123,10 +130,14 @@ try {
                 Invoke-WebRequest -Uri $operatorSource -OutFile $namesPath -TimeoutSec 20
                 Invoke-WebRequest -Uri "$upstream/LICENSE" -OutFile $licensePath -TimeoutSec 20
             }
+            # The same rules as the GUI and the overlay: at most 8 MiB, and at least one char_
+            # entry with a name of at most 64 characters (UTF-32 has four bytes per character).
+            if ((Get-Item -LiteralPath $namesPath).Length -gt 8MB) { throw 'operators.json is larger than 8 MiB.' }
             $chars = (Get-Content -LiteralPath $namesPath -Raw | ConvertFrom-Json -AsHashtable)['chars']
             if ($chars -isnot [System.Collections.IDictionary] -or -not ($chars.Keys | Where-Object {
                 $_.StartsWith('char_') -and $chars[$_] -is [System.Collections.IDictionary] -and
-                    $chars[$_]['name'] -is [string] -and $chars[$_]['name'] -ne ''
+                    $chars[$_]['name'] -is [string] -and $chars[$_]['name'] -ne '' -and
+                    [Text.Encoding]::UTF32.GetByteCount($chars[$_]['name']) -le 64 * 4
             } | Select-Object -First 1)) { throw 'operators.json names no operator.' }
             if ((Get-Content -LiteralPath $licensePath -Raw) -notmatch 'GNU AFFERO GENERAL PUBLIC LICENSE') {
                 throw 'MAA license download is not the AGPL text.'

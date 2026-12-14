@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-Apple Silicon 的 [macOS 实时 DPS/HPS 应用](macos/README.zh-CN.md)复用已验证的副本，接入共用 Tauri 前端与组件设置、自动启动，以及原生伤害统计、状态和曲线浮窗。当前 Mac 数据源无法核实干员归属，因此隐藏头顶标签。当前不是新用户安装器，最终结算采集和游戏性能仍有限制。
+Apple Silicon 的 [macOS 实时 DPS/HPS 应用](macos/README.zh-CN.md)复用已验证的副本（经过修改并在本机重签的游戏副本，详见该文档），接入共用 Tauri 前端与组件设置、自动启动，以及原生伤害统计、状态和曲线浮窗。当前 Mac 数据源无法核实干员归属，因此隐藏头顶标签。当前不是新用户安装器，最终结算采集和游戏性能仍有限制。
 
 独立的 Windows x64 Rust 控制台程序。只读取《明日方舟》本体官方 PC 客户端卫戍协议中每名干员的累计伤害和治疗，以及战斗中己方已部署干员所在的格子，不采集网络流量，不生成逐击日志。首个适配对象是 PC `2.8.01` 的战斗布局；其他游戏版本及未通过校验的读数不属于支持范围。
 
@@ -24,6 +24,8 @@ cargo run --release --locked -- --output-dir ./captures
 采集器总是先用当前权限尝试。只有自身未提权、且打开已验证的官方客户端只读句柄时出现 `open_read_handle` 和 `os error 5`，才可能请求授权。每次运行最多请求一次；取消后会报错退出，不再重试。批准后，只有只读子进程提权，主进程仍负责写 JSONL。退出主进程会断开子进程的数据通道。
 
 记录默认放在 `%LOCALAPPDATA%\ArknightsDamageCollector\captures`。只有收到含干员计数的有效帧才创建文件。每条记录写完即刷新，读端可以打开正在写入的文件；尾部尚未写完的一行应等待或忽略，不能当零值。
+
+采集器只连接名为 `Arknights.exe`、程序文件位于本地磁盘、是 x64 程序且带有效 Authenticode 签名（发布者为鹰角）的进程。其他同名进程会被跳过并给出提示，采集器继续等待；由于采集器从不在多个同名进程中挑选，这样的进程退出前无法采集。这项检查用于识别官方客户端：它只比对签名者的显示名称，也不联网查询吊销状态，因此防不住用另一张同名证书签名的程序。请把程序放在只有你能修改的目录中：同意 UAC 后，Windows 会以管理员权限运行采集器的程序文件。
 
 ## GUI 与覆盖层（实验性）
 
@@ -53,17 +55,17 @@ macOS 当前无法确认棋盘上的干员是否属于己方，因此实时页�
 
 GUI 和覆盖层提供英文和简体中文界面。默认跟随系统语言：在系统的首选语言中，排在最前且有翻译的若是简体中文就显示简体中文，否则显示英文。Windows 上取显示语言列表；Linux 上先取 `LANGUAGE` 列表，再取 `LC_ALL`、`LC_MESSAGES` 或 `LANG` 中的区域设置。标题栏的语言按钮可在 English、简体中文和跟随系统之间切换，立即生效，选择保存在 `settings.json` 中。GUI 启动覆盖层时会用 `--lang` 传入自己当前显示的语言，之后每次切换都会通过标准输入通知正在运行的覆盖层（`lang zh-CN`），两者因此始终一致；单独运行的覆盖层则跟随 Windows 显示语言。组件上的干员名称和采集器状态也使用同一种语言；采集器的错误信息除“已有另一个采集器在运行”、完整性级别过低和取消 UAC 授权外，按采集器原文显示。
 
-干员名称来自 MAA 的 `battle_data.json`（[MaaAssistantArknights/MaaResource](https://github.com/MaaAssistantArknights/MaaResource)，AGPL-3.0），MAA 会随每次国服更新同步它。其中每名国服干员都有简体中文名；干员上线国际服后才有英文名，在此之前英文组件显示中文名。同名但职业不同的干员（如阿米娅的几种形态）会带上职业：阿米娅（近卫）、Amiya (Guard)。GUI 启动时会下载这个文件：先从 GitHub，失败则经 jsDelivr，再失败则从设置的自定义 HTTPS 地址（如有）。“干员名称”标签页显示当前使用的名称表，可立即更新、关闭启动时的自动更新、设置自定义地址。下载内容只有确实是这种名称表时，才会替换 GUI 保存的副本，即应用数据目录下的 `operators.json`；正在运行的覆盖层要在下次启动后才显示新名称。GUI 用 `--operators` 把第一份可用的名称表传给覆盖层：先用自己的副本，否则用程序旁的 `operators.json`。损坏的名称表（例如下载中断留下的截断文件）会被跳过，GUI 会显示警告；没有可用的名称表时，干员显示为代号，例如 `ghost`。名称表问题不会让覆盖层停止：单独运行时，它依次尝试 `--operators`、同目录下的 `operators.json`，最后显示代号。
+干员名称来自 MAA 的 `battle_data.json`（[MaaAssistantArknights/MaaResource](https://github.com/MaaAssistantArknights/MaaResource)，AGPL-3.0），MAA 会随每次国服更新同步它。其中每名国服干员都有简体中文名；干员上线国际服后才有英文名，在此之前英文组件显示中文名。同名但职业不同的干员（如阿米娅的几种形态）会带上职业：阿米娅（近卫）、Amiya (Guard)。GUI 启动时会下载这个文件：先从 GitHub，失败则经 jsDelivr，再失败则从设置的自定义 HTTPS 地址（如有）。“干员名称”标签页显示当前使用的名称表，可立即更新、关闭启动时的自动更新、设置自定义地址。下载内容只有确实是这种名称表时，才会替换 GUI 保存的副本，即应用数据目录下的 `operators.json`；正在运行的覆盖层要在下次启动后才显示新名称。GUI 用 `--operators` 把第一份可用的名称表传给覆盖层：先用自己的副本，否则用程序旁的 `operators.json`。损坏的名称表（例如下载中断留下的截断文件）会被跳过，GUI 会显示警告；没有可用的名称表时，干员显示为代号，例如 `ghost`。名称表问题不会让覆盖层停止：单独运行时，它依次尝试 `--operators`、同目录下的 `operators.json`，最后显示代号。两个程序都不读取超过 8 MiB 的名称表，并跳过超过 64 个字符的名称。
 
 将同一版的 `arknights-damage-gui`、`arknights-damage-overlay.exe`、`arknights-damage-collector.exe` 与 `operators.json`（MAA `battle_data.json` 的副本）放在同一目录。构建需要 Rust 1.90+ 和支持当前锁文件的 [Bun](https://bun.sh) 1.4+。Linux 上还需要 Tauri 的 WebKitGTK 依赖。Windows 上的 GUI 需要 Microsoft Edge WebView2 Runtime：Windows 11 自带；Windows 10 若没有，请从 Microsoft 安装 Evergreen Runtime。
 
-在装有 MSVC 工具链的 Windows x64 上，进入要打包的检出目录，运行 `pwsh -File scripts/dist-windows.ps1`。脚本按锁文件构建当前代码，将未签名的便携 ZIP 写入 `dist/windows-x64/`，也可用 `-OutputDirectory` 指定目录。先完整解压，再启动 GUI。ZIP 包含三个程序、MAA 干员名称表和许可证、构建信息及 SHA-256 校验值。脚本默认从 MAA 下载名称表与许可证；也可用 `-OperatorNamesDirectory` 指定已存有 `operators.json` 和 `MAA-OPERATORS-LICENSE.txt` 的目录。脚本不会启动程序。
+在装有 MSVC 工具链的 Windows x64 上，进入要打包的检出目录，运行 `pwsh -File scripts/dist-windows.ps1`。脚本按锁文件构建当前代码，将未签名的便携 ZIP 写入 `dist/windows-x64/`，也可用 `-OutputDirectory` 指定目录。先完整解压，再启动 GUI。ZIP 包含三个程序、本项目的许可证和第三方声明、编入程序的依赖的许可证（`THIRD-PARTY-LICENSES.txt`）、MAA 干员名称表及其许可证、构建信息及 SHA-256 校验值。脚本默认从 MAA 下载名称表与许可证；也可用 `-OperatorNamesDirectory` 指定已存有 `operators.json` 和 `MAA-OPERATORS-LICENSE.txt` 的目录。脚本不会启动程序。
 
 重复打包时，保留同一检出目录、`gui/node_modules` 和 Cargo 构建目录（默认 `target/`）。Cargo 和 Bun 每次都会检查输入，只重新构建或安装有变化的部分。脚本也使用已有的 `CARGO_HOME`、`CARGO_TARGET_DIR` 和 `BUN_INSTALL_CACHE_DIR` 配置。打包不会拉取代码或切换分支；若有未提交的修改，ZIP 文件名会带 `dirty`。
 
-在 Linux 上用 Proton 运行游戏时，把 Linux 版 GUI 与 Windows 版覆盖层和采集器放在一起。先启动游戏：GUI 会把覆盖层启动到游戏所在的 Wine/Proton 会话中，覆盖层和采集器因此能看到游戏。此时组件要等鼠标移到游戏上才出现；记录目录若填写 Linux 绝对路径，会以 `Z:` 路径传给采集器。
+在 Linux 上用 Proton 运行游戏时，把 Linux 版 GUI 与 Windows 版覆盖层和采集器放在一起。先启动游戏：GUI 会把覆盖层启动到游戏所在的 Wine/Proton 会话中，覆盖层和采集器因此能看到游戏。GUI 只加入以当前用户身份运行的那一个 `Arknights.exe` 进程所在的会话，忽略其他用户的进程。此时组件要等鼠标移到游戏上才出现；记录目录若填写 Linux 绝对路径，会以 `Z:` 路径传给采集器。
 
-在 Linux x86-64 上运行 `scripts/dist-linux.sh`；也可在 WSL2 Ubuntu 上只做构建验收。输出默认放在 `dist/`，也可指定目录，例如 `scripts/dist-linux.sh ~/adc-dist`。脚本构建 Linux 版 GUI，用 llvm-mingw 交叉编译 Windows 版覆盖层和采集器（除非 `LLVM_MINGW` 指向现成的工具链，否则会下载一次固定版本并校验 SHA-256），再放入这两个程序要加载的 `libunwind.dll` 和最新的 `operators.json`。需要 rustup、Bun、curl 和 [Tauri 的 WebKitGTK 依赖](https://v2.tauri.app/start/prerequisites/#linux)。重复构建时保留同一检出目录、`gui/node_modules` 和 Cargo 构建目录；可用 `CARGO_TARGET_DIR` 指向固定的 Linux 构建目录。所有内容都构建完成后才会逐个替换输出文件，不影响从该目录启动的 GUI 或其他文件。
+在 Linux x86-64 上运行 `scripts/dist-linux.sh`；也可在 WSL2 Ubuntu 上只做构建验收。输出默认放在 `dist/`，也可指定目录，例如 `scripts/dist-linux.sh ~/adc-dist`。脚本构建 Linux 版 GUI，用 llvm-mingw 交叉编译 Windows 版覆盖层和采集器（除非 `LLVM_MINGW` 指向现成的工具链，否则会下载一次固定版本并校验 SHA-256），再放入这两个程序要加载的 `libunwind.dll`、最新的 `operators.json` 及 MAA 的许可证（`MAA-OPERATORS-LICENSE.txt`），本项目的许可证和第三方声明、编入程序的依赖的许可证（`THIRD-PARTY-LICENSES.txt`），以及 llvm-mingw 的许可证（`LLVM-MINGW-LICENSE.txt`，适用于 `libunwind.dll`）。需要 rustup、Bun、curl 和 [Tauri 的 WebKitGTK 依赖](https://v2.tauri.app/start/prerequisites/#linux)。重复构建时保留同一检出目录、`gui/node_modules` 和 Cargo 构建目录；可用 `CARGO_TARGET_DIR` 指向固定的 Linux 构建目录。所有内容都构建完成后才会逐个替换输出文件，不影响从该目录启动的 GUI 或其他文件。
 
 ## JSONL v3（Windows 和 Linux/Proton）
 
@@ -103,3 +105,9 @@ macOS 统计沿用 v1/v2 的累计字段。现有数据源没有 v3 的采样序
 ## 验证
 
 `cargo test --locked` 使用离线内存样本检验格式及行为，不连接游戏，不能代替真实对局中的端到端验收。
+
+## 许可
+
+版权归 Arknights Damage Collector 贡献者所有。本程序是自由软件：你可以依据自由软件基金会发布的 GNU 通用公共许可证第 3 版或（由你选择的）任何更新版本重新分发和修改它。本程序不提供任何担保；详见 [LICENSE](LICENSE)。
+
+第三方内容及其许可见 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)；macOS 应用另见 [macos/THIRD-PARTY-NOTICES.txt](macos/THIRD-PARTY-NOTICES.txt)。干员名称表是 MAA 以 AGPL-3.0 发布的数据，发行包原样附带它和它的许可证。发行包还带有打包时生成的 `THIRD-PARTY-LICENSES.txt`，列出编入程序的 Rust crate 和前端包的许可证，并指出少数包内不带许可文本的依赖。本项目与鹰角网络没有关联，也未获其认可；《明日方舟》及其游戏数据归各自的权利人所有。

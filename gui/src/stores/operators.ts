@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
 import {
+  type CommandError,
   type CurrentOperatorTable,
   type OperatorTable,
   operatorTable,
@@ -16,6 +17,8 @@ export const SOURCES = [
 
 /** A source that does not answer in time gives way to the next one. */
 const TIMEOUT_MS = 20_000;
+/** The backend refuses a larger table (`operators::MAX_BYTES`); stop receiving one early. */
+const MAX_BYTES = 8 * 1024 * 1024;
 
 export type UpdateOutcome =
   | { kind: 'updated' | 'upToDate'; url: string }
@@ -26,7 +29,25 @@ async function download(url: string): Promise<string> {
   // of reusing it: jsDelivr lets browsers keep the file for a week.
   const response = await fetch(url, { cache: 'no-cache', signal: AbortSignal.timeout(TIMEOUT_MS) });
   if (!response.ok) throw new Error(`HTTP ${response.status} ${response.statusText}`.trim());
-  return response.text();
+  if (!response.body) return '';
+  // A reader rather than `for await`: WebKit iterates streams only in recent versions.
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  let received = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return text + decoder.decode();
+    received += value.byteLength;
+    if (received > MAX_BYTES) {
+      void reader.cancel();
+      // Carries the backend's kind for such a table, so it shows in the user's language.
+      throw Object.assign(new Error('Larger than 8 MiB'), {
+        kind: 'operatorsTooLarge',
+      } satisfies CommandError);
+    }
+    text += decoder.decode(value, { stream: true });
+  }
 }
 
 /**
