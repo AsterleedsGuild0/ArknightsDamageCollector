@@ -121,13 +121,28 @@ while (pending.length > 0) {
   }
 }
 
-/** License, copyright and notice files at the top of `dir`. */
+/**
+ * License, copyright and notice files anywhere in the package at `dir`: one may cover only part
+ * of it, as `src/unicode_tables/LICENSE-UNICODE` does in `regex-syntax`. Source files of such a
+ * name, other packages and test data are passed over.
+ */
 function notices(dir) {
-  return readdirSync(dir)
-    .filter((file) => /^(licen[sc]e|copying|copyright|notice|unlicense)/i.test(file))
-    .sort()
-    .map((file) => join(dir, file))
-    .filter((path) => statSync(path).isFile());
+  const found = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+    a.name.localeCompare(b.name),
+  )) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (!['node_modules', 'tests', '.git'].includes(entry.name)) found.push(...notices(path));
+    } else if (
+      entry.isFile() &&
+      /^(licen[sc]e|copying|copyright|notice|unlicense)/i.test(entry.name) &&
+      !/\.(rs|[cm]?[jt]s|json)$/i.test(entry.name)
+    ) {
+      found.push(path);
+    }
+  }
+  return found;
 }
 
 const sorted = [...components.values()].sort(
