@@ -67,6 +67,12 @@ GUI 和覆盖层提供英文和简体中文界面。默认跟随系统语言：�
 
 在 Linux x86-64 上运行 `scripts/dist-linux.sh`；也可在 WSL2 Ubuntu 上只做构建验收。输出默认放在 `dist/`，也可指定目录，例如 `scripts/dist-linux.sh ~/adc-dist`。脚本构建 Linux 版 GUI，用 llvm-mingw 交叉编译 Windows 版覆盖层和采集器（除非 `LLVM_MINGW` 指向现成的工具链，否则会下载一次固定版本并校验 SHA-256），再放入这两个程序要加载的 `libunwind.dll`、最新的 `operators.json` 及 MAA 的许可证（`MAA-OPERATORS-LICENSE.txt`），本项目的许可证和第三方声明、编入程序的依赖的许可证（`THIRD-PARTY-LICENSES.txt`），以及 llvm-mingw 的许可证（`LLVM-MINGW-LICENSE.txt`，适用于 `libunwind.dll`）。需要 rustup、Bun、curl 和 [Tauri 的 WebKitGTK 依赖](https://v2.tauri.app/start/prerequisites/#linux)。重复构建时保留同一检出目录、`gui/node_modules` 和 Cargo 构建目录；可用 `CARGO_TARGET_DIR` 指向固定的 Linux 构建目录。所有内容都构建完成后才会逐个替换输出文件，不影响从该目录启动的 GUI 或其他文件。
 
+## GitHub Actions 软件包
+
+**Package** 工作流在 GitHub 托管机上构建并验证 Windows x64 ZIP 和 Linux x64/Proton `.tar.gz`。推送到 `main`、推送标签或手动运行后，可在对应的工作流运行页面下载软件包。拉取请求执行相同的构建验证，但不上传 artifact，也不发布版本。
+
+只有推送标签才会发布版本。标签包含 `vX.Y.Z`（如 `adc-v1.2.3`）时发布正式版，包含 `preX.Y.Z`（如 `adc-pre1.2.3`）时发布预发行版，三个版本号分量均为数字。同时包含两种标记或均不包含时，只上传 artifact。两个平台都验证通过后才会发布，发布附件包含两个压缩包及其校验文件 `SHA256SUMS.txt`。
+
 ## JSONL v3（Windows 和 Linux/Proton）
 
 一行是一份累计快照，不是伤害事件。按 `capture_id`、`stream_id`、`round_marker` 分组。重新连接客户端会分配新的流编号。分组标记不是游戏 HUD 回合号：同一回合内的普通战斗和联防分别分组，战斗重启、时钟回退或战斗中累计表重置也会开始新分组。
