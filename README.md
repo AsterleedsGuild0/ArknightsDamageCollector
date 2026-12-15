@@ -69,6 +69,12 @@ On Linux with Proton, run the Linux build of the GUI next to the Windows builds 
 
 `scripts/dist-linux.sh` builds that folder on Linux x86-64, including WSL2 Ubuntu for build-only verification. It writes to `dist/` by default or to a directory such as `~/adc-dist`. It builds the Linux GUI and cross-compiles the overlay and collector for Windows with llvm-mingw, which it downloads once (a pinned, checksummed release) unless `LLVM_MINGW` points to one. It adds `libunwind.dll`, which those two programs load, a fresh `operators.json` with MAA's license (`MAA-OPERATORS-LICENSE.txt`), this project's license and third-party notices, the licenses of the dependencies built into the programs (`THIRD-PARTY-LICENSES.txt`), and llvm-mingw's license (`LLVM-MINGW-LICENSE.txt`), which covers `libunwind.dll`. It needs rustup, Bun, curl and the [Tauri WebKitGTK prerequisites](https://v2.tauri.app/start/prerequisites/#linux). Reuse the same checkout, `gui/node_modules`, and Cargo target directory to keep incremental builds; `CARGO_TARGET_DIR` can point to a persistent Linux build directory. The output folder changes only after everything is built, one file at a time, so a GUI started from it keeps running and other files there stay.
 
+## GitHub Actions packages
+
+The **Package** workflow builds and verifies the Windows x64 ZIP and Linux x64/Proton `.tar.gz` on GitHub-hosted runners. Download them from the workflow run after a push to `main`, a tag push or a manual run. Pull requests run the same builds without uploading artifacts or publishing releases.
+
+Only pushes of tags matching `vX.Y.Z` (release) or `preX.Y.Z` (pre-release) in full publish packages. Each version component must be numeric. For example, `v1.2.3` and `pre1.2.3` publish, but `dev1.2.3`, `adc-pre1.2.3` and `v1.2.3-rc1` only produce artifacts. Both packages must pass verification before publication. Releases include `SHA256SUMS.txt` for the two archives.
+
 ## JSONL v3 (Windows and Linux/Proton)
 
 Each line is a cumulative snapshot, not a damage event. Group by `capture_id`, `stream_id` and `round_marker`. A new client attachment gets a new stream ID. The marker is not the HUD round: ordinary combat and joint defense in one HUD round are separate, as are restarts, backward clocks and resets of the live counter table.
