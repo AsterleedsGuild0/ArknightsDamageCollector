@@ -124,4 +124,11 @@ jobs:
           if [[ $KIND == prerelease ]]; then
             flags+=(--prerelease --latest=false)
           fi
+          # --verify-tag only checks existence. Resolve annotated and lightweight tags to commits.
+          ref=$(jq -rn --arg ref "$GITHUB_REF" '$ref | @uri')
+          commit=$(gh api "repos/$GH_REPO/commits/$ref" --jq .sha)
+          if [[ $commit != "$GITHUB_SHA" ]]; then
+            echo "::error::Tag moved from $GITHUB_SHA to $commit; refusing to publish stale packages."
+            exit 1
+          fi
           gh release create "${flags[@]}" -- "$GITHUB_REF_NAME" "${assets[@]}" SHA256SUMS.txt
