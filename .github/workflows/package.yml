@@ -84,18 +84,14 @@ jobs:
       kind: ${{ steps.classify.outputs.kind }}
     steps:
       - id: classify
-        name: Classify version markers in the tag
+        name: Classify exact release tags
         shell: bash
         run: |
-          version='[0-9]+\.[0-9]+\.[0-9]+($|[^0-9.]|\.[^0-9])'
-          if [[ $GITHUB_REF_NAME =~ pre$version ]]; then
-            if [[ $GITHUB_REF_NAME =~ v$version ]]; then
-              echo '::warning::Both release markers found; skipping publication.'
-            else
-              echo 'kind=prerelease' >> "$GITHUB_OUTPUT"
-            fi
-          elif [[ $GITHUB_REF_NAME =~ v$version ]]; then
+          version='[0-9]+\.[0-9]+\.[0-9]+'
+          if [[ $GITHUB_REF_NAME =~ ^v${version}$ ]]; then
             echo 'kind=release' >> "$GITHUB_OUTPUT"
+          elif [[ $GITHUB_REF_NAME =~ ^pre${version}$ ]]; then
+            echo 'kind=prerelease' >> "$GITHUB_OUTPUT"
           fi
 
   release:

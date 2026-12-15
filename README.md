@@ -73,7 +73,7 @@ On Linux with Proton, run the Linux build of the GUI next to the Windows builds 
 
 The **Package** workflow builds and verifies the Windows x64 ZIP and Linux x64/Proton `.tar.gz` on GitHub-hosted runners. Download them from the workflow run after a push to `main`, a tag push or a manual run. Pull requests run the same builds without uploading artifacts or publishing releases.
 
-Only tag pushes publish packages. A tag containing `vX.Y.Z` (for example, `adc-v1.2.3`) creates a release; `preX.Y.Z` (for example, `adc-pre1.2.3`) creates a pre-release. Each component is numeric. Tags with both markers or neither only produce artifacts. Both packages must pass verification before publication. Releases include `SHA256SUMS.txt` for the two archives.
+Only pushes of tags matching `vX.Y.Z` (release) or `preX.Y.Z` (pre-release) in full publish packages. Each version component must be numeric. For example, `v1.2.3` and `pre1.2.3` publish, but `dev1.2.3`, `adc-pre1.2.3` and `v1.2.3-rc1` only produce artifacts. Both packages must pass verification before publication. Releases include `SHA256SUMS.txt` for the two archives.
 
 ## JSONL v3 (Windows and Linux/Proton)
 
