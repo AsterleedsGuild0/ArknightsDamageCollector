@@ -57,6 +57,7 @@ export interface LiveRoundRecord {
 }
 
 const MAX_HISTORY_ROUNDS = 19;
+export const TREND_SECONDS = 300;
 
 // The launcher can reissue the frozen display with a newer revision while
 // stopping or restarting. A producer's error or starting notice, however,
@@ -126,7 +127,9 @@ function correctedEndpoint(source: Measurements, next: LiveSnapshot) {
 
 function recentPoints(points: LiveTrendPoint[], value: LiveSnapshot) {
   const end = value.gameSeconds;
-  return end === null ? points : points.filter((p) => p.seconds >= end - 60 && p.seconds <= end);
+  return end === null
+    ? points
+    : points.filter((p) => p.seconds >= end - TREND_SECONDS && p.seconds <= end);
 }
 
 export const useLiveStore = defineStore('live', () => {
@@ -368,7 +371,7 @@ export const useLiveStore = defineStore('live', () => {
     // still use every tick, even those replaced before a bucket closes.
     const bucketEnd = Math.ceil(seconds * 2) / 2;
     let first = 0;
-    while (first < current.length && current[first].seconds < seconds - 60) first++;
+    while (first < current.length && current[first].seconds < seconds - TREND_SECONDS) first++;
     const updated = current.slice(first, last && last.seconds > bucketEnd - 0.5 ? -1 : undefined);
     updated.push({ seconds, recentDps: next.recentDps, recentHps: next.recentHps, operators });
     trend.value = updated;

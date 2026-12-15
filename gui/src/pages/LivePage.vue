@@ -17,7 +17,7 @@ import { useI18n } from 'vue-i18n';
 import { useTheme } from 'vuetify';
 import { copyText, type LiveRow } from '../api';
 import { errorText } from '../i18n';
-import { useLiveStore, type LiveTrendPoint } from '../stores/live';
+import { TREND_SECONDS, useLiveStore, type LiveTrendPoint } from '../stores/live';
 
 import { useLiveSorting, type DamageTypeKey, type SortKey } from '../liveControls';
 
@@ -44,6 +44,7 @@ interface TrendSeries {
 }
 
 const { t, locale } = useI18n();
+const trendLabel = computed(() => t('live.trendChart', { seconds: TREND_SECONDS }));
 const theme = useTheme();
 const isDark = computed(() => theme.global.current.value.dark);
 const live = useLiveStore();
@@ -1080,7 +1081,7 @@ async function copyBattleSummary() {
             v-if="dpsSparkline.strokes.length > 0"
             type="button"
             class="sparkline-btn"
-            :title="`${t('live.trendChart')} · ${t('live.peakDps')} ${formatRate(displayPeakDps)}`"
+            :title="`${trendLabel} · ${t('live.peakDps')} ${formatRate(displayPeakDps)}`"
             @click="
               trendMode = 'team';
               showTrend = !showTrend;
@@ -1200,7 +1201,7 @@ async function copyBattleSummary() {
             v-if="hpsSparkline.strokes.length > 0"
             type="button"
             class="sparkline-btn"
-            :title="`${t('live.trendChart')} · ${t('live.peakHps')} ${formatRate(displayPeakHps)}`"
+            :title="`${trendLabel} · ${t('live.peakHps')} ${formatRate(displayPeakHps)}`"
             @click="
               trendMode = 'team';
               showTrend = !showTrend;
@@ -1298,7 +1299,7 @@ async function copyBattleSummary() {
       </section>
     </div>
 
-    <!-- Collapsible 60s Interactive Trend Chart -->
+    <!-- Collapsible interactive trend chart -->
     <v-expand-transition>
       <section v-if="showTrend" class="surface-card mb-3 pa-4">
         <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
@@ -1563,7 +1564,7 @@ async function copyBattleSummary() {
             :color="showTrend ? 'primary' : undefined"
             :disabled="!showTrend && !hasTrend"
             @click="toggleTrend"
-            >{{ t('live.trendChart') }}</v-btn
+            >{{ trendLabel }}</v-btn
           >
           <v-btn
             size="x-small"
@@ -1889,11 +1890,11 @@ async function copyBattleSummary() {
                     </div>
                   </div>
 
-                  <!-- Col 3: Personal Recent 60s Shared-Scale Waveform -->
+                  <!-- Col 3: Personal shared-scale waveform -->
                   <div v-if="expandedSparklines" class="inspector-block inspector-block--spark">
                     <div class="d-flex align-center justify-space-between ga-2 text-caption mb-1">
                       <span class="text-medium-emphasis"
-                        >{{ t('live.trendChart') }} · {{ t('live.peak') }}</span
+                        >{{ trendLabel }} · {{ t('live.peak') }}</span
                       >
                       <span class="d-flex align-center ga-2 tabular">
                         <span v-if="expandedSparklines.dps" class="spark-peak spark-peak--damage">

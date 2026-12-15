@@ -41,7 +41,7 @@ const en = {
     healingSummary: 'Healing output',
     operatorsCount: '{count} active',
     editOverlay: 'Edit overlay',
-    trendChart: 'Recent 60 s',
+    trendChart: 'Recent {seconds} s',
     trendTeam: 'Team DPS & HPS',
     trendEmpty: 'No trend data for this selection yet.',
     trendOperators: 'Top operators',

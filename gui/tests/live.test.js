@@ -1356,22 +1356,21 @@ async function liveReplay() {
   return { live, tick };
 }
 
-test('50 Hz samples preserve a minute of live and archived trends and sub-bucket peaks', async () => {
+test('50 Hz trends cover ordinary and extended boss waves before rolling at five minutes', async () => {
   const { live, tick } = await liveReplay();
-  for (let i = 0; i <= 3050; i++) {
-    tick(1, i / 50, i * 2, i === 1501 ? 900 : 100);
+  for (const [round, duration] of [[1, 90], [2, 225], [3, 301]]) {
+    for (let i = 0; i <= duration * 50; i++) {
+      tick(round, i / 50, i * 2, i === 1 ? 900 : 100);
+    }
+    const start = Math.max(0, duration - 300);
+    const expected = Array.from({ length: (duration - start) * 2 + 1 }, (_, i) => start + i / 2);
+    expect(live.trend.map((p) => p.seconds)).toEqual(expected);
+    expect(live.trend.at(-1).operators.a).toEqual({ dps: 100, hps: 25 });
+    expect([live.peakDps, live.peakHps]).toEqual([900, 225]);
+    tick(round + 1, 0, 0, null);
+    expect(live.history[0].trend.map((p) => p.seconds)).toEqual(expected);
+    expect(live.history[0].operatorPeaks.a).toEqual({ dps: 900, hps: 225 });
   }
-  const checkMinute = (record) => {
-    expect(record.trend.map((p) => p.seconds)).toEqual(
-      Array.from({ length: 121 }, (_, i) => 1 + i / 2),
-    );
-    expect(record.trend.at(-1).operators.a).toEqual({ dps: 100, hps: 25 });
-    expect([record.peakDps, record.peakHps]).toEqual([900, 225]);
-    expect(record.operatorPeaks.a).toEqual({ dps: 900, hps: 225 });
-  };
-  checkMinute(live);
-  tick(2, 0, 0, null);
-  checkMinute(live.history[0]);
 });
 
 test('a measured end only supersedes changed counters, including after visible expiry', async () => {
@@ -1496,7 +1495,7 @@ test('intermediate settlement amendments preserve the same peak rollback as sepa
 
 test('settlement trims old chart points on the display and in archive-only updates', async () => {
   for (const archiveOnly of [true, false])
-    for (const endpoint of [62, 70]) {
+    for (const endpoint of [302, 310]) {
       const { live, tick } = await liveReplay();
       tick(1, 1, 100, null);
       tick(1, 2, 600, 500);
@@ -1508,7 +1507,7 @@ test('settlement trims old chart points on the display and in archive-only updat
         rateSegment: 3,
         archiveOnly,
       });
-      const expected = endpoint === 62 ? [2, 3] : [];
+      const expected = endpoint === 302 ? [2, 3] : [];
       if (!archiveOnly) expect(live.trend.map((p) => p.seconds)).toEqual(expected);
       tick(2, 1, 9, null);
       expect(live.history[0].trend.map((p) => p.seconds)).toEqual(expected);

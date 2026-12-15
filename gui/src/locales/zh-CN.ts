@@ -39,7 +39,7 @@ const zhCN: Messages = {
     healingSummary: '团队治疗',
     operatorsCount: '{count} 名干员',
     editOverlay: '编辑浮窗',
-    trendChart: '近 60 秒趋势',
+    trendChart: '近 {seconds} 秒趋势',
     trendTeam: '团队 DPS / HPS',
     trendEmpty: '当前选择暂无趋势数据。',
     trendOperators: '主力干员',
