@@ -24,7 +24,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::{AttachFailure, Game, Target};
 use windows_sys::Win32::{
@@ -33,8 +33,7 @@ use windows_sys::Win32::{
 };
 use worker::Message;
 
-const POLL_INTERVAL: Duration = Duration::from_millis(500);
-const CAMERA_INTERVAL: Duration = Duration::from_millis(50);
+const DISCOVERY_INTERVAL: Duration = Duration::from_millis(500);
 
 fn main() -> std::process::ExitCode {
     match run() {
@@ -51,6 +50,8 @@ enum Invocation {
     Collect {
         output: Option<PathBuf>,
         uac_policy: UacPolicy,
+        sample_hz: u32,
+        record_captures: bool,
     },
     Worker(Vec<OsString>),
 }
@@ -93,6 +94,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Invocation
     }
     let mut output = None;
     let mut uac_policy = None;
+    let mut sample_hz = None;
+    let mut record_captures = false;
     while let Some(arg) = args.next() {
         if arg == "--allow-uac" || arg == "--no-uac" {
             if uac_policy.is_some() {
@@ -103,6 +106,15 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Invocation
             } else {
                 UacPolicy::Deny
             });
+        } else if arg == "--sample-hz" && sample_hz.is_none() {
+            let hz = args
+                .next()
+                .and_then(|value| value.to_str()?.parse::<u32>().ok())
+                .filter(|hz| (1..=protocol::MAX_HZ).contains(hz))
+                .ok_or_else(|| invalid_argument("--sample-hz requires an integer from 1 to 100"))?;
+            sample_hz = Some(hz);
+        } else if arg == "--record-captures" && !record_captures {
+            record_captures = true;
         } else if arg == "--output-dir" && output.is_none() {
             let value = args
                 .next()
@@ -116,6 +128,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Invocation
     Ok(Invocation::Collect {
         output,
         uac_policy: uac_policy.unwrap_or(UacPolicy::Terminal),
+        sample_hz: sample_hz.unwrap_or(protocol::DEFAULT_SAMPLE_HZ),
+        record_captures,
     })
 }
 
@@ -127,8 +141,9 @@ fn run() -> io::Result<()> {
     match parse_args(env::args_os().skip(1))? {
         Invocation::Help => {
             println!(
-                "Usage: arknights-damage-collector [--output-dir <directory>] [--allow-uac | --no-uac]\n\n\
-                 Records validated {} damage frames locally. Ctrl+C stops.\n\
+                "Usage: arknights-damage-collector [--output-dir <directory>] [--sample-hz <1-100>] [--allow-uac | --no-uac]\n\n\
+                 Records validated {} damage frames locally in batches. Ctrl+C flushes and stops.\n\
+                 --sample-hz: target battle samples per second (default 50).\n\
                  Default output: %LOCALAPPDATA%\\ArknightsDamageCollector\\captures\n\
                  UAC may be requested once for a read-only worker if Windows denies the verified game's read handle.\n\
                  By default, this is allowed only when stdin, stdout and stderr are all terminals.\n\
@@ -139,11 +154,16 @@ fn run() -> io::Result<()> {
             Ok(())
         }
         Invocation::Worker(args) => {
-            let (game_pid, mut pipe) =
+            let (game_pid, pipe) =
                 uac::Writer::connect(&args).map_err(|error| stage("worker_connect", error))?;
-            worker::serve(game_pid, |message| pipe.send(message))
+            pipe.serve(game_pid)
         }
-        Invocation::Collect { output, uac_policy } => {
+        Invocation::Collect {
+            output,
+            uac_policy,
+            sample_hz,
+            record_captures,
+        } => {
             let output = match output {
                 Some(output) => output,
                 None => PathBuf::from(env::var_os("LOCALAPPDATA").ok_or_else(|| {
@@ -152,7 +172,12 @@ fn run() -> io::Result<()> {
                 .join("ArknightsDamageCollector")
                 .join("captures"),
             };
-            collect(output, uac_policy.allows(interactive_terminal))
+            collect(
+                output,
+                uac_policy.allows(interactive_terminal),
+                sample_hz,
+                record_captures,
+            )
         }
     }
 }
@@ -161,7 +186,12 @@ fn stage(name: &str, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{name}: {error}"))
 }
 
-fn collect(output: PathBuf, allow_uac: bool) -> io::Result<()> {
+fn collect(
+    output: PathBuf,
+    allow_uac: bool,
+    sample_hz: u32,
+    record_captures: bool,
+) -> io::Result<()> {
     if uac::below_medium_integrity().map_err(|error| stage("check_integrity", error))? {
         // The overlay translates this message by its text (`overlay/win32/src/text.rs`).
         return Err(io::Error::new(
@@ -179,18 +209,76 @@ fn collect(output: PathBuf, allow_uac: bool) -> io::Result<()> {
     })
     .map_err(io::Error::other)?;
 
-    let mut recorder = Recorder::new(output).map_err(|error| stage("prepare_capture", error))?;
+    let overlay = env::var_os(protocol::OVERLAY_ENV).is_some_and(|value| value == "1");
+    let mut recorder = Recorder::new(output, !overlay || record_captures)
+        .map_err(|error| stage("prepare_capture", error))?;
+    let result = poll(&stopped, &mut recorder, overlay, allow_uac, sample_hz);
+    // A lost control pipe or a worker failure must not discard the previous live rows.
+    recorder
+        .flush()
+        .map_err(|error| stage("write_capture", error))?;
+    result
+}
+
+fn poll(
+    stopped: &AtomicBool,
+    recorder: &mut Recorder,
+    overlay: bool,
+    allow_uac: bool,
+    mut sample_hz: u32,
+) -> io::Result<()> {
     let mut monitor = Monitor::new(allow_uac);
     let mut reporter = Reporter {
-        overlay: env::var_os(protocol::OVERLAY_ENV).is_some_and(|value| value == "1"),
+        overlay,
         last_notice: None,
     };
+    let input = io::stdin();
     while !stopped.load(Ordering::Acquire) {
+        let started = Instant::now();
+        if overlay {
+            let mut commands = [0; 64];
+            let n = uac::read_available(&input, &mut commands, 1)
+                .map_err(|error| stage("overlay_control", error))?;
+            if controls(&commands[..n], &mut sample_hz, recorder)?.is_break() {
+                break;
+            }
+        }
         let target = windows::discover().map_err(|error| stage("discover_process", error))?;
-        monitor.step(target, &mut recorder, &mut reporter)?;
-        thread::park_timeout(monitor.interval());
+        monitor.step(target, recorder, &mut reporter, sample_hz)?;
+        let phase = monitor
+            .active
+            .as_ref()
+            .and_then(|s| s.stream.last.map(|(_, phase, _)| phase));
+        if matches!(
+            phase,
+            None | Some(Phase::Loading | Phase::Preparing | Phase::Restarting | Phase::Settling)
+        ) {
+            recorder
+                .flush()
+                .map_err(|error| stage("write_capture", error))?;
+        }
+        let interval = if monitor.active.is_some() {
+            protocol::interval(sample_hz)
+        } else {
+            DISCOVERY_INTERVAL
+        };
+        thread::park_timeout(interval.saturating_sub(started.elapsed()));
     }
     Ok(())
+}
+
+fn controls(commands: &[u8], hz: &mut u32, recorder: &mut Recorder) -> io::Result<ControlFlow<()>> {
+    for &command in commands {
+        match command {
+            protocol::STOP => return Ok(ControlFlow::Break(())),
+            protocol::RECORD_OFF | protocol::RECORD_ON => recorder
+                .set_recording(command == protocol::RECORD_ON)
+                .map_err(|error| stage("write_capture", error))?,
+            rate if (1..=protocol::MAX_HZ).contains(&u32::from(rate)) => *hz = rate.into(),
+            _ => return Err(invalid_argument("invalid overlay control command")),
+        }
+    }
+    Ok(ControlFlow::Continue(()))
 }
 
 fn single_instance() -> io::Result<OwnedHandle> {
@@ -321,7 +409,6 @@ impl Stream {
     ) -> io::Result<ControlFlow<()>> {
         for message in messages {
             let message = message?;
-            self.sequence += 1;
             let stopped = matches!(message, Message::Stopped);
             let (phase, frame) = match message {
                 Message::Waiting | Message::Stopped => (Phase::Loading, None),
@@ -354,6 +441,19 @@ impl Stream {
                 .as_ref()
                 .map_or((0, false), |f| (f.round_marker, f.estimated));
             let key = (round_marker, phase, estimated);
+            if frame
+                .as_ref()
+                .is_none_or(|frame| !frame.ended && frame.operators.is_empty())
+            {
+                self.history.resume();
+            }
+            let observation = frame.and_then(|f| self.history.observe(f));
+            // Sampling faster than the game can yield an identical live tick. It is
+            // not a missing observation and must not reset the consumer's rate window.
+            if phase == Phase::Capturing && observation.is_none() && self.last == Some(key) {
+                continue;
+            }
+            self.sequence += 1;
             if self.last != Some(key) {
                 emit(Event {
                     stream_id: self.id,
@@ -364,17 +464,7 @@ impl Stream {
                 })?;
                 self.last = Some(key);
             }
-            if frame
-                .as_ref()
-                .is_none_or(|frame| !frame.ended && frame.operators.is_empty())
-            {
-                // The overlay can drop stale rows during a gap. Even an unchanged
-                // counter table must have a fresh snapshot on returning to this battle.
-                self.history.resume();
-            }
-            if let Some(frame) = frame
-                && let Some(observation) = self.history.observe(frame)
-            {
+            if let Some(observation) = observation {
                 append(self.id, self.sequence, observation)
                     .map_err(|error| stage("write_capture", error))?;
             }
@@ -419,27 +509,12 @@ impl Monitor {
         }
     }
 
-    fn interval(&self) -> Duration {
-        let Some(session) = &self.active else {
-            return POLL_INTERVAL;
-        };
-        match &session.source {
-            Source::Local(_, decoder) => decoder.interval(),
-            // Drain motion samples promptly even though the worker owns the camera watch.
-            Source::Elevated(_)
-                if matches!(session.stream.last, Some((_, Phase::Capturing, _))) =>
-            {
-                CAMERA_INTERVAL
-            }
-            _ => POLL_INTERVAL,
-        }
-    }
-
     fn step(
         &mut self,
         target: Target,
         recorder: &mut Recorder,
         reporter: &mut Reporter,
+        sample_hz: u32,
     ) -> io::Result<()> {
         let pid = match target {
             Target::Idle => {
@@ -511,7 +586,15 @@ impl Monitor {
                 }
             };
         }
-        let append = |stream, seq, obs: &Observation| recorder.append(stream, seq, obs);
+        let mut stdout = reporter.overlay.then(io::stdout);
+        let append = |stream, seq, obs: &Observation| {
+            recorder.publish(
+                stream,
+                seq,
+                obs,
+                stdout.as_mut().map(|out| out as &mut dyn Write),
+            )
+        };
         let emit = |event| reporter.event(event);
         let result = match &mut session.source {
             Source::Attaching => session
@@ -530,7 +613,7 @@ impl Monitor {
             }
             Source::Elevated(pipe) => {
                 let messages = std::iter::from_fn(|| {
-                    pipe.next()
+                    pipe.next(sample_hz)
                         .map_err(|error| stage("uac_channel", error))
                         .transpose()
                 })
@@ -624,7 +707,7 @@ mod tests {
             Message::State(Starting),
             local_frame(1, true, false, false),
             local_frame(1, false, false, false),
-            local_frame(1, false, false, false), // redundant tick still consumes sequence 5
+            local_frame(1, false, false, false), // identical live tick, not a gap
             local_frame(2, false, false, false), // same phase, new round
             local_frame(2, false, false, true),  // same phase and marker, changed quality
             Message::State(Spectating),
@@ -663,17 +746,17 @@ mod tests {
                 (2, 0, Starting, false),
                 (3, 1, Starting, false),
                 (4, 1, Capturing, false),
-                (6, 2, Capturing, false),
-                (7, 2, Capturing, true),
-                (8, 0, Spectating, false),
-                (9, 0, Rechecking, false),
-                (10, 2, Capturing, true),
-                (11, 2, Capturing, false),
-                (12, 2, Settling, false),
-                (13, 0, Loading, false),
+                (5, 2, Capturing, false),
+                (6, 2, Capturing, true),
+                (7, 0, Spectating, false),
+                (8, 0, Rechecking, false),
+                (9, 2, Capturing, true),
+                (10, 2, Capturing, false),
+                (11, 2, Settling, false),
+                (12, 0, Loading, false),
             ]
         );
-        assert!(!rows.iter().any(|&(seq, ..)| seq == 5));
+        assert_eq!(rows[0].0 + 1, rows[1].0);
         for &(seq, marker, phase, estimated) in &events {
             if matches!(phase, Capturing | Settling) {
                 assert!(rows.contains(&(seq, marker, estimated, phase == Settling)));
@@ -781,6 +864,45 @@ mod tests {
     }
 
     #[test]
+    fn sampling_rates_are_bounded_and_live_controls_preserve_shutdown_order() {
+        let Invocation::Collect { sample_hz, .. } = parse(&[]).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(protocol::interval(sample_hz), Duration::from_millis(20));
+        for (rate, millis) in [("1", 1000), ("25", 40), ("100", 10)] {
+            let Invocation::Collect { sample_hz, .. } = parse(&["--sample-hz", rate]).unwrap()
+            else {
+                unreachable!()
+            };
+            assert_eq!(protocol::interval(sample_hz), Duration::from_millis(millis));
+        }
+        for rate in ["0", "101", "2.5", "-1", ""] {
+            assert!(parse(&["--sample-hz", rate]).is_err());
+        }
+        assert!(parse(&["--sample-hz", "25", "--sample-hz", "50"]).is_err());
+        let mut recorder = Recorder::new(PathBuf::new(), false).unwrap();
+        let mut hz = 50;
+        assert!(
+            controls(
+                &[
+                    1,
+                    protocol::RECORD_ON,
+                    100,
+                    protocol::RECORD_OFF,
+                    protocol::STOP,
+                    42
+                ],
+                &mut hz,
+                &mut recorder
+            )
+            .unwrap()
+            .is_break()
+        );
+        assert_eq!(hz, 100);
+        assert!(controls(&[101], &mut hz, &mut recorder).is_err());
+    }
+
+    #[test]
     fn uac_defaults_to_terminal_only_and_explicit_options_override_it() {
         for (args, non_interactive, interactive) in [
             (&[][..], false, true),
@@ -800,11 +922,11 @@ mod tests {
     fn uac_options_cannot_be_combined_repeated_or_consumed_as_paths() {
         assert!(matches!(
             parse(&["--output-dir", "captures", "--allow-uac"]).unwrap(),
-            Invocation::Collect { output: Some(path), uac_policy: UacPolicy::Allow } if path == PathBuf::from("captures")
+            Invocation::Collect { output: Some(path), uac_policy: UacPolicy::Allow, .. } if path == PathBuf::from("captures")
         ));
         assert!(matches!(
             parse(&["--no-uac", "--output-dir", "captures"]).unwrap(),
-            Invocation::Collect { output: Some(path), uac_policy: UacPolicy::Deny } if path == PathBuf::from("captures")
+            Invocation::Collect { output: Some(path), uac_policy: UacPolicy::Deny, .. } if path == PathBuf::from("captures")
         ));
         for flag in ["--allow-uac", "--no-uac"] {
             assert!(parse(&["--output-dir", flag]).is_err());

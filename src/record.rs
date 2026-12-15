@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{self, BufWriter, Write},
+    io::{self, Write},
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -124,14 +124,20 @@ struct Entry<'a> {
     frame: &'a Frame,
 }
 
+const ARCHIVE_LIMIT: usize = 32 * 1024 * 1024;
+
 pub(crate) struct Recorder {
     id: String,
     path: PathBuf,
-    file: Option<BufWriter<File>>,
+    file: Option<File>,
+    line: Vec<u8>,
+    recording: bool,
+    pending: Vec<u8>,
+    group: Option<(u64, u64)>,
 }
 
 impl Recorder {
-    pub fn new(directory: PathBuf) -> io::Result<Self> {
+    pub fn new(directory: PathBuf, recording: bool) -> io::Result<Self> {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?
@@ -142,35 +148,33 @@ impl Recorder {
             id,
             path,
             file: None,
+            line: Vec::new(),
+            recording,
+            pending: Vec::new(),
+            group: None,
         })
     }
 
-    pub fn append(
+    pub fn set_recording(&mut self, enabled: bool) -> io::Result<()> {
+        if !enabled {
+            self.flush()?;
+            self.pending = Vec::new();
+        }
+        self.recording = enabled;
+        Ok(())
+    }
+
+    /// Serialize once. The overlay receives the line immediately even when no archive exists.
+    pub fn publish(
         &mut self,
         stream_id: u64,
         sequence: u64,
         observation: &Observation,
+        live: Option<&mut dyn Write>,
     ) -> io::Result<()> {
-        let sink = match &mut self.file {
-            Some(sink) => sink,
-            slot @ None => {
-                let parent = self
-                    .path
-                    .parent()
-                    .expect("recording path includes an output directory");
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)?;
-                }
-                let file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&self.path)?;
-                eprintln!("Recording to {}", self.path.display());
-                slot.insert(BufWriter::new(file))
-            }
-        };
+        self.line.clear();
         serde_json::to_writer(
-            &mut *sink,
+            &mut self.line,
             &Entry {
                 schema_version: crate::protocol::SCHEMA_VERSION,
                 source_layout: LAYOUT,
@@ -181,8 +185,67 @@ impl Recorder {
                 frame: &observation.frame,
             },
         )?;
-        sink.write_all(b"\n")?;
-        sink.flush()
+        self.line.push(b'\n');
+        let delivery = live.map_or(Ok(()), |sink| {
+            sink.write_all(&self.line)?;
+            sink.flush()
+        });
+        if self.recording {
+            let group = (stream_id, observation.frame.round_marker);
+            if self.group != Some(group) {
+                self.flush()?;
+                self.group = Some(group);
+            }
+            self.buffer(ARCHIVE_LIMIT)?;
+            if observation.frame.ended {
+                self.flush()?;
+            }
+        }
+        delivery
+    }
+
+    /// Flush whole lines, never half of a snapshot. A validated line fits in the IPC limit.
+    fn buffer(&mut self, limit: usize) -> io::Result<()> {
+        if self.pending.len() + self.line.len() > limit {
+            self.flush()?;
+        }
+        if self.pending.len() + self.line.len() > self.pending.capacity()
+            && self.pending.capacity() > limit / 2
+        {
+            self.pending.reserve_exact(limit - self.pending.len());
+        }
+        self.pending.extend_from_slice(&self.line);
+        if self.pending.len() >= limit {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    pub fn flush(&mut self) -> io::Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        // Never replay a partially written batch during finalization after an I/O error.
+        let mut pending = std::mem::take(&mut self.pending);
+        let sink = match &mut self.file {
+            Some(sink) => sink,
+            slot @ None => {
+                if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent)?;
+                }
+                let file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&self.path)?;
+                let _ = writeln!(io::stderr(), "Recording to {}", self.path.display());
+                slot.insert(file)
+            }
+        };
+        sink.write_all(&pending)?;
+        sink.flush()?;
+        pending.clear();
+        self.pending = pending;
+        Ok(())
     }
 }
 
@@ -316,7 +379,7 @@ mod tests {
     }
 
     #[test]
-    fn appended_lines_are_readable_before_the_recorder_closes() -> io::Result<()> {
+    fn live_delivery_needs_no_file_and_settlement_flushes_the_enabled_history() -> io::Result<()> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -325,7 +388,7 @@ mod tests {
             "arknights-damage-test-{}-{now}",
             std::process::id()
         ));
-        let mut recorder = Recorder::new(dir.clone())?;
+        let mut recorder = Recorder::new(dir.clone(), false)?;
         assert!(!dir.exists());
         let mut first = frame(2, 123.75);
         first.board.as_mut().unwrap().camera = Some(crate::protocol::CameraPose {
@@ -337,11 +400,42 @@ mod tests {
         last.ended = true;
         last.board = None;
         let mut history = RoundHistory::default();
-        recorder.append(8, 3, history.observe(first.clone()).unwrap())?;
+        let mut live = Vec::new();
+        recorder.publish(
+            8,
+            2,
+            history.observe(frame(2, 100.)).unwrap(),
+            Some(&mut live),
+        )?;
+        recorder.flush()?;
+        assert!(!dir.exists());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&live)?["sequence"],
+            2
+        );
+        live.clear();
+        recorder.set_recording(true)?;
+        recorder.publish(
+            8,
+            3,
+            history.observe(first.clone()).unwrap(),
+            Some(&mut live),
+        )?;
+        assert!(!dir.exists());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&live)?["sequence"],
+            3
+        );
         let mut ended_without_counters = last.clone();
         ended_without_counters.operators.clear();
-        recorder.append(8, 7, history.observe(ended_without_counters).unwrap())?;
+        recorder.publish(
+            8,
+            7,
+            history.observe(ended_without_counters).unwrap(),
+            Some(&mut live),
+        )?;
         let text = fs::read_to_string(&recorder.path)?;
+        assert_eq!(text.as_bytes(), live);
         assert!(text.ends_with('\n'));
         let mut lines = text.lines();
         for (expected, carried, sequence) in [(first, false, 3), (last, true, 7)] {
@@ -362,6 +456,41 @@ mod tests {
             assert_eq!(serde_json::from_value::<Frame>(value)?, expected);
         }
         assert_eq!(lines.next(), None);
+        recorder.publish(8, 8, history.observe(frame(3, 1.)).unwrap(), None)?;
+        recorder.publish(8, 9, history.observe(frame(4, 2.)).unwrap(), None)?;
+        assert_eq!(fs::read_to_string(&recorder.path)?.lines().count(), 3);
+        recorder.set_recording(false)?;
+        recorder.publish(8, 10, history.observe(frame(4, 3.)).unwrap(), None)?;
+        recorder.flush()?;
+        let sequences: Vec<_> = fs::read_to_string(&recorder.path)?
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).unwrap()["sequence"]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(sequences, [3, 7, 8, 9]);
+        recorder.set_recording(true)?;
+        let mut closed = &mut [][..];
+        let failed = recorder.publish(
+            8,
+            11,
+            history.observe(frame(4, 4.)).unwrap(),
+            Some(&mut closed),
+        );
+        assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::WriteZero);
+        recorder.flush()?;
+        let archived = fs::read_to_string(&recorder.path)?;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(archived.lines().last().unwrap())?["sequence"],
+            11
+        );
+        recorder.line = b"{\"a\":1}\n".to_vec();
+        recorder.buffer(2 * recorder.line.len())?;
+        recorder.line = b"{\"a\":2}\n".to_vec();
+        recorder.buffer(2 * recorder.line.len())?;
+        assert!(fs::read_to_string(&recorder.path)?.ends_with("{\"a\":1}\n{\"a\":2}\n"));
         drop(recorder);
         fs::remove_dir_all(dir)?;
         Ok(())

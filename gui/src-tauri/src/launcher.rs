@@ -144,6 +144,14 @@ impl Overlay {
     /// Ends the overlay and the collector, also after the overlay has exited on its own, and
     /// returns once both are gone, so the next start can take their single-instance locks.
     pub fn stop(mut self) -> Result<(), Error> {
+        // The launcher has closed stdin. Let the overlay drain the final snapshots
+        // and the collector flush the current round before enforcing job cleanup.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while self.child.try_wait().map_err(Error::stop)?.is_none()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         #[cfg(windows)]
         job::end(&self.job)?;
         #[cfg(unix)]

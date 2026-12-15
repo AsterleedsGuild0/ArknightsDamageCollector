@@ -1,7 +1,7 @@
-//! Win32 damage overlay. Starts `arknights-damage-collector` as a child process, follows the
-//! JSONL capture it writes, and draws per-operator damage in widgets: click-through layered
-//! windows following the game window, which edit mode lets the user move and scale. Runs
-//! on Windows and inside the game's Wine/Proton session.
+//! Win32 damage overlay. Reads live snapshots from its collector child's stdout and draws
+//! per-operator damage in click-through windows following the game. Edit mode lets the user
+//! move and scale widgets. Disk recording is optional and not a data source for the overlay.
+//! Runs on Windows and inside the game's Wine/Proton session.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![cfg_attr(not(windows), allow(dead_code))]
 

@@ -94,7 +94,7 @@ const en = {
     startOverlay: 'Start overlay and statistics',
     pauseDisplay: 'Pause display',
     resumeDisplay: 'Resume display',
-    displayPaused: 'Display paused. Recording continues.',
+    displayPaused: 'Display paused. Collection continues.',
     pause: 'Pause collection',
     resume: 'Resume collection',
     showGame: 'Show game',
@@ -149,7 +149,8 @@ const en = {
       uncertain: 'Waiting for your battle area',
       waitingDamage: 'Waiting for damage or healing',
       syncing: 'Synchronizing',
-      live: 'Live · sampling every 0.5 s',
+      live: 'Collecting battle data',
+      liveMac: 'Live · sampling every 0.5 s',
       paused: 'Collection paused',
       stalled: 'Game clock is stationary',
       delayed: 'Data delayed · retained last observation',
@@ -186,8 +187,18 @@ const en = {
     keepHintMac: 'Keep totals until the timeout or the next battle, whichever comes first.',
     timed: 'Set a duration',
     keepSeconds: '{seconds} s',
+    sampleHz: 'Battle sampling rate',
+    sampleHint:
+      'How often the collector reads battle data. Higher rates use more CPU and can produce larger files if recording is on.',
+    refreshHz: 'Overlay refresh rate',
+    refreshHint:
+      'Limits how often the overlay redraws. A higher limit can use more CPU but does not create new samples.',
+    recordCaptures: 'Save battle history to disk',
+    recordHint:
+      'Keep changed snapshots in memory and write them to local JSONL in batches: at round end, when you leave the mode or game, stop collection or turn recording off, or when the buffer reaches 32 MiB.',
+    captureChangesApply: 'Save to apply these settings without restarting.',
     estimateHint:
-      'Recording pauses while you spectate. If you join mid-battle, switch back or miss samples, the overlay marks totals as estimated when they may include another player’s counters.',
+      'Collection pauses while you spectate. If you join mid-battle, switch back or miss samples, the overlay marks totals as estimated when they may include another player’s counters.',
     captureDir: 'Capture directory',
     captureDirPlaceholder: 'Collector default',
     captureDirHint:

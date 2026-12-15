@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     battle::{Decoder, Snapshot},
-    protocol::Phase,
+    protocol::{self, Phase},
     record::Frame,
     windows::{self, Game, Target},
 };
@@ -36,10 +36,13 @@ impl Message {
 pub(crate) fn serve(
     game_pid: u32,
     mut send: impl FnMut(&Message) -> io::Result<()>,
+    mut rate: impl FnMut() -> io::Result<u32>,
 ) -> io::Result<()> {
     let mut game = None;
     let mut decoder = Decoder::default();
     loop {
+        let started = Instant::now();
+        let hz = rate()?;
         match windows::discover() {
             Ok(Target::Game(pid)) if pid == game_pid => {}
             Ok(_) => return send(&Message::Stopped),
@@ -61,7 +64,7 @@ pub(crate) fn serve(
             };
             send(&Message::Waiting)?;
         }
-        thread::sleep(decoder.interval());
+        thread::sleep(protocol::interval(hz).saturating_sub(started.elapsed()));
     }
 }
 
@@ -69,11 +72,7 @@ pub(crate) fn sample(
     game: &Game,
     decoder: &mut Decoder,
 ) -> io::Result<impl Iterator<Item = Message> + use<>> {
-    let messages = decoder
-        .poll(game, game.image(), Instant::now())
-        .map(classify)
-        .transpose()?;
-    Ok(messages.into_iter().flatten())
+    classify(decoder.sample(game, game.image()))
 }
 
 /// A failed placement recheck follows the validated counters in observation order.

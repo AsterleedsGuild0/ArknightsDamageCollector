@@ -1,17 +1,23 @@
-//! The collector child process. The overlay joins a kill-on-close job before starting it, so the
-//! collector belongs to that job from its creation and ends with the overlay even if the overlay
-//! crashes; every capture line is already flushed when that happens.
-use crate::{capture::Board, protocol::OVERLAY_ENV, status::Output, text};
+//! The child belongs to the overlay's kill-on-close job from creation. Snapshots arrive on its
+//! stdout, independently of optional disk recording or the rate at which widgets are painted.
+use crate::{
+    capture::{Board, Entry, Input},
+    config::Config,
+    protocol::OVERLAY_ENV,
+    status::Output,
+};
 use std::{
     borrow::Cow,
-    io,
+    io::{self, Read, Write},
     os::windows::{
         io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle},
         process::CommandExt,
     },
     path::Path,
-    process::{Child, ChildStderr, Command, Stdio},
+    process::{Child, ChildStderr, Command, ExitStatus, Stdio},
     ptr::{null, null_mut},
+    sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
+    thread,
     time::Instant,
 };
 use windows_sys::Win32::System::{
@@ -28,10 +34,19 @@ pub struct Collector {
     child: Child,
     stderr: Option<ChildStderr>,
     output: Output,
+    entries: Receiver<io::Result<Entry>>,
+    drained: bool,
+    exit: Option<ExitStatus>,
 }
 
 impl Collector {
-    pub fn spawn(exe: &Path, output: &Path, allow_uac: bool) -> io::Result<Self> {
+    pub fn spawn(
+        exe: &Path,
+        output: &Path,
+        config: &Config,
+        allow_uac: bool,
+        wake: impl Fn() + Send + 'static,
+    ) -> io::Result<Self> {
         let job = kill_on_close_job()?;
         // SAFETY: The job is owned above; the current-process pseudo handle needs no closing.
         if unsafe { AssignProcessToJobObject(job.as_raw_handle(), GetCurrentProcess()) } == 0 {
@@ -46,24 +61,65 @@ impl Collector {
             .env(OVERLAY_ENV, "1")
             .arg("--output-dir")
             .arg(output)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .arg("--sample-hz")
+            .arg(config.sample_hz.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW);
         if allow_uac {
             command.arg("--allow-uac");
         }
+        if config.record_captures {
+            command.arg("--record-captures");
+        }
         let mut child = command.spawn()?;
         let stderr = child.stderr.take();
+        let stdout = child.stdout.take().expect("collector stdout is piped");
+        let (sender, entries) = mpsc::sync_channel(64);
+        thread::Builder::new()
+            .name("collector-snapshots".into())
+            .spawn(move || read_entries(stdout, sender, wake))?;
         Ok(Self {
             child,
             stderr,
             output: Output::default(),
+            entries,
+            drained: false,
+            exit: None,
         })
     }
 
-    pub fn id(&self) -> u32 {
-        self.child.id()
+    /// One unbuffered binary byte, not an ASCII number or a line.
+    pub fn control(&mut self, byte: u8) -> io::Result<()> {
+        self.child
+            .stdin
+            .as_mut()
+            .expect("collector stdin is piped")
+            .write_all(&[byte])
+    }
+
+    pub fn next_entry(&mut self) -> Option<io::Result<Entry>> {
+        if self.drained {
+            return None;
+        }
+        match self.entries.try_recv() {
+            Ok(entry) => Some(entry),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.drained = true;
+                None
+            }
+        }
+    }
+
+    pub fn input_drained(&self) -> bool {
+        self.drained
+    }
+
+    /// A child can exit while its final settlement is still buffered in our reader.
+    pub fn finished(&self) -> Option<ExitStatus> {
+        self.exit.filter(|_| self.drained)
     }
 
     pub fn notice(&self, board: &Board) -> Option<&str> {
@@ -74,17 +130,21 @@ impl Collector {
         self.output.message(board)
     }
 
-    /// Immediately apply every complete event currently in the pipe. On exit return the final
-    /// diagnostic, including a last line printed just before the child closed stderr.
-    pub fn poll(&mut self, board: &mut Board, now: Instant) -> Option<String> {
-        let exit = self.child.try_wait().ok().flatten();
-        while self.read_available(board, now) {}
-        exit.map(|exit| {
-            if self.stderr.take().is_some() {
-                self.output.finish(board, now);
-            }
-            text::collector_exited(exit.code(), &self.status(board))
-        })
+    /// Apply lifecycle events even when no more counter rows arrive. Finish stderr before
+    /// reporting an exit so that a final diagnostic doesn't get replaced by a broken pipe.
+    pub fn poll(&mut self, board: &mut Board, now: Instant) -> bool {
+        if self.exit.is_none() {
+            self.exit = self.child.try_wait().ok().flatten();
+        }
+        let was_open = self.stderr.is_some();
+        let mut changed = false;
+        while self.read_available(board, now) {
+            changed = true;
+        }
+        if self.exit.is_some() && self.stderr.take().is_some() {
+            self.output.finish(board, now);
+        }
+        changed || was_open != self.stderr.is_some()
     }
 
     fn read_available(&mut self, board: &mut Board, now: Instant) -> bool {
@@ -120,6 +180,41 @@ impl Collector {
     }
 }
 
+/// A snapshot can exceed the small Windows pipe buffer. Keep reading while the UI paints;
+/// if the consumer is slower for a sustained period, apply backpressure rather than drop rows.
+fn read_entries(mut stdout: impl Read, sender: SyncSender<io::Result<Entry>>, wake: impl Fn()) {
+    let mut input = Input::default();
+    let mut buf = [0; 16 * 1024];
+    let result = loop {
+        let n = match stdout.read(&mut buf) {
+            Ok(0) => break input.finish(),
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => break Err(error),
+        };
+        let mut connected = true;
+        let result = input.feed(&buf[..n], |entry| {
+            if connected {
+                connected = sender.send(Ok(entry)).is_ok();
+                if connected {
+                    wake();
+                }
+            }
+        });
+        if !connected {
+            return;
+        }
+        if let Err(error) = result {
+            break Err(error);
+        }
+    };
+    if let Err(error) = result {
+        let _ = sender.send(Err(error));
+    }
+    drop(sender);
+    wake();
+}
+
 fn kill_on_close_job() -> io::Result<OwnedHandle> {
     // SAFETY: Null attributes and name create an anonymous job owned by the returned handle.
     let job = unsafe { CreateJobObjectW(null(), null()) };
@@ -143,4 +238,31 @@ fn kill_on_close_job() -> io::Result<OwnedHandle> {
         return Err(io::Error::last_os_error());
     }
     Ok(job)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{capture::fixture, protocol::Phase};
+
+    #[test]
+    fn stdout_delivers_a_large_complete_row_before_its_truncated_successor() {
+        let event = fixture::event(1, 1, Phase::Capturing);
+        let mut row = fixture::frame(event, 1.0, 73.0);
+        // A row larger than the read buffer must not need another poll or a new complete row.
+        row["padding"] = "x".repeat(20 * 1024).into();
+        let bytes = format!("{row}\n{{");
+        thread::scope(|scope| {
+            let (send, recv) = mpsc::sync_channel(1);
+            scope.spawn(move || read_entries(bytes.as_bytes(), send, || {}));
+            let mut board = Board::new(None);
+            board.observe(recv.recv().unwrap().unwrap(), Instant::now());
+            assert_eq!(board.total_damage(), 73.0);
+            let Err(error) = recv.recv().unwrap() else {
+                panic!("incomplete JSONL was accepted");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+            assert!(recv.recv().is_err());
+        });
+    }
 }

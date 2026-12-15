@@ -172,11 +172,12 @@ export const useLiveStore = defineStore('live', () => {
   const failure = ref<unknown>(null);
   const busy = ref(false);
   const error = computed(() => (failure.value === null ? null : errorText(failure.value)));
-  const label = computed(() =>
-    !isMacos.value && snapshot.value.phase === 'paused'
-      ? i18n.global.t('live.displayPaused')
-      : i18n.global.t(`live.phases.${snapshot.value.phase}`),
-  );
+  const label = computed(() => {
+    const phase = snapshot.value.phase;
+    if (phase === 'paused' && !isMacos.value) return i18n.global.t('live.displayPaused');
+    if (phase === 'live' && isMacos.value) return i18n.global.t('live.phases.liveMac');
+    return i18n.global.t(`live.phases.${phase}`);
+  });
   let channel: Channel<LiveSnapshot> | undefined;
   let archiveSeq = 0;
   // Compare with the last plotted frame even if several status updates arrived in between.

@@ -12,6 +12,25 @@ use std::{
 };
 
 // Pausing freezes observations, but process and connection diagnostics stay live.
+pub fn phase(
+    board: &Board,
+    has_game: bool,
+    paused: bool,
+    raw: Option<&str>,
+    read_failed: bool,
+) -> &'static str {
+    match raw {
+        _ if paused => "paused",
+        _ if read_failed => "delayed",
+        Some("Client or data layout unsupported; waiting for a different process.") => "error",
+        Some("Waiting for the authorized read-only worker.") => "starting",
+        Some("Waiting for the official Windows client." | crate::capture::MULTIPLE_GAMES) => {
+            "waitingGame"
+        }
+        _ => board.live_phase(has_game),
+    }
+}
+
 pub fn live_phase(
     board: &Board,
     has_game: bool,
@@ -19,16 +38,7 @@ pub fn live_phase(
     raw: Option<&str>,
     problem: Option<String>,
 ) -> (&'static str, Option<String>) {
-    let phase = match raw {
-        _ if paused => "paused",
-        _ if problem.is_some() => "delayed",
-        Some("Client or data layout unsupported; waiting for a different process.") => "error",
-        Some("Waiting for the authorized read-only worker.") => "starting",
-        Some("Waiting for the official Windows client." | crate::capture::MULTIPLE_GAMES) => {
-            "waitingGame"
-        }
-        _ => board.live_phase(has_game),
-    };
+    let phase = phase(board, has_game, paused, raw, problem.is_some());
     let detail = problem.or_else(|| {
         raw.filter(|line| *line != "Waiting for the official Windows client.")
             .map(|line| text::collector_line(line).to_owned())
@@ -57,7 +67,7 @@ enum Line {
 pub struct Output {
     pending: Vec<u8>,
     latest: Option<Line>,
-    /// Last stream *on the pipe*, not the file: its disconnect notice can trail a newer file row.
+    /// Last stream on stderr: its disconnect notice can trail a newer snapshot on stdout.
     stream: Option<u64>,
 }
 
@@ -144,7 +154,7 @@ impl Output {
         }
     }
 
-    // A file row from a newer worker supersedes the old worker's disconnect notice.
+    // A snapshot from a newer worker supersedes the old worker's disconnect notice.
     pub fn notice(&self, board: &Board) -> Option<&str> {
         let Some(Line::Other(line)) = self.latest.as_ref() else {
             return None;

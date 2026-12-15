@@ -27,8 +27,8 @@ use windows_sys::{
             TokenIntegrityLevel,
         },
         Storage::FileSystem::{
-            CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_READ_ATTRIBUTES, FILE_WRITE_DATA,
-            OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile, SECURITY_ANONYMOUS,
+            CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+            FILE_WRITE_DATA, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_ANONYMOUS,
             SECURITY_SQOS_PRESENT, SYNCHRONIZE, WriteFile,
         },
         System::{
@@ -38,7 +38,7 @@ use windows_sys::{
             Pipes::{
                 ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId,
                 GetNamedPipeServerProcessId, PIPE_NOWAIT, PIPE_REJECT_REMOTE_CLIENTS,
-                PIPE_TYPE_BYTE,
+                PIPE_TYPE_BYTE, PeekNamedPipe,
             },
             Threading::{
                 CreateEventW, GetCurrentProcess, GetCurrentProcessId, GetProcessId, OpenEventW,
@@ -66,7 +66,8 @@ const MAX_PAYLOAD: usize = 64 * 1024;
 const HEADER_SIZE: usize = size_of::<u32>();
 const MAX_PACKET: usize = HEADER_SIZE + MAX_PAYLOAD;
 const READ_CHUNK: usize = 8 * 1024;
-const CLIENT_ACCESS: u32 = FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+const CLIENT_ACCESS: u32 = FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+const RATE_PACKET: usize = HEADER_SIZE + 1;
 /// `SECURITY_MANDATORY_MEDIUM_RID`, the integrity level of a normal user process.
 const MEDIUM_INTEGRITY: u32 = 0x2000;
 
@@ -136,6 +137,7 @@ pub(crate) struct Session {
     pipe: OwnedHandle,
     pending: Option<Handshake>,
     input: Packets,
+    sent_hz: Option<u32>,
 }
 
 impl Session {
@@ -165,15 +167,43 @@ impl Session {
                 started: Instant::now(),
             }),
             input: Packets::default(),
+            sent_hz: None,
         })
     }
 
-    pub(crate) fn next(&mut self) -> io::Result<Option<Message>> {
+    pub(crate) fn next(&mut self, hz: u32) -> io::Result<Option<Message>> {
         if let Some(pending) = &self.pending {
             if !pending.accept(&self.pipe)? {
                 return Ok(None);
             }
             self.pending = None;
+        }
+        if self.sent_hz != Some(hz) {
+            let command = [1, 0, 0, 0, hz as u8];
+            let mut written = 0;
+            // SAFETY: The authenticated, nonblocking server owns this byte pipe.
+            if unsafe {
+                WriteFile(
+                    self.pipe.as_raw_handle(),
+                    command.as_ptr(),
+                    RATE_PACKET as u32,
+                    &mut written,
+                    null_mut(),
+                )
+            } == 0
+            {
+                let error = io::Error::last_os_error();
+                // The worker may already have queued its final frames and exited.
+                if !matches!(error.raw_os_error(), Some(109 | 232 | 233)) {
+                    return Err(error);
+                }
+            } else if written != RATE_PACKET as u32 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "incomplete rate command",
+                ));
+            }
+            self.sent_hz = Some(hz);
         }
         // Once authenticated, only the pipe signals EOF: the process can exit while
         // there are still records queued in the pipe or in our parser.
@@ -223,6 +253,51 @@ impl Handshake {
     }
 }
 
+/// Single-reader pipe. Consume only complete commands without waiting for the next write.
+pub(crate) fn read_available(
+    input: &impl AsRawHandle,
+    bytes: &mut [u8],
+    width: usize,
+) -> io::Result<usize> {
+    let mut available = 0;
+    // SAFETY: The borrowed pipe stays open and only the byte count is requested.
+    if unsafe {
+        PeekNamedPipe(
+            input.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            &mut available,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let count = (available as usize).min(bytes.len()) / width * width;
+    if count == 0 {
+        return Ok(0);
+    }
+    let mut read = 0;
+    // SAFETY: This is the only reader; count is bounded by both buffer and available data.
+    if unsafe {
+        ReadFile(
+            input.as_raw_handle(),
+            bytes.as_mut_ptr(),
+            count as u32,
+            &mut read,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if read as usize != count {
+        return Err(invalid_packet("truncated control command"));
+    }
+    Ok(count)
+}
+
 pub(crate) struct Writer {
     pipe: OwnedHandle,
     packet: Vec<u8>,
@@ -263,18 +338,46 @@ impl Writer {
         ))
     }
 
-    pub(crate) fn send(&mut self, message: &Message) -> io::Result<()> {
-        self.packet.clear();
-        self.packet.resize(HEADER_SIZE, 0);
-        serde_json::to_writer(CappedPacket(&mut self.packet), message)?;
-        let length = (self.packet.len() - HEADER_SIZE) as u32;
-        self.packet[..HEADER_SIZE].copy_from_slice(&length.to_le_bytes());
-        let mut bytes = self.packet.as_slice();
+    pub(crate) fn serve(mut self, game_pid: u32) -> io::Result<()> {
+        let mut hz = crate::protocol::DEFAULT_SAMPLE_HZ;
+        let pipe = &self.pipe;
+        let packet = &mut self.packet;
+        crate::worker::serve(
+            game_pid,
+            |message| Self::send(pipe, packet, message),
+            || {
+                hz = Self::rate(pipe, hz)?;
+                Ok(hz)
+            },
+        )
+    }
+
+    fn rate(pipe: &OwnedHandle, mut hz: u32) -> io::Result<u32> {
+        let mut bytes = [0; RATE_PACKET * 16];
+        let count = read_available(pipe, &mut bytes, RATE_PACKET)?;
+        for command in bytes[..count].chunks_exact(RATE_PACKET) {
+            hz = u32::from(command[HEADER_SIZE]);
+            if command[..HEADER_SIZE] != 1u32.to_le_bytes()
+                || !(1..=crate::protocol::MAX_HZ).contains(&hz)
+            {
+                return Err(invalid_packet("invalid sampling rate command"));
+            }
+        }
+        Ok(hz)
+    }
+
+    fn send(pipe: &OwnedHandle, packet: &mut Vec<u8>, message: &Message) -> io::Result<()> {
+        packet.clear();
+        packet.resize(HEADER_SIZE, 0);
+        serde_json::to_writer(CappedPacket(packet), message)?;
+        let length = (packet.len() - HEADER_SIZE) as u32;
+        packet[..HEADER_SIZE].copy_from_slice(&length.to_le_bytes());
+        let mut bytes = packet.as_slice();
         while !bytes.is_empty() {
             let mut written = 0;
             if unsafe {
                 WriteFile(
-                    self.pipe.as_raw_handle(),
+                    pipe.as_raw_handle(),
                     bytes.as_ptr(),
                     bytes.len() as u32,
                     &mut written,
@@ -402,10 +505,10 @@ fn create_pipe(token: &str) -> io::Result<OwnedHandle> {
     owned(unsafe {
         CreateNamedPipeW(
             name.as_ptr(),
-            PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
             PIPE_TYPE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1,
-            0,
+            4096,
             MAX_PACKET as u32,
             0,
             &security.attributes(),
@@ -694,12 +797,15 @@ mod tests {
         let signal = open_ready_event(&token)?;
         let pipe = open_pipe(&token)?;
         authenticate_server(&pipe, pid)?;
-        let mut writer = Writer {
-            pipe,
-            packet: Vec::new(),
-        };
-        assert!(session.next()?.is_none());
+        let mut packet = Vec::new();
+        let mut send = |message: &Message| Writer::send(&pipe, &mut packet, message);
+        assert!(session.next(50)?.is_none());
         assert!(wait(&signal, 0)?);
+        assert_eq!(Writer::rate(&pipe, 1)?, 50);
+        assert!(session.next(1)?.is_none());
+        assert!(session.next(100)?.is_none());
+        assert_eq!(Writer::rate(&pipe, 50)?, 100);
+        assert_eq!(Writer::rate(&pipe, 100)?, 100);
         let phases = [
             Phase::Preparing,
             Phase::Starting,
@@ -710,9 +816,9 @@ mod tests {
             Phase::Waiting,
             Phase::Settling,
         ];
-        writer.send(&Message::Waiting)?;
+        send(&Message::Waiting)?;
         for phase in phases {
-            writer.send(&Message::State(phase))?;
+            send(&Message::State(phase))?;
         }
         let frame = crate::record::Frame {
             round_marker: 7,
@@ -723,20 +829,20 @@ mod tests {
             operators: Default::default(),
             board: None,
         };
-        writer.send(&Message::Frame(frame.clone()))?;
-        writer.send(&Message::InvalidFrame)?;
-        writer.send(&Message::Stopped)?;
-        drop(writer);
+        send(&Message::Frame(frame.clone()))?;
+        send(&Message::InvalidFrame)?;
+        send(&Message::Stopped)?;
+        drop(pipe);
 
-        assert!(matches!(session.next()?, Some(Message::Waiting)));
+        assert!(matches!(session.next(100)?, Some(Message::Waiting)));
         for phase in phases {
-            assert!(matches!(session.next()?, Some(Message::State(state)) if state == phase));
+            assert!(matches!(session.next(100)?, Some(Message::State(state)) if state == phase));
         }
-        assert!(matches!(session.next()?, Some(Message::Frame(received)) if received == frame));
-        assert!(matches!(session.next()?, Some(Message::InvalidFrame)));
-        assert!(matches!(session.next()?, Some(Message::Stopped)));
+        assert!(matches!(session.next(100)?, Some(Message::Frame(received)) if received == frame));
+        assert!(matches!(session.next(100)?, Some(Message::InvalidFrame)));
+        assert!(matches!(session.next(100)?, Some(Message::Stopped)));
         assert_eq!(
-            session.next().err().unwrap().kind(),
+            session.next(100).err().unwrap().kind(),
             io::ErrorKind::BrokenPipe
         );
         Ok(())

@@ -8,6 +8,17 @@ pub const MAX_SAMPLE_GAP_SECONDS: f64 = 3.0;
 pub const EVENT_PREFIX: &str = "adc-state ";
 pub const OVERLAY_ENV: &str = "ARKNIGHTS_DAMAGE_OVERLAY_EVENTS";
 
+pub const DEFAULT_SAMPLE_HZ: u32 = 50;
+pub const MAX_HZ: u32 = 100;
+// Overlay → collector stdin: a rate in Hz or a recording/lifetime command.
+pub const RECORD_OFF: u8 = 0x80;
+pub const RECORD_ON: u8 = 0x81;
+pub const STOP: u8 = 0xff;
+
+pub fn interval(hz: u32) -> std::time::Duration {
+    std::time::Duration::from_secs_f64(1.0 / f64::from(hz))
+}
+
 /// World-space position, Unity (x, y, z, w) rotation and vertical field of view in degrees.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CameraPose {

@@ -22,6 +22,9 @@ const positioned = { ...common, dock: Number(dockModes.inside), dockY: -1 };
 
 export const overlayDefaults = {
   keepSeconds: 0,
+  sampleHz: 50,
+  refreshHz: 25,
+  recordCaptures: false,
   widgets: {
     meter: {
       ...positioned,
@@ -87,8 +90,11 @@ export function widgetLayout(widget: OverlayConfig['widgets'][PositionedId]) {
   return { x, y, scale, dock, dockY };
 }
 
-/** Ranges also used by the controls. Retention accepts up to an hour in a file; the GUI offers 10 minutes. */
+const hzRange = { min: 1, max: 100, step: 1 };
+/** Bounds shared by settings normalization and the slider controls. */
 export const ranges = {
+  sampleHz: hzRange,
+  refreshHz: hzRange,
   scale: { min: 0.25, max: 4, step: 0.05 },
   opacity: { min: 0.1, max: 1, step: 0.05 },
   size: { min: 8, max: 72, step: 1 },

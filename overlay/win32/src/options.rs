@@ -14,20 +14,22 @@ pub const USAGE: &str = "Usage: arknights-damage-overlay [--collector <exe>] [--
     it. Under Wine/Proton, outside edit mode they show only while the game is active and first\n\
     appear when the pointer is over it. Totals stay until your next battle or the configured\n\
     timeout. Spectating does not replace them.\n\n\
-    --output-dir: capture directory passed to the collector\n\
+    --output-dir: archive directory used only when recording is enabled\n\
     (default: %LOCALAPPDATA%\\ArknightsDamageCollector\\captures).\n\
     --allow-uac: allows the collector to ask once for UAC if Windows denies its read handle.\n\
     The overlay starts the collector in the background without terminal I/O, so it will not\n\
     ask unless this option is passed. The GUI passes it automatically.\n\
-    --config: a JSON file with the widgets' configuration, the object the GUI saves as\n\
-    `overlay` in its settings; missing fields take their defaults.\n\
+    --config: path to a JSON file containing the GUI's `overlay` object; missing fields use defaults.\n\
+    `sampleHz` sets collector sampling (default 50), `refreshHz` sets widget refresh (default\n\
+    25); both range from 1 to 100 Hz. `recordCaptures` also saves JSONL to disk when true\n\
+    (default false). The live stream works without any capture files.\n\
     --lang: language of the widgets, tray menu and messages (default: the Windows display\n\
     language if it is Simplified Chinese, else English).\n\
     --operators: operator names, a copy of MAA's battle_data.json. Without it, or if it cannot\n\
     be read, operators.json next to this program; without that, operators show their codenames.\n\
-    --live: emit `live <json>` snapshots on standard output for the GUI.\n\n\
+    --live: emit `live <json>` snapshots on stdout for the GUI; closing stdin stops the overlay.\n\n\
     Standard input takes commands, one per line: `lang <en|zh-CN>` switches the language,\n\
-    `config <json>` replaces the configuration, `pause` / `resume` pause or resume live reads,\n\
+    `config <json>` replaces the configuration, `pause` / `resume` freeze or resume the display,\n\
     `show-game` brings the game window forward, and `edit on` or `edit off` switches edit mode,\n\
     in which every enabled widget shows, moves with the mouse and scales with the wheel. The\n\
     GUI uses `update {\"revision\":n,\"config\":{...}}` to preserve omitted placed coordinates.\n\
@@ -98,6 +100,8 @@ pub enum Command {
     Pause,
     Resume,
     ShowGame,
+    /// The launcher's command pipe closed; standalone stdin EOF is not a stop request.
+    Quit,
 }
 
 /// The command a standard input line holds: `None` for lines that are not commands, an error for
