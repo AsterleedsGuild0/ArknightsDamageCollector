@@ -40,6 +40,8 @@ pub(crate) struct Board {
     pub width: u32,
     pub height: u32,
     pub units: Vec<UnitTile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<crate::protocol::CameraPose>,
 }
 
 /// A deployed operator's tile: `col` from the left and `row` from the top of the map, and the
@@ -216,7 +218,24 @@ mod tests {
                     row: 30,
                     height: 0,
                 }],
+                camera: None,
             }),
+        }
+    }
+
+    #[test]
+    fn camera_motion_at_the_same_tick_is_recorded_once_per_change() {
+        let mut history = RoundHistory::default();
+        let mut sample = frame(1, 50.0);
+        for x in [-22.4, -20.0, -22.4] {
+            sample.board.as_mut().unwrap().camera = Some(crate::protocol::CameraPose {
+                position: [x, -19.51, -9.26],
+                rotation: [-0.258_819, 0.0, 0.0, 0.965_925_9],
+                vertical_fov: 40.0,
+            });
+            let observed = history.observe(sample.clone()).unwrap();
+            assert_eq!(observed.frame, sample);
+            assert!(history.observe(sample.clone()).is_none());
         }
     }
 
@@ -308,9 +327,15 @@ mod tests {
         ));
         let mut recorder = Recorder::new(dir.clone())?;
         assert!(!dir.exists());
-        let first = frame(2, 123.75);
+        let mut first = frame(2, 123.75);
+        first.board.as_mut().unwrap().camera = Some(crate::protocol::CameraPose {
+            position: [-22.4, -19.51, -9.26],
+            rotation: [-0.258_819, 0.0, 0.0, 0.965_925_9],
+            vertical_fov: 40.0,
+        });
         let mut last = first.clone();
         last.ended = true;
+        last.board = None;
         let mut history = RoundHistory::default();
         recorder.append(8, 3, history.observe(first.clone()).unwrap())?;
         let mut ended_without_counters = last.clone();
@@ -325,7 +350,12 @@ mod tests {
             assert_eq!(value["sequence"], sequence);
             assert_eq!(value["estimated"], false);
             assert_eq!(value["operators"]["char_test"]["healing"], 17.25);
-            assert_eq!(value["board"]["units"][0]["row"], 30);
+            if carried {
+                assert!(value.get("board").is_none());
+            } else {
+                assert_eq!(value["board"]["units"][0]["row"], 30);
+                assert_eq!(value["board"]["camera"]["vertical_fov"], 40.0);
+            }
             assert_eq!(value["stream_id"], 8);
             assert_eq!(value["capture_id"], recorder.id);
             assert_eq!(value["counters_carried_forward"], carried);

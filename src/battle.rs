@@ -1,6 +1,6 @@
 mod garrison;
 
-use crate::protocol::{MAX_SAMPLE_GAP_SECONDS, Phase};
+use crate::protocol::{CameraPose, MAX_SAMPLE_GAP_SECONDS, Phase};
 use garrison::{Engagement, Local, View};
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::io::{self, ErrorKind};
@@ -56,6 +56,10 @@ const HEIGHT_TYPE: u64 = 24;
 const MAX_UNITS: u64 = 1024;
 const MAX_MAP_SIDE: u64 = 128;
 const MAX_LEVEL: usize = 160;
+/// `CameraController` TypeInfo, active Unity camera and cached render pose.
+const CAMERA_RVA: u64 = 0x8cffe50;
+const ACTIVE_CAMERA: u64 = 0x18;
+const CAMERA_POSE: u64 = 0xd8;
 
 pub(crate) trait Memory {
     fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()>;
@@ -325,7 +329,12 @@ impl Decoder {
             && !operators.is_empty()
         {
             // An unavailable board can coincide with a view switch.
-            let board = reader.board(&battle, local).ok().flatten();
+            let mut board = reader.board(&battle, local).ok().flatten();
+            if let Some(board) = &mut board
+                && !board.units.is_empty()
+            {
+                board.camera = reader.camera(image).ok();
+            }
             match recheck() {
                 Ok(true) => board,
                 Ok(false) => None,
@@ -643,7 +652,46 @@ impl<M: Memory> Reader<'_, M> {
             width: cols as u32,
             height: rows as u32,
             units,
+            camera: None,
         }))
+    }
+
+    fn camera(&self, image: Image) -> io::Result<CameraPose> {
+        require(image.size >= CAMERA_RVA + 8, "camera root outside module")?;
+        let class = self.ptr(image.base, CAMERA_RVA)?;
+        self.class(class, "CameraController", "Torappu.Battle")?;
+        let parent = self.ptr(class, CLASS_PARENT)?;
+        self.class(parent, "SingletonMonoBehaviour`1", "Torappu")?;
+        let statics = self.ptr(parent, STATIC_FIELDS)?;
+        require(pointer(statics), "invalid camera singleton storage")?;
+        let controller = self.ptr(statics, 0)?;
+        require(
+            pointer(controller) && self.ptr(controller, 0)? == class,
+            "camera controller differs from root",
+        )?;
+        let camera = self.ptr(controller, ACTIVE_CAMERA)?;
+        self.object(camera, "Camera", "UnityEngine")?;
+        let native = self.ptr(camera, NATIVE)?;
+        require(pointer(native), "invalid native camera")?;
+        let bytes = self.bytes::<32>(controller, CAMERA_POSE)?;
+        require(
+            self.bytes::<32>(controller, CAMERA_POSE)? == bytes
+                && self.ptr(camera, NATIVE)? == native
+                && self.ptr(controller, ACTIVE_CAMERA)? == camera
+                && self.ptr(statics, 0)? == controller
+                && self.ptr(parent, STATIC_FIELDS)? == statics
+                && self.ptr(class, CLASS_PARENT)? == parent
+                && self.ptr(image.base, CAMERA_RVA)? == class,
+            "camera changed while reading",
+        )?;
+        let at = |slot| f32::from_bits(word32(&bytes[slot * 4..]));
+        let pose = CameraPose {
+            position: std::array::from_fn(at),
+            rotation: std::array::from_fn(|slot| at(3 + slot)),
+            vertical_fov: at(7),
+        };
+        require(pose.valid(), "invalid camera pose")?;
+        Ok(pose)
     }
 
     fn operator_key(&self, object: u64) -> io::Result<Option<String>> {
@@ -822,7 +870,7 @@ mod tests {
 
     const IMAGE: Image = Image {
         base: 0x4000_0000,
-        size: ROOT_RVA + 8,
+        size: CAMERA_RVA + 8,
     };
     const ROOT: u64 = IMAGE.base + ROOT_RVA;
     const CTRL: u64 = 0x14_000;
@@ -1087,6 +1135,39 @@ mod tests {
             self.u32(OTHER + UNIT_SIDE, 1);
             self.u64(OTHER + UNIT_ID, 0x1a_000);
             self.u64(OTHER + ROOT_TILE, 0x66_000);
+        }
+
+        fn camera(&mut self, controller: u64) {
+            self.class(0xc0_000, "CameraController", "Torappu.Battle");
+            self.class(0xc1_000, "SingletonMonoBehaviour`1", "Torappu");
+            self.class(0xc4_000, "Camera", "UnityEngine");
+            for (at, value) in [
+                (IMAGE.base + CAMERA_RVA, 0xc0_000),
+                (0xc0_000 + CLASS_PARENT, 0xc1_000),
+                (0xc1_000 + STATIC_FIELDS, 0xc2_000),
+                (0xc2_000, controller),
+                (controller, 0xc0_000),
+                (controller + ACTIVE_CAMERA, 0xc5_000),
+                (0xc5_000, 0xc4_000),
+                (0xc5_000 + NATIVE, 0xc6_000),
+            ] {
+                self.u64(at, value);
+            }
+            for (i, v) in [
+                -22.4_f32,
+                -19.51,
+                -9.26,
+                -0.258_819,
+                0.0,
+                0.0,
+                0.965_925_9,
+                40.0,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                self.u32(controller + CAMERA_POSE + i as u64 * 4, v.to_bits());
+            }
         }
 
         fn put(&mut self, address: u64, bytes: &[u8]) {
@@ -1832,6 +1913,7 @@ mod tests {
                     row: 1,
                     height: 1,
                 }],
+                camera: None,
             })
         );
         // A unit past the live count has left the field, though it still names its tile.
@@ -1847,6 +1929,38 @@ mod tests {
         let sample = live(&mut decoder, &scene);
         assert!(sample.board.is_none());
         assert_eq!(sample.operators.len(), 1);
+    }
+
+    #[test]
+    fn camera_races_and_invalid_poses_preserve_verified_tiles_and_counters() {
+        const VIEW: u64 = 0xc3_000;
+        struct MovingCamera<'a>(&'a Scene, Cell<bool>);
+        impl Memory for MovingCamera<'_> {
+            fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
+                self.0.read(address, bytes)?;
+                if address == VIEW + CAMERA_POSE && self.1.replace(true) {
+                    bytes[0] ^= 1;
+                }
+                Ok(())
+            }
+        }
+        let mut scene = Scene::new();
+        let mut decoder = Decoder::default();
+        let without = live(&mut decoder, &scene);
+        scene.camera(VIEW);
+        let mut still = live(&mut decoder, &scene);
+        let pose = still.board.as_mut().unwrap().camera.take().unwrap();
+        assert_eq!(pose.position, [-22.4, -19.51, -9.26]);
+        assert_eq!(pose.vertical_fov, 40.0);
+        assert_eq!(still, without);
+        let moving = MovingCamera(&scene, Cell::new(false));
+        assert_eq!(live(&mut decoder, &moving), without);
+        for (slot, invalid) in [(0, f32::NAN), (6, 0.0), (7, 180.0)] {
+            let mut bad = Scene::new();
+            bad.camera(VIEW);
+            bad.u32(VIEW + CAMERA_POSE + slot * 4, invalid.to_bits());
+            assert_eq!(live(&mut decoder, &bad), without);
+        }
     }
 
     struct Moving<'a, M> {
@@ -2116,7 +2230,7 @@ mod tests {
         }
         let mut decoder = Decoder::default();
         let short = Image {
-            size: IMAGE.size - 1,
+            size: ROOT_RVA + 7,
             ..IMAGE
         };
         assert!(

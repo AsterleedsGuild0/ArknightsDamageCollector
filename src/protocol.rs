@@ -2,11 +2,28 @@
 //! share a sequence number. A subsequent interruption can occur within the same poll.
 use serde::{Deserialize, Serialize};
 
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 /// Game time, not wall time: tolerate accelerated play but not long unobserved intervals.
 pub const MAX_SAMPLE_GAP_SECONDS: f64 = 3.0;
 pub const EVENT_PREFIX: &str = "adc-state ";
 pub const OVERLAY_ENV: &str = "ARKNIGHTS_DAMAGE_OVERLAY_EVENTS";
+
+/// World-space position, Unity (x, y, z, w) rotation and vertical field of view in degrees.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CameraPose {
+    pub position: [f32; 3],
+    pub rotation: [f32; 4],
+    pub vertical_fov: f32,
+}
+
+impl CameraPose {
+    pub fn valid(&self) -> bool {
+        let norm: f32 = self.rotation.iter().map(|v| v * v).sum();
+        self.position.iter().all(|v| v.is_finite())
+            && (0.99..=1.01).contains(&norm)
+            && (1.0..179.0).contains(&self.vertical_fov)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Phase {

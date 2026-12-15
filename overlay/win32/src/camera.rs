@@ -1,17 +1,12 @@
 //! Where an operator stands on screen during a garrison protocol battle.
 //!
-//! The camera model is Arknights-Tile-Pos's (MIT, https://github.com/yuanyan3060/Arknights-Tile-Pos):
-//! a perspective camera with a 40° vertical field of view, tilted 30° from looking straight
-//! down, over a map whose tiles are one unit apart, centered on the origin, high ground 0.4
-//! units up. The level data names the camera's shop and hand positions but not the battle
-//! ones, so `VIEWS` were fitted to operators' health bars in screenshots of season 3 battles
-//! (`act3autochess`), whose maps all share one size and one set of camera positions. They are
-//! where the health bars are, just below each operator.
+//! Tile spacing and elevation follow Arknights-Tile-Pos (MIT,
+//! https://github.com/yuanyan3060/Arknights-Tile-Pos). The screenshot fits are used
+//! only when this placement has no sampled camera.
 use crate::capture::{Placement, UnitTile};
+use crate::protocol::CameraPose;
 use std::ops::RangeInclusive;
 
-const HALF_FIELD_OF_VIEW: f64 = 20.0;
-const TILT: f64 = 30.0;
 const HIGH_GROUND: f64 = -0.4;
 const LEVELS: &str = "activities/act3autochess/";
 const MAP: (u32, u32) = (55, 36);
@@ -19,7 +14,7 @@ const MAP: (u32, u32) = (55, 36);
 struct View {
     rows: RangeInclusive<u32>,
     cols: RangeInclusive<u32>,
-    position: [f64; 3],
+    position: [f32; 3],
 }
 
 // A seat can put the same formation in a different part of the map. Shared arenas
@@ -47,14 +42,13 @@ const VIEWS: [View; 4] = [
     },
 ];
 
-/// The battle camera over a client area, if `placement` is a map it was fitted to, its
-/// operators all stand in one fitted view, and the area is at least as wide as
-/// 16:9: narrower windows move the camera, by an amount nobody has measured for battles.
+/// Projects the centered, unit-spaced tile model through the sampled Unity camera.
 pub struct Camera {
     width: f64,
     height: f64,
-    map: (f64, f64),
     position: [f64; 3],
+    axes: [[f64; 3]; 3],
+    focal_pixels: f64,
 }
 
 /// A tile's center on screen, relative to the client area, and the width of a tile there.
@@ -63,6 +57,21 @@ pub struct Spot {
     pub x: f64,
     pub y: f64,
     pub tile: f64,
+}
+
+fn calibrated(placement: &Placement) -> Option<CameraPose> {
+    let view = VIEWS.iter().find(|view| {
+        placement
+            .units
+            .iter()
+            .all(|unit| view.rows.contains(&unit.row) && view.cols.contains(&unit.col))
+    })?;
+    Some(CameraPose {
+        position: view.position,
+        // A -30 degree rotation about the horizontal axis.
+        rotation: [-0.258_819, 0.0, 0.0, 0.965_925_9],
+        vertical_fov: 40.0,
+    })
 }
 
 impl Camera {
@@ -78,48 +87,69 @@ impl Camera {
         {
             return None;
         }
-        let view = VIEWS.iter().find(|view| {
-            placement
-                .units
-                .iter()
-                .all(|unit| view.rows.contains(&unit.row) && view.cols.contains(&unit.col))
-        })?;
+        let pose = placement.camera.or_else(|| calibrated(placement))?;
+        if !pose.valid() {
+            return None;
+        }
+        let [x, y, z, w] = pose.rotation.map(f64::from);
+        let s = 2.0 / (x * x + y * y + z * z + w * w);
+        let height = f64::from(height);
         Some(Self {
             width: f64::from(width),
-            height: f64::from(height),
-            map: (f64::from(placement.width), f64::from(placement.height)),
-            position: view.position,
+            height,
+            position: pose.position.map(f64::from),
+            // Rotate Unity's local right, up and forward basis into world space.
+            axes: [
+                [
+                    1.0 - s * (y * y + z * z),
+                    s * (x * y + w * z),
+                    s * (x * z - w * y),
+                ],
+                [
+                    s * (x * y - w * z),
+                    1.0 - s * (x * x + z * z),
+                    s * (y * z + w * x),
+                ],
+                [
+                    s * (x * z + w * y),
+                    s * (y * z - w * x),
+                    1.0 - s * (x * x + y * y),
+                ],
+            ],
+            focal_pixels: height / (2.0 * (f64::from(pose.vertical_fov) / 2.0).to_radians().tan()),
         })
     }
 
-    pub fn spot(&self, unit: &UnitTile) -> Spot {
-        let x = f64::from(unit.col) - (self.map.0 - 1.0) / 2.0;
-        let y = (self.map.1 - 1.0) / 2.0 - f64::from(unit.row);
+    pub fn spot(&self, unit: &UnitTile) -> Option<Spot> {
+        let x = f64::from(unit.col) - f64::from(MAP.0 - 1) / 2.0;
+        let y = f64::from(MAP.1 - 1) / 2.0 - f64::from(unit.row);
         let z = f64::from(unit.height) * HIGH_GROUND;
-        let (left, _) = self.project(x - 0.5, y, z);
-        let (right, _) = self.project(x + 0.5, y, z);
-        let (center, middle) = self.project(x, y, z);
-        Spot {
+        let (center, middle) = self.project(x, y, z)?;
+        if !(0.0..self.width).contains(&center) || !(0.0..self.height).contains(&middle) {
+            return None;
+        }
+        let (left, top) = self.project(x - 0.5, y, z)?;
+        let (right, bottom) = self.project(x + 0.5, y, z)?;
+        Some(Spot {
             x: center,
             y: middle,
-            tile: right - left,
-        }
+            tile: (right - left).hypot(bottom - top),
+        })
     }
 
-    /// Screen pixels of a world point.
-    fn project(&self, x: f64, y: f64, z: f64) -> (f64, f64) {
+    fn project(&self, x: f64, y: f64, z: f64) -> Option<(f64, f64)> {
         let [at_x, at_y, at_z] = self.position;
         let (dx, dy, dz) = (x - at_x, y - at_y, z - at_z);
-        let (sin, cos) = TILT.to_radians().sin_cos();
-        let (view_x, view_y, view_z) = (dx, cos * dy - sin * dz, -sin * dy - cos * dz);
-        let focal = 1.0 / HALF_FIELD_OF_VIEW.to_radians().tan();
-        let depth = -view_z;
-        let ndc_x = focal * self.height / self.width * view_x / depth;
-        let ndc_y = focal * view_y / depth;
-        (
-            (1.0 + ndc_x) / 2.0 * self.width,
-            (1.0 - ndc_y) / 2.0 * self.height,
-        )
+        let dot = |[a, b, c]: [f64; 3]| a * dx + b * dy + c * dz;
+        let [right, up, forward] = self.axes;
+        let depth = dot(forward);
+        (depth > 0.0).then(|| {
+            let scale = self.focal_pixels / depth;
+            (
+                self.width / 2.0 + scale * dot(right),
+                self.height / 2.0 - scale * dot(up),
+            )
+        })
     }
 }
 
@@ -142,6 +172,7 @@ mod tests {
             width,
             height,
             units: vec![unit(row, 5)],
+            camera: None,
         }
     }
 
@@ -161,7 +192,7 @@ mod tests {
             (31, 4, 2398.5, 1032.0),
             (31, 7, 3205.5, 1032.0),
         ] {
-            let spot = camera.spot(&unit(row, col));
+            let spot = camera.spot(&unit(row, col)).unwrap();
             assert!((spot.x - x).abs() < 4.0, "{row},{col}: x {}", spot.x);
             assert!((spot.y - y).abs() < 5.0, "{row},{col}: y {}", spot.y);
             assert!((240.0..280.0).contains(&spot.tile), "tile {}", spot.tile);
@@ -169,7 +200,8 @@ mod tests {
         // The same view at another size scales with it.
         let small = Camera::battle(&season, 2560, 1080)
             .unwrap()
-            .spot(&unit(31, 4));
+            .spot(&unit(31, 4))
+            .unwrap();
         assert!((small.x - 1199.25).abs() < 2.0 && (small.y - 516.0).abs() < 3.0);
     }
 
@@ -189,10 +221,12 @@ mod tests {
             (17, 7, 0, 1189.0, 790.0),
             (17, 2, 1, 475.0, 763.0),
         ] {
-            let spot = camera.spot(&UnitTile {
-                height,
-                ..unit(row, col)
-            });
+            let spot = camera
+                .spot(&UnitTile {
+                    height,
+                    ..unit(row, col)
+                })
+                .unwrap();
             assert!((spot.x - x).abs() < 4.0, "{row},{col}: x {}", spot.x);
             assert!((spot.y - y).abs() < 4.0, "{row},{col}: y {}", spot.y);
         }
@@ -225,7 +259,7 @@ mod tests {
                 .into();
             let camera = Camera::battle(&board, 5110, 2150).unwrap();
             for (unit, (_, _, _, x, y)) in board.units.iter().zip(bars) {
-                let spot = camera.spot(unit);
+                let spot = camera.spot(unit).unwrap();
                 assert!((spot.x - x).abs() < 4.0 && (spot.y - y).abs() < 4.0);
             }
         }
@@ -239,6 +273,66 @@ mod tests {
         assert!(Camera::battle(&board, 5110, 2150).is_none());
         board.units[1] = unit(25, 29);
         assert!(Camera::battle(&board, 5110, 2150).is_none());
+    }
+
+    fn sampled(position: [f32; 3]) -> CameraPose {
+        CameraPose {
+            position,
+            rotation: [-0.258_819, 0.0, 0.0, 0.965_925_9],
+            vertical_fov: 40.0,
+        }
+    }
+
+    #[test]
+    fn follows_details_and_return_instead_of_using_the_fixed_view() {
+        let mut board = placement(
+            "Activities/ACT3AUTOCHESS/level_act3autochess_m01",
+            55,
+            36,
+            30,
+        );
+        let tile = unit(30, 4);
+        // Direct client samples and expected centers from the corresponding frustum planes.
+        for (position, x, y) in [
+            ([-22.4, -19.51, -9.26], 1222.75, 354.51),
+            ([-20.000_002, -20.31, -9.26], 926.73, 274.53),
+            ([-22.399_992, -19.510_002, -9.26], 1222.75, 354.51),
+        ] {
+            board.camera = Some(sampled(position));
+            let spot = Camera::battle(&board, 2600, 1080)
+                .unwrap()
+                .spot(&tile)
+                .unwrap();
+            assert!(
+                (spot.x - x).abs() < 0.1 && (spot.y - y).abs() < 0.1,
+                "{spot:?}"
+            );
+        }
+        board.camera.as_mut().unwrap().rotation = [0.0; 4];
+        assert!(Camera::battle(&board, 2600, 1080).is_none());
+    }
+
+    #[test]
+    fn clips_tiles_as_the_arena_switches_between_sides_and_panorama() {
+        let mut board = placement(
+            "Activities/ACT3AUTOCHESS/level_act3autochess_m06",
+            55,
+            36,
+            22,
+        );
+        board.units = vec![unit(22, 22), unit(22, 33)];
+        assert!(Camera::battle(&board, 1920, 1080).is_none());
+        for (position, visible) in [
+            ([-5.4, -11.51, -8.76], [true, false]),
+            ([0.0, -12.81, -11.76], [true, true]),
+            ([5.6, -11.51, -8.76], [false, true]),
+        ] {
+            board.camera = Some(sampled(position));
+            let camera = Camera::battle(&board, 1920, 1080).unwrap();
+            for (unit, visible) in board.units.iter().zip(visible) {
+                assert_eq!(camera.spot(unit).is_some(), visible);
+            }
+        }
     }
 
     #[test]

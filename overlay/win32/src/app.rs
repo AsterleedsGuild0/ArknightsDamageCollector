@@ -649,8 +649,7 @@ impl App {
         {
             fail(&text::cannot_draw_widget(error));
         }
-        // Labels follow the operators; their place is only known for maps the battle camera
-        // was fitted to.
+        // Use the camera from the same sample as the tiles, never a previous view.
         let heads = &self.config.widgets.heads;
         let lift = f64::from(heads.offset_y * base * heads.scale);
         let camera = board.placement().and_then(|placement| {
@@ -670,7 +669,10 @@ impl App {
             if !(window.is_shown() || may_map) {
                 continue;
             }
-            let spot = camera.spot(unit);
+            let Some(spot) = camera.spot(unit) else {
+                window.hide();
+                continue;
+            };
             let bottom = spot.y - spot.tile * HEAD_HEIGHT - lift;
             let at = (
                 client.left + (spot.x - f64::from(width) / 2.0).round() as i32,

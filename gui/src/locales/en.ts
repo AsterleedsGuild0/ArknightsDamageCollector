@@ -254,7 +254,7 @@ const en = {
     headsHintMac:
       'On macOS, the 2.8.01 reader cannot verify which deployed operators are yours. Overhead labels are unavailable on all maps. Damage and healing statistics still work.',
     headsHint:
-      "Labels show during battles on garrison protocol season 3 maps, in a game window at least as wide as 16:9. They are misplaced while an operator's details are open or the arena is not in panorama view.",
+      'Labels follow the battle camera on season 3 garrison protocol maps in windows at least as wide as 16:9. If the camera is unavailable, labels use a fixed view where possible and may be misplaced.',
   },
   operators: {
     checkNames: 'Some name tables could not be read. Check operator settings.',

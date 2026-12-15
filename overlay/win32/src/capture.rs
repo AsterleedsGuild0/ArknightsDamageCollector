@@ -39,6 +39,9 @@ pub struct Placement {
     pub width: u32,
     pub height: u32,
     pub units: Vec<UnitTile>,
+    // Only the native overlay projects labels; keep the GUI's live payload unchanged.
+    #[serde(skip_serializing)]
+    pub camera: Option<crate::protocol::CameraPose>,
 }
 
 /// An operator's tile: `col` from the left and `row` from the top, and its height type.
@@ -1193,7 +1196,7 @@ pub mod fixture {
         }
     }
 
-    /// A v3 wire row including the true cumulative counters and a visibly different tile at
+    /// A wire row including the true cumulative counters and a visibly different tile at
     /// each poll. Even a malformed board on an ended row must not put a label back onscreen.
     pub fn frame(event: Event, seconds: f64, damage: f64) -> serde_json::Value {
         serde_json::json!({
@@ -1309,7 +1312,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_other_schemas_and_missing_v3_provenance() {
+    fn rejects_other_schemas_and_missing_provenance() {
         let mut board = Board::new(None);
         let mut value = frame(live(1, 1), 1.0, 100.0);
         value["schema_version"] = (SCHEMA_VERSION - 1).into();
@@ -1329,7 +1332,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_v3_counters_never_split_the_total_from_the_rows() {
+    fn invalid_counters_never_split_the_total_from_the_rows() {
         let now = Instant::now();
         let mut board = Board::new(None);
         observe(&mut board, live(1, 1), 1.0, 100.0, now);
@@ -1352,6 +1355,32 @@ mod tests {
         observe(&mut board, live(3, 1), 3.0, 300.0, now);
         assert_eq!(snapshot(&board).total, Some(300.0));
         assert_eq!(board.recent_dps(), None);
+    }
+
+    #[test]
+    fn camera_updates_replace_the_same_tick_and_do_not_survive_a_missing_pose() {
+        let mut board = Board::new(None);
+        let now = Instant::now();
+        observe(&mut board, live(1, 1), 1.0, 100.0, now);
+        for (i, x) in [Some(-22.4), Some(-20.0), Some(-22.4), None]
+            .into_iter()
+            .enumerate()
+        {
+            let mut value = frame(live(2 + i as u64, 1), 2.0, 150.0);
+            value["board"]["units"][0]["col"] = 4.into();
+            if let Some(x) = x {
+                value["board"]["camera"] = serde_json::json!({
+                    "position": [x, -19.51, -9.26],
+                    "rotation": [-0.258819, 0, 0, 0.9659259],
+                    "vertical_fov": 40
+                });
+            }
+            board.observe(serde_json::from_value(value).unwrap(), now);
+            let placement = board.placement().unwrap();
+            assert_eq!(placement.camera.map(|p| p.position[0]), x);
+            assert_eq!(board.samples.len(), 2);
+            assert_eq!(board.rows()[0].dps, Some(50.0));
+        }
     }
 
     #[test]
