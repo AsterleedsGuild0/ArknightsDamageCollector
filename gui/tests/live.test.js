@@ -1356,6 +1356,24 @@ async function liveReplay() {
   return { live, tick };
 }
 
+test('50 Hz samples preserve a minute of live and archived trends and sub-bucket peaks', async () => {
+  const { live, tick } = await liveReplay();
+  for (let i = 0; i <= 3050; i++) {
+    tick(1, i / 50, i * 2, i === 1501 ? 900 : 100);
+  }
+  const checkMinute = (record) => {
+    expect(record.trend.map((p) => p.seconds)).toEqual(
+      Array.from({ length: 121 }, (_, i) => 1 + i / 2),
+    );
+    expect(record.trend.at(-1).operators.a).toEqual({ dps: 100, hps: 25 });
+    expect([record.peakDps, record.peakHps]).toEqual([900, 225]);
+    expect(record.operatorPeaks.a).toEqual({ dps: 900, hps: 225 });
+  };
+  checkMinute(live);
+  tick(2, 0, 0, null);
+  checkMinute(live.history[0]);
+});
+
 test('a measured end only supersedes changed counters, including after visible expiry', async () => {
   for (const mode of ['direct', 'expired', 'reactivated']) {
     for (const archiveOnly of [true, false]) {

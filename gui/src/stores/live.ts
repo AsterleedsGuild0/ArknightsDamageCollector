@@ -364,11 +364,14 @@ export const useLiveStore = defineStore('live', () => {
     for (const row of next.rows) {
       operators[row.id] = { dps: row.recentDps, hps: row.recentHps };
     }
-    const updated = [
-      ...current.filter((point) => point.seconds >= seconds - 60 && point.seconds < seconds),
-      { seconds, recentDps: next.recentDps, recentHps: next.recentHps, operators },
-    ];
-    trend.value = updated.length > 130 ? updated.slice(updated.length - 130) : updated;
+    // Keep the latest point in each half-second of game time. Peaks above
+    // still use every tick, even those replaced before a bucket closes.
+    const bucketEnd = Math.ceil(seconds * 2) / 2;
+    let first = 0;
+    while (first < current.length && current[first].seconds < seconds - 60) first++;
+    const updated = current.slice(first, last && last.seconds > bucketEnd - 0.5 ? -1 : undefined);
+    updated.push({ seconds, recentDps: next.recentDps, recentHps: next.recentHps, operators });
+    trend.value = updated;
   }
 
   function saveRound(value: LiveSnapshot) {
