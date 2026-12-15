@@ -45,6 +45,10 @@ jobs:
         shell: pwsh
         run: pwsh -NoProfile -File scripts/dist-windows.ps1 -OutputDirectory dist
 
+      - name: Test release publication offline
+        if: runner.os == 'Linux'
+        run: bash scripts/test-publish-release.sh
+
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -101,6 +105,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/publish-release.sh
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: ArknightsDamageCollector-*
@@ -112,19 +121,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           KIND: ${{ needs.version.outputs.kind }}
-        run: |
-          prefix="ArknightsDamageCollector-${GITHUB_SHA:0:12}"
-          assets=("$prefix-windows-x64.zip" "$prefix-linux-x64-proton.tar.gz")
-          sha256sum "${assets[@]}" > SHA256SUMS.txt
-          flags=(--verify-tag --generate-notes)
-          if [[ $KIND == prerelease ]]; then
-            flags+=(--prerelease --latest=false)
-          fi
-          # --verify-tag only checks existence. Resolve annotated and lightweight tags to commits.
-          ref=$(jq -rn --arg ref "$GITHUB_REF" '$ref | @uri')
-          commit=$(gh api "repos/$GH_REPO/commits/$ref" --jq .sha)
-          if [[ $commit != "$GITHUB_SHA" ]]; then
-            echo "::error::Tag moved from $GITHUB_SHA to $commit; refusing to publish stale packages."
-            exit 1
-          fi
-          gh release create "${flags[@]}" -- "$GITHUB_REF_NAME" "${assets[@]}" SHA256SUMS.txt
+        run: bash scripts/publish-release.sh
