@@ -13,17 +13,42 @@ use std::ops::RangeInclusive;
 const HALF_FIELD_OF_VIEW: f64 = 20.0;
 const TILT: f64 = 30.0;
 const HIGH_GROUND: f64 = -0.4;
-/// The camera by the map rows this player's operators stand in: their own board, and the
-/// arena they share with an opponent, seen in its panorama view.
-const VIEWS: [(RangeInclusive<u32>, [f64; 3]); 2] = [
-    (28..=35, [-22.400, -19.175, -9.489]),
-    (13..=20, [-16.974, -5.555, -12.178]),
-];
 const LEVELS: &str = "activities/act3autochess/";
 const MAP: (u32, u32) = (55, 36);
 
+struct View {
+    rows: RangeInclusive<u32>,
+    cols: RangeInclusive<u32>,
+    position: [f64; 3],
+}
+
+// A seat can put the same formation in a different part of the map. Shared arenas
+// use the panorama camera, which sees both halves regardless of the player's side.
+const VIEWS: [View; 4] = [
+    View {
+        rows: 28..=35,
+        cols: 0..=MAP.0 - 1,
+        position: [-22.400, -19.175, -9.489],
+    },
+    View {
+        rows: 13..=20,
+        cols: 0..=MAP.0 - 1,
+        position: [-16.974, -5.555, -12.178],
+    },
+    View {
+        rows: 1..=4,
+        cols: 38..=44,
+        position: [12.603, 9.705, -9.544],
+    },
+    View {
+        rows: 23..=26,
+        cols: 19..=35,
+        position: [0.007, -12.532, -12.096],
+    },
+];
+
 /// The battle camera over a client area, if `placement` is a map it was fitted to, its
-/// operators all stand in rows one fitted view shows, and the area is at least as wide as
+/// operators all stand in one fitted view, and the area is at least as wide as
 /// 16:9: narrower windows move the camera, by an amount nobody has measured for battles.
 pub struct Camera {
     width: f64,
@@ -42,20 +67,28 @@ pub struct Spot {
 
 impl Camera {
     pub fn battle(placement: &Placement, width: i32, height: i32) -> Option<Self> {
-        let fitted = placement.level.to_ascii_lowercase().starts_with(LEVELS)
-            && (placement.width, placement.height) == MAP
-            && height > 0
-            && i64::from(width) * 9 >= i64::from(height) * 16;
-        let (_, position) = VIEWS.iter().find(|(rows, _)| {
-            fitted
-                && !placement.units.is_empty()
-                && placement.units.iter().all(|unit| rows.contains(&unit.row))
+        if placement.units.is_empty()
+            || (placement.width, placement.height) != MAP
+            || height <= 0
+            || i64::from(width) * 9 < i64::from(height) * 16
+            || !placement
+                .level
+                .get(..LEVELS.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(LEVELS))
+        {
+            return None;
+        }
+        let view = VIEWS.iter().find(|view| {
+            placement
+                .units
+                .iter()
+                .all(|unit| view.rows.contains(&unit.row) && view.cols.contains(&unit.col))
         })?;
         Some(Self {
             width: f64::from(width),
             height: f64::from(height),
             map: (f64::from(placement.width), f64::from(placement.height)),
-            position: *position,
+            position: view.position,
         })
     }
 
@@ -163,6 +196,49 @@ mod tests {
             assert!((spot.x - x).abs() < 4.0, "{row},{col}: x {}", spot.x);
             assert!((spot.y - y).abs() < 4.0, "{row},{col}: y {}", spot.y);
         }
+    }
+
+    #[test]
+    fn matches_the_other_home_board_and_shared_panorama() {
+        let level = "Activities/ACT3AUTOCHESS/level_act3autochess_m06";
+        // Full-resolution health bars from two battles at 5110 × 2150.
+        for bars in [
+            [
+                (41, 2, 0, 2924.0, 1011.0),
+                (40, 3, 0, 2665.0, 1247.0),
+                (39, 4, 0, 2379.0, 1506.5),
+                (43, 4, 0, 3542.5, 1506.5),
+            ],
+            [
+                (29, 25, 1, 3020.5, 1421.0),
+                (30, 25, 0, 3235.5, 1460.0),
+                (29, 26, 0, 3026.5, 1679.0),
+                (33, 26, 0, 3972.0, 1679.5),
+            ],
+        ] {
+            let mut board = placement(level, 55, 36, 0);
+            board.units = bars
+                .map(|(col, row, height, _, _)| UnitTile {
+                    height,
+                    ..unit(row, col)
+                })
+                .into();
+            let camera = Camera::battle(&board, 5110, 2150).unwrap();
+            for (unit, (_, _, _, x, y)) in board.units.iter().zip(bars) {
+                let spot = camera.spot(unit);
+                assert!((spot.x - x).abs() < 4.0 && (spot.y - y).abs() < 4.0);
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_tiles_outside_the_calibrated_board_even_in_the_same_rows() {
+        let level = "Activities/ACT3AUTOCHESS/level_act3autochess_m06";
+        let mut board = placement(level, 55, 36, 4);
+        board.units = vec![unit(4, 39), unit(3, 5)];
+        assert!(Camera::battle(&board, 5110, 2150).is_none());
+        board.units[1] = unit(25, 29);
+        assert!(Camera::battle(&board, 5110, 2150).is_none());
     }
 
     #[test]
