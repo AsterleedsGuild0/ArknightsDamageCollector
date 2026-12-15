@@ -9,6 +9,7 @@ import {
 import { computed, ref, shallowRef } from 'vue';
 import { useI18n } from 'vue-i18n';
 import OverlaySettings from '../components/OverlaySettings.vue';
+import SettingsIssue from '../components/SettingsIssue.vue';
 import { errorText } from '../i18n';
 import { useOperatorsStore } from '../stores/operators';
 import { useOverlayStore } from '../stores/overlay';
@@ -20,13 +21,11 @@ const settings = useSettingsStore();
 const operators = useOperatorsStore();
 const overlay = useOverlayStore();
 const live = useLiveStore();
-const tab = ref<'overlay' | 'capture' | 'operators'>('overlay');
-const saved = ref(false);
+const tab = defineModel<'overlay' | 'capture' | 'operators'>('tab', { required: true });
 const restored = ref(false);
 const undo = shallowRef<() => Promise<boolean>>();
 
 async function restoreDefaults() {
-  saved.value = false;
   undo.value = await settings.restoreOverlayDefaults();
   restored.value = !!undo.value;
 }
@@ -72,13 +71,13 @@ const outcomeText = computed(() => {
 
 async function save() {
   restored.value = false;
-  saved.value = await settings.save();
+  await settings.save();
 }
 </script>
 
 <template>
-  <v-card>
-    <v-tabs v-model="tab">
+  <section class="surface-card settings-panel">
+    <v-tabs v-model="tab" density="compact" color="primary" class="bg-surface-container-low">
       <v-tab value="overlay" :prepend-icon="mdiChartBoxOutline">{{
         t('settings.overlayTab')
       }}</v-tab>
@@ -89,13 +88,13 @@ async function save() {
     </v-tabs>
     <v-divider />
 
-    <v-card-text v-if="settings.draft">
+    <div v-if="settings.draft">
       <v-tabs-window v-model="tab">
         <v-tabs-window-item value="overlay" :inert="settings.saving">
           <OverlaySettings />
         </v-tabs-window-item>
 
-        <v-tabs-window-item value="capture">
+        <v-tabs-window-item value="capture" class="pa-4">
           <p class="mb-4">
             {{ t(live.isMacos ? 'live.unverifiedHint' : 'settings.estimateHint') }}
           </p>
@@ -108,7 +107,7 @@ async function save() {
           />
         </v-tabs-window-item>
 
-        <v-tabs-window-item value="operators">
+        <v-tabs-window-item value="operators" class="pa-4">
           <p class="mb-4">{{ tableText }}</p>
           <v-alert
             v-for="item in operators.skipped"
@@ -166,49 +165,60 @@ async function save() {
           />
         </v-tabs-window-item>
       </v-tabs-window>
-      <v-alert v-if="settings.error" type="error" variant="tonal" class="mt-4">
-        {{ settings.error }}
-      </v-alert>
-    </v-card-text>
-    <v-card-text v-else-if="settings.error">
-      <v-alert type="error" variant="tonal">{{ settings.error }}</v-alert>
-    </v-card-text>
-
-    <v-card-actions class="flex-wrap">
-      <v-btn
-        v-if="tab === 'overlay' && settings.draft"
-        :prepend-icon="mdiRestore"
-        variant="tonal"
-        :disabled="settings.saving || settings.overlayAtDefaults"
-        @click="restoreDefaults"
-      >
-        {{ t('settings.restoreDefaults') }}
-      </v-btn>
-      <v-btn
-        v-if="tab === 'overlay' && settings.retryOverlayUndo"
-        :disabled="settings.saving"
-        @click="settings.retryOverlayUndo()"
-      >
-        {{ t('settings.retryUndo') }}
-      </v-btn>
-      <v-spacer />
-      <v-btn variant="text" :disabled="!settings.dirty || settings.saving" @click="settings.revert">
-        {{ t('settings.revert') }}
-      </v-btn>
-      <v-btn
-        variant="flat"
-        color="primary"
-        :disabled="!settings.dirty"
-        :loading="settings.saving"
-        @click="save"
-      >
-        {{ t('settings.save') }}
-      </v-btn>
-    </v-card-actions>
-  </v-card>
-  <v-snackbar v-model="saved" timeout="2000">{{ t('settings.saved') }}</v-snackbar>
+    </div>
+    <footer class="settings-footer">
+      <SettingsIssue :tab="tab" class="mb-2" @open="tab = $event" />
+      <div class="d-flex align-center flex-wrap ga-2">
+        <v-btn
+          v-if="tab === 'overlay' && settings.draft"
+          :prepend-icon="mdiRestore"
+          variant="text"
+          color="primary"
+          :disabled="settings.saving || settings.overlayAtDefaults"
+          @click="restoreDefaults"
+        >
+          {{ t('settings.restoreDefaults') }}
+        </v-btn>
+        <v-btn
+          v-if="tab === 'overlay' && settings.retryOverlayUndo"
+          :disabled="settings.saving"
+          @click="settings.retryOverlayUndo()"
+        >
+          {{ t('settings.retryUndo') }}
+        </v-btn>
+        <v-spacer />
+        <span
+          v-if="settings.draft"
+          role="status"
+          class="text-body-small"
+          :class="settings.dirty ? 'text-primary' : 'text-medium-emphasis'"
+        >
+          <template v-if="settings.dirty">{{ t('settings.unsaved') }}</template>
+          <template v-else-if="!settings.error && !settings.fieldError">{{
+            t('settings.saved')
+          }}</template>
+        </span>
+        <v-btn
+          variant="text"
+          :disabled="!settings.dirty || settings.saving"
+          @click="settings.revert"
+        >
+          {{ t('settings.revert') }}
+        </v-btn>
+        <v-btn
+          variant="flat"
+          color="primary"
+          :disabled="!settings.dirty"
+          :loading="settings.saving"
+          @click="save"
+        >
+          {{ t('settings.save') }}
+        </v-btn>
+      </div>
+    </footer>
+  </section>
   <v-snackbar v-model="restored" location="top end" min-width="0" timeout="6000">
-    {{ t('settings.defaultsRestored') }}
+    {{ t('settings.defaultsSaved') }}
     <template #actions>
       <v-btn v-if="settings.canUndoOverlay" :disabled="settings.saving" @click="undoRestore">
         {{ t('settings.undo') }}
@@ -216,3 +226,21 @@ async function save() {
     </template>
   </v-snackbar>
 </template>
+
+<style scoped>
+.settings-panel > .v-tabs {
+  border-radius: 14px 14px 0 0;
+}
+.settings-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  padding: 10px 14px;
+  background: rgb(var(--v-theme-surface));
+  border-top: 1px solid var(--card-border);
+  border-radius: 0 0 14px 14px;
+}
+.settings-footer .v-btn {
+  padding-inline: 12px;
+}
+</style>

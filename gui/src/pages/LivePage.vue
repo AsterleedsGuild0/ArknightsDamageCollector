@@ -9,21 +9,15 @@ import {
   mdiContentCopy,
   mdiHeartPulse,
   mdiMapMarkerRadiusOutline,
-  mdiOpenInNew,
-  mdiPause,
-  mdiPlay,
   mdiRestore,
   mdiSwordCross,
-  mdiTune,
 } from '@mdi/js';
-import { computed, ref, shallowRef, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useTheme } from 'vuetify';
-import { copyText, type LiveRow, type OverlayExit } from '../api';
+import { copyText, type LiveRow } from '../api';
 import { errorText } from '../i18n';
-import { exitDiagnostic, reportText } from '../report';
 import { useLiveStore, type LiveTrendPoint } from '../stores/live';
-import { useOverlayStore } from '../stores/overlay';
 
 import { useLiveSorting, type DamageTypeKey, type SortKey } from '../liveControls';
 
@@ -53,7 +47,7 @@ const { t, locale } = useI18n();
 const theme = useTheme();
 const isDark = computed(() => theme.global.current.value.dark);
 const live = useLiveStore();
-const overlay = useOverlayStore();
+defineProps<{ active: boolean }>();
 
 const { metric, columns, sortKey, sortDesc, toggleSort, focusDamageType } = useLiveSorting();
 const activeOnly = ref(false);
@@ -64,7 +58,6 @@ const hoveredIndex = ref<number | null>(null);
 const selectedHistoryId = ref<number | null>(null);
 const summaryNotice = ref<string | null>(null);
 const summarySnackbar = ref(false);
-const copiedReport = shallowRef<{ exit: OverlayExit; error: unknown } | null>(null);
 
 const selectedRecord = computed(() =>
   selectedHistoryId.value === null
@@ -128,14 +121,6 @@ function focusHealer(id: string) {
 function toggleExpand(id: string) {
   expandedId.value = expandedId.value === id ? null : id;
 }
-
-const resume = computed(
-  () => live.snapshot.phase === 'paused' || (live.isMacos && live.snapshot.phase === 'error'),
-);
-const pauseLabel = computed(() => {
-  if (live.isMacos) return t(resume.value ? 'live.resume' : 'live.pause');
-  return t(resume.value ? 'live.resumeDisplay' : 'live.pauseDisplay');
-});
 
 const phaseDotClass = computed(() => {
   if (viewingHistory.value) return 'phase-dot--history';
@@ -909,292 +894,163 @@ async function copyBattleSummary() {
     summarySnackbar.value = true;
   }
 }
-
-function isCurrentExit(exit: OverlayExit) {
-  const current = overlay.reportableExit;
-  return current?.id === exit.id && current.message === exit.message;
-}
-
-const reportCopyNote = computed(() => {
-  const result = copiedReport.value;
-  if (result === null || !isCurrentExit(result.exit)) return null;
-  return result.error === null ? t('report.copied') : errorText(result.error);
-});
-
-async function copyExitReport() {
-  const exit = overlay.reportableExit;
-  if (exit === null) return;
-  let error: unknown = null;
-  try {
-    await copyText(reportText(exit));
-  } catch (cause) {
-    error = cause;
-  }
-  if (isCurrentExit(exit)) copiedReport.value = { exit, error };
-}
-
-const snapshotWarning = computed(() =>
-  live.snapshot.detail && live.snapshot.phase !== 'error' ? live.snapshot.detail : null,
-);
-
-const errorMessages = computed(() => {
-  const list: string[] = [];
-  const push = (text: string | null | undefined) => {
-    const clean = text?.trim();
-    if (clean && !list.includes(clean)) list.push(clean);
-  };
-  // Status and the channel can arrive in either order. Never pair a new
-  // troubleshooting report with diagnostics from the previous process.
-  const exit = overlay.reportableExit;
-  if (live.snapshot.phase === 'error' && (!exit || exit.id === live.snapshot.overlayId)) {
-    const { diagnostic, detail } = live.snapshot;
-    const label =
-      diagnostic === 'silentExit'
-        ? t('control.exitedSilently')
-        : diagnostic
-          ? t('live.diagnostics.' + diagnostic)
-          : null;
-    push([label, detail].filter(Boolean).join(' · '));
-  } else if (exit) {
-    const diagnostic = exitDiagnostic(exit);
-    if (diagnostic) push(t('live.diagnostics.' + diagnostic));
-  }
-  push(live.error);
-  push(overlay.error);
-  push(exit?.message);
-  return list;
-});
 </script>
 
 <template>
-  <div class="live-page" :class="{ 'live-page--dark': isDark }">
-    <!-- Top Session Command Strip (cleanly directly on canvas, zero card-in-card clutter) -->
+  <!-- Keep the view selection across tabs without rendering hidden charts on every sample. -->
+  <div v-if="active" class="live-page" :class="{ 'live-page--dark': isDark }">
     <div class="session-bar mb-3">
-      <div class="d-flex align-center flex-wrap ga-1-5">
-        <span
-          :class="['phase-dot', phaseDotClass]"
-          :title="viewingHistory ? t('live.viewingHistory') : live.label"
-        />
+      <span
+        :class="['phase-dot', phaseDotClass]"
+        :title="viewingHistory ? t('live.viewingHistory') : live.label"
+      />
 
-        <v-menu v-if="live.history.length > 0" location="bottom start">
-          <template #activator="{ props }">
-            <v-btn
-              v-bind="props"
-              size="small"
-              :variant="viewingHistory ? 'flat' : 'tonal'"
-              :color="viewingHistory ? 'warning' : 'primary'"
-              :append-icon="mdiChevronDown"
-              :title="t('live.roundHistory')"
-              class="round-pill tabular"
-            >
-              <template v-if="viewSnapshot.round !== null">
-                {{ t('live.group', { number: viewSnapshot.round }) }}
-                <template v-if="viewingHistory"> · {{ t('live.viewingHistory') }}</template>
-                <template v-else-if="viewSnapshot.groupState">
-                  · {{ t(`live.groups.${viewSnapshot.groupState}`) }}</template
+      <v-menu v-if="live.history.length > 0" location="bottom start">
+        <template #activator="{ props }">
+          <v-btn
+            v-bind="props"
+            size="small"
+            :variant="viewingHistory ? 'flat' : 'tonal'"
+            :color="viewingHistory ? 'warning' : 'primary'"
+            :append-icon="mdiChevronDown"
+            :title="t('live.roundHistory')"
+            class="round-pill tabular"
+          >
+            <template v-if="viewSnapshot.round !== null">
+              {{ t('live.group', { number: viewSnapshot.round }) }}
+              <template v-if="viewingHistory"> · {{ t('live.viewingHistory') }}</template>
+              <template v-else-if="viewSnapshot.groupState">
+                · {{ t(`live.groups.${viewSnapshot.groupState}`) }}</template
+              >
+            </template>
+            <template v-else>{{ t('live.roundHistory') }}</template>
+          </v-btn>
+        </template>
+        <v-list density="compact" min-width="230">
+          <v-list-item
+            :active="selectedHistoryId === null"
+            color="primary"
+            @click="selectedHistoryId = null"
+          >
+            <v-list-item-title class="tabular font-weight-medium">
+              <template v-if="live.snapshot.round !== null">
+                {{ t('live.group', { number: live.snapshot.round }) }}
+                <template v-if="live.snapshot.groupState">
+                  · {{ t(`live.groups.${live.snapshot.groupState}`) }}</template
                 >
               </template>
-              <template v-else>{{ t('live.roundHistory') }}</template>
-            </v-btn>
-          </template>
-          <v-list density="compact" min-width="230">
-            <v-list-item
-              :active="selectedHistoryId === null"
-              color="primary"
-              @click="selectedHistoryId = null"
-            >
-              <v-list-item-title class="tabular font-weight-medium">
-                <template v-if="live.snapshot.round !== null">
-                  {{ t('live.group', { number: live.snapshot.round }) }}
-                  <template v-if="live.snapshot.groupState">
-                    · {{ t(`live.groups.${live.snapshot.groupState}`) }}</template
-                  >
-                </template>
-                <template v-else>{{ live.label }}</template>
-              </v-list-item-title>
-              <v-list-item-subtitle class="tabular">
-                <template v-if="attribution(live.snapshot)"
-                  >{{ attribution(live.snapshot) }} ·
-                </template>
-                {{ formatAmount(live.snapshot.total) }}
-                <template v-if="live.snapshot.totalHealing !== null">
-                  · {{ formatAmount(live.snapshot.totalHealing) }}</template
-                >
-              </v-list-item-subtitle>
-            </v-list-item>
-            <v-divider />
-            <v-list-item
-              v-for="item in live.history"
-              :key="item.id"
-              :active="selectedHistoryId === item.id"
-              color="primary"
-              @click="selectedHistoryId = item.id"
-            >
-              <v-list-item-title class="tabular">
-                {{ t('live.group', { number: item.round }) }}
-                <template v-if="item.snapshot.groupState">
-                  · {{ t(`live.groups.${item.snapshot.groupState}`) }}</template
-                >
-              </v-list-item-title>
-              <v-list-item-subtitle class="tabular">
-                <template v-if="attribution(item.snapshot)"
-                  >{{ attribution(item.snapshot) }} ·
-                </template>
-                {{ formatAmount(item.snapshot.total) }}
-                <template v-if="item.snapshot.totalHealing !== null">
-                  · {{ formatAmount(item.snapshot.totalHealing) }}</template
-                >
-                <template v-if="item.snapshot.gameSeconds !== null">
-                  ·
-                  {{
-                    t('live.secondsValue', {
-                      seconds: oneDecimalFormat.format(item.snapshot.gameSeconds),
-                    })
-                  }}</template
-                >
-              </v-list-item-subtitle>
-            </v-list-item>
-          </v-list>
-        </v-menu>
-
-        <v-chip
-          v-else-if="viewSnapshot.round !== null"
-          size="small"
-          variant="tonal"
-          color="primary"
-          class="tabular font-weight-medium"
-        >
-          {{ t('live.group', { number: viewSnapshot.round })
-          }}<template v-if="viewSnapshot.groupState">
-            · {{ t(`live.groups.${viewSnapshot.groupState}`) }}</template
+              <template v-else>{{ live.label }}</template>
+            </v-list-item-title>
+            <v-list-item-subtitle class="tabular">
+              <template v-if="attribution(live.snapshot)"
+                >{{ attribution(live.snapshot) }} ·
+              </template>
+              {{ formatAmount(live.snapshot.total) }}
+              <template v-if="live.snapshot.totalHealing !== null">
+                · {{ formatAmount(live.snapshot.totalHealing) }}</template
+              >
+            </v-list-item-subtitle>
+          </v-list-item>
+          <v-divider />
+          <v-list-item
+            v-for="item in live.history"
+            :key="item.id"
+            :active="selectedHistoryId === item.id"
+            color="primary"
+            @click="selectedHistoryId = item.id"
           >
-        </v-chip>
+            <v-list-item-title class="tabular">
+              {{ t('live.group', { number: item.round }) }}
+              <template v-if="item.snapshot.groupState">
+                · {{ t(`live.groups.${item.snapshot.groupState}`) }}</template
+              >
+            </v-list-item-title>
+            <v-list-item-subtitle class="tabular">
+              <template v-if="attribution(item.snapshot)"
+                >{{ attribution(item.snapshot) }} ·
+              </template>
+              {{ formatAmount(item.snapshot.total) }}
+              <template v-if="item.snapshot.totalHealing !== null">
+                · {{ formatAmount(item.snapshot.totalHealing) }}</template
+              >
+              <template v-if="item.snapshot.gameSeconds !== null">
+                ·
+                {{
+                  t('live.secondsValue', {
+                    seconds: oneDecimalFormat.format(item.snapshot.gameSeconds),
+                  })
+                }}</template
+              >
+            </v-list-item-subtitle>
+          </v-list-item>
+        </v-list>
+      </v-menu>
 
-        <v-chip
-          v-if="attribution(viewSnapshot)"
-          size="small"
-          variant="tonal"
-          :color="viewSnapshot.estimated ? 'warning' : undefined"
-          :title="t(viewSnapshot.estimated ? 'settings.estimateHint' : 'live.unverifiedHint')"
+      <v-chip
+        v-else-if="viewSnapshot.round !== null"
+        size="small"
+        variant="tonal"
+        color="primary"
+        class="tabular font-weight-medium"
+      >
+        {{ t('live.group', { number: viewSnapshot.round })
+        }}<template v-if="viewSnapshot.groupState">
+          · {{ t(`live.groups.${viewSnapshot.groupState}`) }}</template
         >
-          {{ attribution(viewSnapshot) }}
-        </v-chip>
-        <v-btn
-          v-if="viewingHistory"
-          size="small"
-          variant="tonal"
-          color="primary"
-          :prepend-icon="mdiRestore"
-          @click="selectedHistoryId = null"
-        >
-          {{ t('live.backToLive') }}
-        </v-btn>
+      </v-chip>
 
-        <v-chip
-          size="small"
-          variant="tonal"
-          :prepend-icon="mdiClockOutline"
-          :title="secondsExactTitle"
-          class="tabular"
-        >
-          {{ secondsLabel }}
-        </v-chip>
+      <v-chip
+        v-if="attribution(viewSnapshot)"
+        size="small"
+        variant="tonal"
+        :color="viewSnapshot.estimated ? 'warning' : undefined"
+        :title="t(viewSnapshot.estimated ? 'settings.estimateHint' : 'live.unverifiedHint')"
+      >
+        {{ attribution(viewSnapshot) }}
+      </v-chip>
+      <v-btn
+        v-if="viewingHistory"
+        size="small"
+        variant="tonal"
+        color="primary"
+        :prepend-icon="mdiRestore"
+        @click="selectedHistoryId = null"
+      >
+        {{ t('live.backToLive') }}
+      </v-btn>
 
-        <v-chip
-          v-if="!live.isMacos && !viewingHistory && viewSnapshot.phase === 'live'"
-          size="small"
-          variant="tonal"
-          :color="viewSnapshot.board ? 'teal' : undefined"
-          :prepend-icon="mdiMapMarkerRadiusOutline"
-          :title="boardSummaryTitle"
-          class="tabular"
-        >
-          <span class="board-count">
-            {{
-              viewSnapshot.board
-                ? t('live.boardDeployed', { count: viewSnapshot.board.units.length })
-                : t('live.boardUnavailable')
-            }}
-          </span>
-        </v-chip>
+      <v-chip
+        size="small"
+        variant="tonal"
+        :prepend-icon="mdiClockOutline"
+        :title="secondsExactTitle"
+        class="tabular"
+      >
+        {{ secondsLabel }}
+      </v-chip>
 
-        <span class="text-caption text-medium-emphasis tabular">
-          {{ t('live.updated', { time: observed }) }}
+      <v-chip
+        v-if="!live.isMacos && !viewingHistory && viewSnapshot.phase === 'live'"
+        size="small"
+        variant="tonal"
+        :color="viewSnapshot.board ? 'teal' : undefined"
+        :prepend-icon="mdiMapMarkerRadiusOutline"
+        :title="boardSummaryTitle"
+        class="tabular"
+      >
+        <span class="board-count">
+          {{
+            viewSnapshot.board
+              ? t('live.boardDeployed', { count: viewSnapshot.board.units.length })
+              : t('live.boardUnavailable')
+          }}
         </span>
-      </div>
+      </v-chip>
 
-      <div class="d-flex align-center flex-wrap ga-1-5">
-        <v-btn
-          v-if="!overlay.running"
-          size="small"
-          :prepend-icon="mdiPlay"
-          variant="flat"
-          color="primary"
-          class="session-action"
-          :disabled="overlay.busy"
-          :loading="overlay.busy"
-          @click="live.start"
-          >{{ t(live.isMacos ? 'live.start' : 'live.startOverlay') }}</v-btn
-        >
-        <v-btn
-          v-else
-          size="small"
-          :prepend-icon="resume ? mdiPlay : mdiPause"
-          variant="flat"
-          color="primary"
-          class="session-action"
-          :loading="live.busy"
-          @click="live.action(resume ? 'resume' : 'pause')"
-        >
-          {{ pauseLabel }}
-        </v-btn>
-        <v-btn
-          size="small"
-          :prepend-icon="mdiOpenInNew"
-          variant="tonal"
-          class="session-action"
-          :disabled="!overlay.running || live.busy"
-          @click="live.action('showGame')"
-          >{{ t('live.showGame') }}</v-btn
-        >
-        <v-btn
-          size="small"
-          :prepend-icon="mdiTune"
-          :variant="overlay.editing ? 'flat' : 'tonal'"
-          :color="overlay.editing ? 'success' : undefined"
-          class="session-action"
-          :disabled="!overlay.running || overlay.busy || overlay.changingEdit"
-          :loading="overlay.changingEdit"
-          @click="overlay.setEdit(!overlay.editing)"
-          >{{ t('live.editOverlay') }}</v-btn
-        >
-      </div>
+      <span class="text-caption text-medium-emphasis tabular">
+        {{ t('live.updated', { time: observed }) }}
+      </span>
     </div>
-
-    <v-alert v-if="snapshotWarning" type="warning" variant="tonal" density="compact" class="mb-3">{{
-      snapshotWarning
-    }}</v-alert>
-    <v-alert
-      v-if="errorMessages.length > 0 || overlay.reportableExit"
-      type="error"
-      variant="tonal"
-      density="compact"
-      class="mb-3"
-    >
-      <template v-if="errorMessages.length > 0">
-        <div v-for="message in errorMessages" :key="message">{{ message }}</div>
-      </template>
-      <div v-else>{{ t('control.exitedSilently') }}</div>
-      <p v-if="overlay.reportableExit" class="text-caption mt-2">
-        {{ t('report.contents') }}
-      </p>
-      <div v-if="overlay.reportableExit" class="d-flex align-center flex-wrap ga-2 mt-1">
-        <v-btn :prepend-icon="mdiContentCopy" variant="text" size="small" @click="copyExitReport">
-          {{ t('report.copy') }}
-        </v-btn>
-        <span v-if="reportCopyNote" class="text-caption">{{ reportCopyNote }}</span>
-      </div>
-    </v-alert>
 
     <!-- Elevated Dual Hero Telemetry Cards -->
     <div class="telemetry-grid mb-3">
@@ -2123,6 +1979,10 @@ const errorMessages = computed(() => {
 </template>
 
 <style scoped>
+.surface-card {
+  overflow: hidden;
+}
+
 .live-page {
   --color-physical: #d84315;
   --color-arts: #0277bd;
@@ -2137,8 +1997,6 @@ const errorMessages = computed(() => {
   --text-true: #6a1b9a;
   --text-elemental: #ad1457;
   --text-healing: #146c3e;
-  --card-border: rgba(var(--v-theme-outline-variant), 0.72);
-  --card-shadow: 0 1px 3px rgba(15, 23, 42, 0.05), 0 4px 12px rgba(15, 23, 42, 0.03);
   --rank-gold-bg: rgba(217, 119, 6, 0.14);
   --rank-gold-fg: #b45309;
   --rank-silver-bg: rgba(100, 116, 139, 0.14);
@@ -2162,8 +2020,6 @@ const errorMessages = computed(() => {
   --text-true: #e1bee7;
   --text-elemental: #f48fb1;
   --text-healing: #6ee7b7;
-  --card-border: rgba(255, 255, 255, 0.09);
-  --card-shadow: 0 2px 10px rgba(0, 0, 0, 0.24);
   --rank-gold-bg: rgba(251, 191, 36, 0.18);
   --rank-gold-fg: #fcd34d;
   --rank-silver-bg: rgba(148, 163, 184, 0.18);
@@ -2181,12 +2037,7 @@ const errorMessages = computed(() => {
 .session-bar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   flex-wrap: wrap;
-  gap: 8px 10px;
-}
-
-.ga-1-5 {
   gap: 6px;
 }
 
@@ -2200,10 +2051,6 @@ const errorMessages = computed(() => {
 .board-count {
   min-inline-size: 7em;
   text-align: center;
-}
-
-.session-action {
-  padding-inline: 10px !important;
 }
 
 .phase-dot {
@@ -2546,15 +2393,6 @@ const errorMessages = computed(() => {
   height: 7px;
   border-radius: 50%;
   flex: 0 0 auto;
-}
-
-/* Unified Surface Card for Trend Chart & Table */
-.surface-card {
-  border-radius: 14px;
-  background: rgb(var(--v-theme-surface));
-  border: 1px solid var(--card-border);
-  box-shadow: var(--card-shadow);
-  overflow: hidden;
 }
 
 .hover-time-pill {

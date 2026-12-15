@@ -60,7 +60,26 @@ export const useSettingsStore = defineStore('settings', () => {
   const reset = shallowRef<{ sequence: number; retry?: () => Promise<boolean> } | null>(null);
   const canUndoOverlay = computed(() => reset.value !== null && overlayAtDefaults.value);
   const retryOverlayUndo = computed(() => (canUndoOverlay.value ? reset.value?.retry : undefined));
-  /** The last failure, in the current language. */
+  // A field error belongs to the exact value submitted, even if the user
+  // edits it before the reply. Keep unrelated write failures separately.
+  const rejected = shallowRef<{
+    field: 'outputDir' | 'operatorsUrl';
+    value: string;
+    cause: unknown;
+  } | null>(null);
+  const invalidTab = computed(() => {
+    const issue = rejected.value;
+    if (!issue) return null;
+    const { field, value } = issue;
+    // Position resets and language changes submit saved values, not the draft.
+    if (draft.value?.[field] !== value && saved.value?.[field] !== value) return null;
+    return field === 'outputDir' ? 'capture' : 'operators';
+  });
+  // A write using saved settings can fail or miss the running overlay
+  // while an unrelated field in the draft still needs correction.
+  const fieldError = computed(() =>
+    invalidTab.value && rejected.value ? errorText(rejected.value.cause) : null,
+  );
   const error = computed(() => {
     if (failure.value != null) return errorText(failure.value);
     let latest = startedThrough.value;
@@ -142,6 +161,7 @@ export const useSettingsStore = defineStore('settings', () => {
   }
 
   async function load() {
+    rejected.value = null;
     try {
       const raw = await loadSettings();
       const settings = { ...raw, overlay: fillOverlay(raw.overlay) };
@@ -157,9 +177,10 @@ export const useSettingsStore = defineStore('settings', () => {
   async function write(settings: DisplaySettings, restore?: Restore) {
     if (saving.value || !saved.value) return false;
     saving.value = true;
+    let sent: DisplaySettings | undefined;
     try {
       // Keep a detached snapshot; edits made while the file is being written stay in the draft.
-      const sent = structuredClone(toRaw(settings));
+      sent = structuredClone(toRaw(settings));
       const current = saved.value.overlay.widgets;
       const base: Layout = {};
       // Omit the fields being reset from the comparison base so a late drag cannot
@@ -205,12 +226,19 @@ export const useSettingsStore = defineStore('settings', () => {
       if (restore?.scope === 'overlay') reset.value = undo ? null : { sequence: result.sequence };
       else if (!matchesFields(overlay, overlayDefaults)) reset.value = null;
       if (!result.deliveryError) noteLayout(result.layout, result.sequence);
+      if (settings === draft.value) rejected.value = null;
       failure.value = result.deliveryError;
       return result;
     } catch (cause) {
+      const kind = cause && typeof cause === 'object' && 'kind' in cause ? cause.kind : null;
+      if (sent && (kind === 'relativeCaptureDir' || kind === 'operatorsUrl')) {
+        const field = kind === 'relativeCaptureDir' ? 'outputDir' : 'operatorsUrl';
+        rejected.value = { field, value: sent[field], cause };
+        return false;
+      }
       // A disk change may be detected before its layout notice reaches us.
-      if (cause && typeof cause === 'object' && 'kind' in cause && cause.kind === 'overlayChanged')
-        reset.value = null;
+      if (kind === 'overlayChanged') reset.value = null;
+      if (settings === draft.value) rejected.value = null;
       failure.value = cause;
       return false;
     } finally {
@@ -273,6 +301,8 @@ export const useSettingsStore = defineStore('settings', () => {
     saved,
     draft,
     error,
+    fieldError,
+    invalidTab,
     saving,
     dirty,
     overlayAtDefaults,

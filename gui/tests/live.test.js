@@ -1,7 +1,7 @@
 import { expect, mock, test } from 'bun:test';
 import { createPinia, setActivePinia } from 'pinia';
 import { nextTick, ref } from 'vue';
-import { useLiveSorting, useRetention } from '../src/liveControls';
+import { sessionAction, useLiveSorting, useRetention } from '../src/liveControls';
 import {
   dockModes,
   fillOverlay,
@@ -15,6 +15,7 @@ let platform;
 let deliver;
 let readStatus;
 let starts;
+let startFailure;
 let onSave;
 mock.module('@tauri-apps/api/core', () => ({
   Channel: class {
@@ -29,7 +30,10 @@ mock.module('@tauri-apps/api/core', () => ({
       return { nativeStats: true, autoStart: platform === 'macos', platform };
     if (command === 'subscribe_live') deliver = args.onEvent.onmessage;
     if (command === 'overlay_status') return readStatus?.() ?? { state: 'stopped' };
-    if (command === 'start_overlay') starts++;
+    if (command === 'start_overlay') {
+      starts++;
+      if (startFailure) throw startFailure;
+    }
   },
 }));
 const { useLiveStore } = await import('../src/stores/live');
@@ -81,6 +85,106 @@ function freshSettings(overlay = {}) {
   return settings;
 }
 
+test('validation failures lead to the affected tab and disappear when the draft is discarded', async () => {
+  for (const [kind, tab] of [
+    ['relativeCaptureDir', 'capture'],
+    ['operatorsUrl', 'operators'],
+  ]) {
+    const settings = freshSettings();
+    if (tab === 'capture') settings.draft.outputDir = 'relative';
+    else settings.draft.operatorsUrl = 'invalid';
+    onSave = () => {
+      throw { kind };
+    };
+    expect(await settings.save()).toBe(false);
+    expect(settings.invalidTab).toBe(tab);
+    expect(settings.fieldError).toBe(errorText({ kind }));
+    expect(settings.error).toBeNull();
+    settings.revert();
+    expect(settings.invalidTab).toBeNull();
+    expect(settings.fieldError).toBeNull();
+    expect(settings.error).toBeNull();
+    expect(settings.dirty).toBe(false);
+  }
+});
+
+for (const [kind, field, tab] of [
+  ['relativeCaptureDir', 'outputDir', 'capture'],
+  ['operatorsUrl', 'operatorsUrl', 'operators'],
+]) {
+  test(kind + ' tracks only the rejected value when the field is undone', async () => {
+    const settings = freshSettings();
+    const original = settings.saved[field];
+    settings.draft[field] = 'invalid';
+    onSave = () => {
+      throw { kind };
+    };
+    expect(await settings.save()).toBe(false);
+    settings.draft.overlay.keepSeconds = 60;
+    expect(settings.invalidTab).toBe(tab);
+    expect(settings.fieldError).toBe(errorText({ kind }));
+    settings.draft[field] = original;
+    expect(settings.dirty).toBe(true);
+    expect(settings.fieldError).toBeNull();
+    expect(settings.error).toBeNull();
+    expect(settings.invalidTab).toBeNull();
+    settings.draft.overlay.keepSeconds = settings.saved.overlay.keepSeconds;
+    expect(settings.dirty).toBe(false);
+    expect(settings.error).toBeNull();
+    settings.draft[field] = field === 'outputDir' ? '/other' : 'https://example.org/';
+    expect(settings.invalidTab).toBeNull();
+  });
+}
+
+test('an action using invalid saved settings still reports the failure with a corrected draft', async () => {
+  const settings = freshSettings();
+  // Loading an existing file does not run native validation.
+  settings.saved.outputDir = 'relative';
+  settings.draft.outputDir = '/corrected';
+  onSave = () => {
+    throw { kind: 'relativeCaptureDir' };
+  };
+  expect(await settings.restorePositions()).toBe(false);
+  expect(settings.invalidTab).toBe('capture');
+  expect(settings.fieldError).toBe(errorText({ kind: 'relativeCaptureDir' }));
+  onSave = (args) => receipt(args, 1);
+  expect(await settings.save()).toBe(true);
+  expect(settings.fieldError).toBeNull();
+  expect(settings.error).toBeNull();
+  expect(settings.invalidTab).toBeNull();
+});
+
+test('an undone field ignores late validation without clearing an outstanding disk failure', async () => {
+  const settings = freshSettings();
+  settings.draft.outputDir = '/pending';
+  onSave = () => {
+    throw { kind: 'writeSettings', path: 'settings.json', detail: 'disk full' };
+  };
+  await settings.save();
+  const validation = Promise.withResolvers();
+  onSave = () => validation.promise;
+  settings.draft.outputDir = 'relative';
+  const pending = settings.save();
+  settings.draft.outputDir = settings.saved.outputDir;
+  validation.reject({ kind: 'relativeCaptureDir' });
+  expect(await pending).toBe(false);
+  expect(settings.invalidTab).toBeNull();
+  expect(settings.error).toContain('disk full');
+  expect(settings.dirty).toBe(false);
+});
+
+test('discarding a draft does not hide a disk failure', async () => {
+  const settings = freshSettings();
+  settings.draft.outputDir = '/pending';
+  onSave = () => {
+    throw { kind: 'writeSettings', path: 'settings.json', detail: 'disk full' };
+  };
+  expect(await settings.save()).toBe(false);
+  settings.revert();
+  expect(settings.invalidTab).toBeNull();
+  expect(settings.error).toContain('disk full');
+});
+
 test('a drag updates saved docking without overwriting pending edits', () => {
   const settings = freshSettings();
   settings.applyLayout({ meter: { dock: dockModes.right, dockY: 0.6 } }, 1);
@@ -115,7 +219,58 @@ function receipt(args, sequence, overlay = args.settings.overlay, deliveryError 
   return { sequence, settings: { ...args.settings, overlay }, layout: {}, deliveryError };
 }
 
-test('the control page resets only coordinates and docking, including after a delayed layout report', async () => {
+for (const [action, run] of [
+  ['language change', (store) => store.setLanguage('en')],
+  ['position reset', (store) => store.restorePositions()],
+]) {
+  test(action + ' reports a failed write without losing a rejected draft', async () => {
+    const store = freshSettings(customized);
+    store.draft.outputDir = 'relative';
+    const disk = { kind: 'writeSettings', path: 'settings.json', detail: 'disk full' };
+    onSave = ({ settings }) => {
+      throw settings.outputDir === 'relative' ? { kind: 'relativeCaptureDir' } : disk;
+    };
+    expect(await store.save()).toBe(false);
+    expect(await run(store)).toBe(false);
+    expect(store.error).toBe(errorText(disk));
+    expect(store.fieldError).toBe(errorText({ kind: 'relativeCaptureDir' }));
+    expect(store.invalidTab).toBe('capture');
+    expect(store.saved.language).toBe('system');
+    expect(store.saved.overlay).toEqual(fillOverlay(customized));
+    store.revert();
+    expect(store.fieldError).toBeNull();
+    expect(store.error).toBe(errorText(disk));
+    onSave = (args) => receipt(args, 1);
+    expect(await store.restorePositions()).toBe(true);
+    expect(store.error).toBeNull();
+  });
+}
+
+test('a saved reset reports failed delivery alongside field validation and keeps Undo', async () => {
+  const store = freshSettings(customized);
+  store.draft.operatorsUrl = 'invalid';
+  const delivery = { kind: 'overlayConfig', detail: 'disconnected' };
+  onSave = (args) => {
+    if (args.settings.operatorsUrl === 'invalid') throw { kind: 'operatorsUrl' };
+    return args.undo ? receipt(args, 2, customized) : receipt(args, 1, overlayDefaults, delivery);
+  };
+  expect(await store.save()).toBe(false);
+  const undo = await store.restoreOverlayDefaults();
+  expect(store.error).toBe(errorText(delivery));
+  expect(store.fieldError).toBe(errorText({ kind: 'operatorsUrl' }));
+  expect(store.invalidTab).toBe('operators');
+  expect(store.overlayAtDefaults).toBe(true);
+  expect(store.canUndoOverlay).toBe(true);
+  expect(await undo()).toBe(true);
+  expect(store.saved.overlay).toEqual(fillOverlay(customized));
+  expect(store.error).toBeNull();
+  expect(store.fieldError).toBe(errorText({ kind: 'operatorsUrl' }));
+  expect(store.draft.operatorsUrl).toBe('invalid');
+  store.revert();
+  expect(store.fieldError).toBeNull();
+});
+
+test('the position action resets only coordinates and docking, including after a delayed layout report', async () => {
   const store = freshSettings(customized);
   store.draft.overlay.widgets.meter.scale = 2.1;
   store.draft.overlay.widgets.curve.dock = 2;
@@ -512,6 +667,37 @@ test('a failed restore leaves the saved settings and draft unchanged', async () 
   expect(store.error).toContain('failed');
   expect(store.saved.overlay).toEqual(fillOverlay(customized));
   expect(store.draft.overlay.keepSeconds).toBe(60);
+});
+
+for (const os of ['windows', 'linux', 'macos']) {
+  test(os + ' toolbar distinguishes pause, retry, and a fresh start after stop', async () => {
+    platform = os;
+    setActivePinia(createPinia());
+    const live = useLiveStore();
+    await live.load();
+    const mac = os === 'macos';
+    const pause = { action: 'pause', label: mac ? 'live.pause' : 'live.pauseDisplay' };
+    const resume = { action: 'resume', label: mac ? 'live.resume' : 'live.resumeDisplay' };
+    live.snapshot = { ...live.snapshot, phase: 'live' };
+    expect(sessionAction(live, true)).toEqual(pause);
+    live.snapshot = { ...live.snapshot, phase: 'paused' };
+    expect(sessionAction(live, true)).toEqual(resume);
+    live.snapshot = { ...live.snapshot, phase: 'error' };
+    expect(sessionAction(live, true)).toEqual(mac ? resume : pause);
+    expect(sessionAction(live, false)).toEqual({
+      action: 'start',
+      label: mac ? 'live.start' : 'live.startOverlay',
+    });
+  });
+}
+
+test('without live statistics the toolbar can launch but never sends pause or resume', () => {
+  const unavailable = { nativeStats: false, isMacos: false, snapshot: { phase: 'stopped' } };
+  expect(sessionAction(unavailable, false)).toEqual({
+    action: 'start',
+    label: 'live.startOverlay',
+  });
+  expect(sessionAction(unavailable, true)).toBeNull();
 });
 
 test('a timed setting survives both toggles across the supported range', () => {
@@ -1482,6 +1668,31 @@ test('a roster change at a paused tick rolls back the team peak independently of
       peakHps: null,
       operatorPeaks: { a: { dps: 500, hps: 125 } },
     });
+  }
+});
+
+test('a rejected start reports its cause while stopped and clears on retry', async () => {
+  setActivePinia(createPinia());
+  const overlay = useOverlayStore();
+  const live = useLiveStore();
+  platform = 'linux';
+  await live.load();
+  try {
+    startFailure = { kind: 'gameNotRunning' };
+    await live.start();
+    await overlay.refresh();
+    expect(overlay.running).toBe(false);
+    expect(overlay.reportableExit).toBeNull();
+    expect(overlay.error).toBe(errorText(startFailure));
+    expect(sessionAction(live, overlay.running)?.action).toBe('start');
+    startFailure = undefined;
+    readStatus = () => ({ state: 'running', editing: false });
+    await live.start();
+    expect(overlay.error).toBeNull();
+    expect(overlay.running).toBe(true);
+  } finally {
+    startFailure = undefined;
+    readStatus = undefined;
   }
 });
 

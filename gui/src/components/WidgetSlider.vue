@@ -6,7 +6,6 @@ import { ranges } from '../overlayConfig';
 const props = defineProps<{
   field: keyof typeof ranges;
   label: string;
-  hint?: string;
 }>();
 const value = defineModel<number>({ required: true });
 const { t } = useI18n();
@@ -83,14 +82,13 @@ const display = computed(() => {
 <template>
   <v-slider
     v-model="sliderValue"
+    density="compact"
     v-bind="sliderBounds"
     :label="label"
     :ticks="ticks"
     :show-ticks="ticks ? 'always' : false"
     :tick-size="ticks ? 3 : 2"
-    :hint="hint"
-    :persistent-hint="Boolean(hint)"
-    :hide-details="!hint"
+    hide-details
     :class="[
       'widget-slider',
       { 'widget-slider--ticks': Boolean(ticks), 'widget-slider--opacity': isOpacity },
