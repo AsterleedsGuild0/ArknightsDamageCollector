@@ -34,6 +34,7 @@ use windows_sys::Win32::{
 use worker::Message;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+const CAMERA_INTERVAL: Duration = Duration::from_millis(50);
 
 fn main() -> std::process::ExitCode {
     match run() {
@@ -187,7 +188,7 @@ fn collect(output: PathBuf, allow_uac: bool) -> io::Result<()> {
     while !stopped.load(Ordering::Acquire) {
         let target = windows::discover().map_err(|error| stage("discover_process", error))?;
         monitor.step(target, &mut recorder, &mut reporter)?;
-        thread::park_timeout(POLL_INTERVAL);
+        thread::park_timeout(monitor.interval());
     }
     Ok(())
 }
@@ -415,6 +416,22 @@ impl Monitor {
             rejected: None,
             stream_id: 0,
             consent: Consent(allow_uac),
+        }
+    }
+
+    fn interval(&self) -> Duration {
+        let Some(session) = &self.active else {
+            return POLL_INTERVAL;
+        };
+        match &session.source {
+            Source::Local(_, decoder) => decoder.interval(),
+            // Drain motion samples promptly even though the worker owns the camera watch.
+            Source::Elevated(_)
+                if matches!(session.stream.last, Some((_, Phase::Capturing, _))) =>
+            {
+                CAMERA_INTERVAL
+            }
+            _ => POLL_INTERVAL,
         }
     }
 

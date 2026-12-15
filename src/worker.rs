@@ -1,4 +1,4 @@
-use std::{io, thread, time::Duration};
+use std::{io, thread, time::Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -8,8 +8,6 @@ use crate::{
     record::Frame,
     windows::{self, Game, Target},
 };
-
-const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Message {
@@ -63,7 +61,7 @@ pub(crate) fn serve(
             };
             send(&Message::Waiting)?;
         }
-        thread::sleep(POLL_INTERVAL);
+        thread::sleep(decoder.interval());
     }
 }
 
@@ -71,7 +69,11 @@ pub(crate) fn sample(
     game: &Game,
     decoder: &mut Decoder,
 ) -> io::Result<impl Iterator<Item = Message> + use<>> {
-    classify(decoder.sample(game, game.image()))
+    let messages = decoder
+        .poll(game, game.image(), Instant::now())
+        .map(classify)
+        .transpose()?;
+    Ok(messages.into_iter().flatten())
 }
 
 /// A failed placement recheck follows the validated counters in observation order.

@@ -128,10 +128,45 @@ pub(crate) struct Decoder {
     tracking: Option<Tracking>,
     round: u64,
     interrupted: bool,
+    camera_watch: Option<(CameraPose, Instant)>,
 }
 
 impl Decoder {
-    pub(crate) fn sample<M: Memory>(&mut self, memory: &M, image: Image) -> io::Result<Snapshot> {
+    pub(crate) fn interval(&self) -> Duration {
+        if self.camera_watch.is_some() {
+            crate::CAMERA_INTERVAL
+        } else {
+            crate::POLL_INTERVAL
+        }
+    }
+
+    /// A camera probe only schedules a full read. It never supplies a pose for old tiles
+    /// or consumes a sequence number that would interrupt the overlay's rate history.
+    pub(crate) fn poll<M: Memory>(
+        &mut self,
+        memory: &M,
+        image: Image,
+        now: Instant,
+    ) -> Option<io::Result<Snapshot>> {
+        if let Some((last, due)) = self.camera_watch
+            && now < due
+            && !Reader(memory).camera(image).is_ok_and(|pose| pose != last)
+        {
+            return None;
+        }
+        let result = self.sample(memory, image);
+        self.camera_watch = match &result {
+            Ok(Snapshot::Live(frame)) => frame
+                .board
+                .as_ref()
+                .and_then(|board| board.camera)
+                .map(|pose| (pose, now + crate::POLL_INTERVAL)),
+            _ => None,
+        };
+        Some(result)
+    }
+
+    fn sample<M: Memory>(&mut self, memory: &M, image: Image) -> io::Result<Snapshot> {
         let result = self.read(memory, image);
         if result.is_err() {
             self.interrupted = true;
@@ -1929,6 +1964,41 @@ mod tests {
         let sample = live(&mut decoder, &scene);
         assert!(sample.board.is_none());
         assert_eq!(sample.operators.len(), 1);
+    }
+
+    #[test]
+    fn motion_triggers_an_early_validated_frame_without_polling_static_counters_faster() {
+        let mut scene = Scene::new();
+        let view = 0xc3_000;
+        scene.camera(view);
+        let mut decoder = Decoder::default();
+        let start = Instant::now();
+        let Some(Ok(Snapshot::Live(first))) = decoder.poll(&scene, IMAGE, start) else {
+            panic!("missing initial frame");
+        };
+        let step = decoder.interval();
+        assert!(step < crate::POLL_INTERVAL);
+        scene.u32(VALUES + 4, 999.0f32.to_bits());
+        assert!(decoder.poll(&scene, IMAGE, start + step).is_none());
+        let due = start + crate::POLL_INTERVAL;
+        let Some(Ok(Snapshot::Live(still))) = decoder.poll(&scene, IMAGE, due) else {
+            panic!("static camera suppressed the regular counter sample");
+        };
+        assert_eq!(still.operators["char_example"].physical, 999.0);
+
+        scene.u32(view + CAMERA_POSE, (-20.0f32).to_bits());
+        let Some(Ok(Snapshot::Live(moved))) = decoder.poll(&scene, IMAGE, due + step) else {
+            panic!("missing early camera frame");
+        };
+        assert_eq!(moved.round_marker, first.round_marker);
+        assert_eq!(moved.board.unwrap().camera.unwrap().position[0], -20.0);
+        scene.u32(OBSERVER + 0x1c, 2);
+        scene.u32(view + CAMERA_POSE, (-19.0f32).to_bits());
+        assert!(matches!(
+            decoder.poll(&scene, IMAGE, due + step * 2),
+            Some(Ok(Snapshot::State(Phase::Spectating)))
+        ));
+        assert_eq!(decoder.interval(), crate::POLL_INTERVAL);
     }
 
     #[test]

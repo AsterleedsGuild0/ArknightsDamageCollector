@@ -1137,19 +1137,21 @@ impl Tail {
     }
 
     /// Feeds every newly completed line to the board; a trailing partial line waits for its
-    /// newline. Lines that do not parse are skipped.
-    pub fn poll(&mut self, board: &mut Board, now: Instant) -> io::Result<()> {
+    /// newline. Returns whether any new entry was decoded.
+    pub fn poll(&mut self, board: &mut Board, now: Instant) -> io::Result<bool> {
         self.file.read_to_end(&mut self.pending)?;
         let Some(end) = self.pending.iter().rposition(|&b| b == b'\n') else {
-            return Ok(());
+            return Ok(false);
         };
+        let mut updated = false;
         for line in self.pending[..end].split(|&b| b == b'\n') {
             if let Ok(entry) = serde_json::from_slice::<Entry>(line) {
                 board.observe(entry, now);
+                updated = true;
             }
         }
         self.pending.drain(..=end);
-        Ok(())
+        Ok(updated)
     }
 }
 
@@ -1258,11 +1260,12 @@ mod tests {
         let mut board = Board::new(None);
 
         let now = Instant::now();
-        tail.poll(&mut board, now).unwrap();
+        assert!(tail.poll(&mut board, now).unwrap());
         assert_eq!(board.rows()[0].damage, 100.0);
+        assert!(!tail.poll(&mut board, now).unwrap());
 
         writeln!(writer, "{rest}").unwrap();
-        tail.poll(&mut board, now).unwrap();
+        assert!(tail.poll(&mut board, now).unwrap());
         assert_eq!(board.rows()[0].damage, 300.0);
         assert_eq!(board.seconds(), Some(2.0));
         fs::remove_dir_all(dir).unwrap();

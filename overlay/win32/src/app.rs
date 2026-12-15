@@ -55,6 +55,7 @@ const CAPTION: &str = "Arknights Damage Overlay";
 const COLLECTOR_EXE: &str = "arknights-damage-collector.exe";
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 const FRAME_MS: u32 = 50;
+const LABEL_POLL: Duration = Duration::from_millis(FRAME_MS as u64);
 const POLL: Duration = Duration::from_millis(250);
 const LOOKUP: Duration = Duration::from_millis(500);
 const GAME_GONE: Duration = Duration::from_secs(5);
@@ -263,7 +264,6 @@ impl App {
             self.apply(command);
         }
         if now >= self.next_poll {
-            self.next_poll = now + POLL;
             if let Some(exit) = self.collector.poll(&mut self.board, now) {
                 // Without the collector there is nothing to show; a launcher shows why it ended.
                 fail(&exit);
@@ -283,16 +283,23 @@ impl App {
                         Err(error) => Some(text::cannot_read(&self.output, error)),
                     };
             }
+            let mut updated = false;
             if let Some(tail) = &mut self.tail {
-                self.problem = tail
-                    .poll(&mut self.board, now)
-                    .err()
-                    .map(text::cannot_read_capture);
+                let result = tail.poll(&mut self.board, now);
+                updated = matches!(result, Ok(true));
+                self.problem = result.err().map(text::cannot_read_capture);
             }
             self.board.check_freshness(now, self.problem.is_some());
             self.board.expire(now);
-            self.rebuild = true;
-            self.emit_live();
+            let following = self.config.widgets.heads.enabled
+                && self.paused.is_none()
+                && self.board.placement().is_some_and(|p| p.camera.is_some());
+            self.next_poll = now + if following { LABEL_POLL } else { POLL };
+            // Empty camera polls need neither a widget repaint nor a new GUI snapshot.
+            if !following || updated || self.rebuild {
+                self.rebuild = true;
+                self.emit_live();
+            }
         }
         if now >= self.next_lookup {
             self.next_lookup = now + LOOKUP;
