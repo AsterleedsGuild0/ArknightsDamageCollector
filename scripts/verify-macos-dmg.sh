@@ -222,11 +222,6 @@ if not isinstance(defaults, dict) or not isinstance(defaults.get('defaults'), di
     raise SystemExit('overlay-defaults.json missing defaults/ranges objects')
 PY
 
-# Execute bundled NativeBridge --check-package only when not in --static-only (credentialed) mode.
-if [[ $static_only -eq 0 ]]; then
-  "$bridge_bin" --resources "$runtime" --collector "$collector_bin" --check-package
-fi
-
 if [[ $expect_notarized -eq 1 ]]; then
   for target in "$collector_bin" "$bridge_bin" "$gui_bin" "$app"; do
     sig_info=$(/usr/bin/codesign -dvv "$target" 2>&1)
@@ -249,6 +244,12 @@ if [[ $expect_notarized -eq 1 ]]; then
   /usr/sbin/spctl --assess --type open --context context:primary-signature -vv "$dmg" >/dev/null 2>&1 ||
     fail "spctl open assessment failed for DMG"
   echo "Verified Developer ID signature, Hardened Runtime, timestamps, stapled tickets, and Gatekeeper assessment."
+fi
+
+# Execute bundled NativeBridge --check-package only after all static/notarization checks pass,
+# and never in --static-only (credentialed) mode.
+if [[ $static_only -eq 0 ]]; then
+  "$bridge_bin" --resources "$runtime" --collector "$collector_bin" --check-package
 fi
 
 echo "Verified macOS DMG: $dmg"

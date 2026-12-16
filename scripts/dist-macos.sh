@@ -76,6 +76,9 @@ done
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 out_dir=$(/usr/bin/python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "${out_arg:-$root/dist}")
+if [[ -n $operators_dir ]]; then
+  operators_dir=$(/usr/bin/python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$operators_dir")
+fi
 target="aarch64-apple-darwin"
 maa_sources=(
   https://raw.githubusercontent.com/MaaAssistantArknights/MaaResource/main
@@ -189,9 +192,9 @@ mkdir -p "$dmg_root"
 app="$dmg_root/Arknights Damage Collector.app"
 /usr/bin/ditto "$built_app" "$app"
 
-# Ensure Contents/MacOS holds all Mach-O helpers and Contents/Resources holds only static data.
-/bin/cp -p "$root/macos/build/tauri/MacOS/NativeBridge" "$app/Contents/MacOS/NativeBridge"
-/bin/cp -p "$root/macos/build/tauri/MacOS/DamageCollector" "$app/Contents/MacOS/DamageCollector"
+# Verify Tauri externalBin bundled both Mach-O helpers into Contents/MacOS and remove any stale files in Resources.
+[[ -f "$app/Contents/MacOS/NativeBridge" ]] || fail "missing bundled Contents/MacOS/NativeBridge"
+[[ -f "$app/Contents/MacOS/DamageCollector" ]] || fail "missing bundled Contents/MacOS/DamageCollector"
 /bin/rm -rf "$app/Contents/Resources/MacOSRuntime/Payload" \
   "$app/Contents/Resources/MacOSRuntime/NativeBridge" \
   "$app/Contents/Resources/MacOSRuntime/DamageCollector"

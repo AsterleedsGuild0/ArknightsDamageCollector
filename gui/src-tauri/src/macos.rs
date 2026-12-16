@@ -15,9 +15,11 @@ use std::{
 pub fn overlay_path() -> Result<PathBuf, Error> {
     let executable = std::env::current_exe().map_err(Error::start)?;
     if let Some(macos_dir) = executable.parent() {
-        let bridge = macos_dir.join("NativeBridge");
-        if bridge.is_file() {
-            return Ok(bridge);
+        if macos_dir.file_name().and_then(|name| name.to_str()) == Some("MacOS") {
+            let bridge = macos_dir.join("NativeBridge");
+            if bridge.is_file() {
+                return Ok(bridge);
+            }
         }
         if let Some(contents) = macos_dir.parent() {
             let legacy = contents.join("Resources/MacOSRuntime/NativeBridge");

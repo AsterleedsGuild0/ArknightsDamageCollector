@@ -6,16 +6,17 @@ if ! command -v bun >/dev/null 2>&1 && [[ -x "$HOME/.bun/bin/bun" ]]; then
 fi
 # Cargo watches MacOSRuntime recursively, including directory mtimes.
 # Keep Mach-O executables out of MacOSRuntime (bundled into Contents/Resources) so
-# Contents/Resources holds only non-executable static files and Contents/MacOS holds helpers.
+# Contents/Resources holds only non-executable static files and Contents/MacOS holds
+# helpers bundled automatically via tauri.macos.conf.json externalBin.
+TARGET_TRIPLE="aarch64-apple-darwin"
 BUILD="$MACOS_ROOT/build/tauri"
 mkdir -p "$BUILD"
 STAGING="$(/usr/bin/mktemp -d "$BUILD/.runtime.XXXXXX")"
 cleanup() {
-    # Keep the last verified tree recoverable even if publication was interrupted.
-    if [[ -d "$STAGING/previous" && ! -e "$BUILD/MacOSRuntime" ]]; then
-        echo "Previous runtime retained at $STAGING/previous" >&2
-    elif [[ -d "$STAGING/previous-MacOS" && ! -e "$BUILD/MacOS" ]]; then
-        echo "Previous executables retained at $STAGING/previous-MacOS" >&2
+    # Keep the last verified tree recoverable if publication was interrupted externally.
+    if [[ (-d "$STAGING/previous" && ! -e "$BUILD/MacOSRuntime") ||
+          (-d "$STAGING/previous-MacOS" && ! -e "$BUILD/MacOS") ]]; then
+        echo "Previous runtime retained at $STAGING" >&2
     else
         /bin/rm -rf "$STAGING"
     fi
@@ -26,27 +27,30 @@ BIN_OUT="$STAGING/MacOS"
 mkdir -p "$NATIVE_OUT" "$BIN_OUT"
 bun "$MACOS_ROOT/overlay-defaults.ts" > "$NATIVE_OUT/overlay-defaults.json"
 /bin/chmod 0644 "$NATIVE_OUT/overlay-defaults.json"
+COLLECTOR_SIDE="$BIN_OUT/DamageCollector-$TARGET_TRIPLE"
+BRIDGE_SIDE="$BIN_OUT/NativeBridge-$TARGET_TRIPLE"
 TIMEFORMAT='[package] Reader checks, build, signing and resources: %3R s'
-time /usr/bin/python3 -B "$MACOS_ROOT/package-runtime.py" "$MACOS_ROOT" "$NATIVE_OUT" --collector-out "$BIN_OUT/DamageCollector"
+time /usr/bin/python3 -B "$MACOS_ROOT/package-runtime.py" "$MACOS_ROOT" "$NATIVE_OUT" --collector-out "$COLLECTOR_SIDE"
+/bin/cp -p "$COLLECTOR_SIDE" "$BIN_OUT/DamageCollector"
 TIMEFORMAT='[package] Swift bridge (includes cache lookup and signing): %3R s'
-time /usr/bin/python3 -B "$MACOS_ROOT/build_bridge.py" "$BIN_OUT/NativeBridge" \
+time /usr/bin/python3 -B "$MACOS_ROOT/build_bridge.py" "$BRIDGE_SIDE" \
   -O -swift-version 5 -target arm64-apple-macos13 -framework AppKit -framework CryptoKit \
   "$MACOS_ROOT/RuntimeSupport.swift" "$MACOS_ROOT/LiveDiagnostic.swift" "$MACOS_ROOT/DamageModel.swift" "$MACOS_ROOT/CaptureRecorder.swift" \
   "$MACOS_ROOT/InstanceLock.swift" "$MACOS_ROOT/LivePresentation.swift" "$MACOS_ROOT/LiveSession.swift" \
   "$MACOS_ROOT/OverlayConfiguration.swift" "$MACOS_ROOT/OverlayPlacement.swift" "$MACOS_ROOT/OverlayModel.swift" "$MACOS_ROOT/OverlayDrawing.swift" \
   "$MACOS_ROOT/OverlayCamera.swift" "$MACOS_ROOT/OverlayWindows.swift" \
   "$MACOS_ROOT/bridge/main.swift"
+/bin/cp -p "$BRIDGE_SIDE" "$BIN_OUT/NativeBridge"
 TIMEFORMAT='[package] Prepared runtime verification: %3R s'
 time {
-    /usr/bin/codesign --verify --strict "$BIN_OUT/DamageCollector"
-    /usr/bin/codesign --verify --strict "$BIN_OUT/NativeBridge"
-    "$BIN_OUT/NativeBridge" --resources "$NATIVE_OUT" --collector "$BIN_OUT/DamageCollector" --check-package
+    /usr/bin/codesign --verify --strict "$COLLECTOR_SIDE"
+    /usr/bin/codesign --verify --strict "$BRIDGE_SIDE"
+    "$BRIDGE_SIDE" --resources "$NATIVE_OUT" --collector "$COLLECTOR_SIDE" --check-package
     if [[ -n "${DPS_EXISTING_RESOURCES:-}" || "${ADC_CHECK_EXISTING:-0}" == "1" ]]; then
-        "$BIN_OUT/NativeBridge" --resources "$NATIVE_OUT" --collector "$BIN_OUT/DamageCollector" --check-existing
+        "$BRIDGE_SIDE" --resources "$NATIVE_OUT" --collector "$COLLECTOR_SIDE" --check-existing
     fi
 }
-/usr/bin/python3 -B "$MACOS_ROOT/publish_runtime.py" "$STAGING" MacOSRuntime
-/usr/bin/python3 -B "$MACOS_ROOT/publish_runtime.py" "$STAGING" MacOS
+/usr/bin/python3 -B "$MACOS_ROOT/publish_runtime.py" "$STAGING" MacOSRuntime MacOS
 if [[ -f "$STAGING/bridge.sha256" ]]; then
     /bin/mv -f "$STAGING/bridge.sha256" "$BUILD/bridge.sha256"
 fi

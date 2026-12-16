@@ -246,7 +246,7 @@ jobs:
   release:
     needs: [package, version, sign-macos, verify-macos-release]
     if: >-
-      always() &&
+      !cancelled() &&
       needs.version.result == 'success' &&
       needs.version.outputs.kind != '' &&
       needs.package.result == 'success' &&

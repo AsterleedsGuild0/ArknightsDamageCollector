@@ -37,9 +37,19 @@ def normalize_release_tag(tag: str) -> str | None:
 
 def main(argv: list[str]) -> int:
     if len(argv) == 3 and argv[1] == '--tag':
-        result = normalize_release_tag(argv[2])
+        tag = argv[2]
+        match = TAG_RE.fullmatch(tag)
+        if not match:
+            return 0
+        result = normalize_app_version(match.group(1))
         if result is not None:
             print(result)
+        else:
+            print(
+                f"app_version.py: warning: release tag '{tag}' exceeds SemVer u64 range; "
+                'keeping default tauri.conf.json version',
+                file=sys.stderr,
+            )
         return 0
     if len(argv) == 2:
         try:

@@ -38,15 +38,17 @@ class AppVersionNormalization(unittest.TestCase):
     def test_cli_returns_normalized_version_or_empty_on_overflow(self):
         script = Path(__file__).resolve().with_name('app_version.py')
         cases = [
-            (['--tag', 'v01.2.3'], '1.2.3'),
-            (['--tag', 'pre1.02.003'], '1.2.3'),
-            (['--tag', 'v18446744073709551616.0.0'], ''),
-            (['--tag', 'v1.2.3'], '1.2.3'),
-            (['--tag', 'pre1.2.3'], '1.2.3'),
-            (['01.02.000'], '1.2.0'),
-            (['18446744073709551616.0.0'], ''),
+            (['--tag', 'v01.2.3'], '1.2.3', False),
+            (['--tag', 'pre1.02.003'], '1.2.3', False),
+            (['--tag', 'v18446744073709551616.0.0'], '', True),
+            (['--tag', 'pre18446744073709551616.0.0'], '', True),
+            (['--tag', 'dev18446744073709551616.0.0'], '', False),
+            (['--tag', 'v1.2.3'], '1.2.3', False),
+            (['--tag', 'pre1.2.3'], '1.2.3', False),
+            (['01.02.000'], '1.2.0', False),
+            (['18446744073709551616.0.0'], '', False),
         ]
-        for args, expected in cases:
+        for args, expected, expect_warning in cases:
             proc = subprocess.run(
                 [sys.executable, '-B', str(script), *args],
                 check=True,
@@ -54,6 +56,10 @@ class AppVersionNormalization(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(proc.stdout.strip(), expected, args)
+            if expect_warning:
+                self.assertIn('keeping default tauri.conf.json version', proc.stderr, args)
+            else:
+                self.assertEqual(proc.stderr.strip(), '', args)
 
 
 class PackageRuntimeFromSource(unittest.TestCase):
@@ -110,6 +116,58 @@ class PackageRuntimeFromSource(unittest.TestCase):
             published = root / 'MacOS/NativeBridge'
             self.assertEqual(published.read_bytes(), b'bridge-v1')
             self.assertTrue(os.access(published, os.X_OK))
+
+    def test_transactional_publish_rolls_back_first_tree_when_second_fails(self):
+        with TemporaryDirectory(prefix='adc-pub-rollback-') as tmp:
+            root = Path(tmp)
+            runtime = root / 'MacOSRuntime'
+            macos = root / 'MacOS'
+            runtime.mkdir()
+            macos.mkdir()
+            (runtime / 'existing-runtime.json').write_text('{"collectorSHA256":"v1"}\n', encoding='utf-8')
+            (macos / 'DamageCollector').write_bytes(b'collector-v1')
+            (macos / 'DamageCollector').chmod(0o755)
+
+            staging = root / '.runtime.stage'
+            cand_runtime = staging / 'MacOSRuntime'
+            cand_macos = staging / 'MacOS'
+            cand_runtime.mkdir(parents=True)
+            cand_macos.mkdir(parents=True)
+            (cand_runtime / 'existing-runtime.json').write_text('{"collectorSHA256":"v2"}\n', encoding='utf-8')
+            (cand_macos / 'DamageCollector').write_bytes(b'collector-v2')
+            (cand_macos / 'DamageCollector').chmod(0o755)
+
+            # Force the second tree's backup rename to fail after the first tree has been published.
+            blocker = staging / 'previous-MacOS'
+            blocker.mkdir()
+            (blocker / 'keep').touch()
+
+            with self.assertRaises(OSError):
+                publish(staging, 'MacOSRuntime', 'MacOS')
+
+            self.assertEqual((runtime / 'existing-runtime.json').read_text(encoding='utf-8'),
+                             '{"collectorSHA256":"v1"}\n')
+            self.assertEqual((macos / 'DamageCollector').read_bytes(), b'collector-v1')
+
+    def test_transactional_publish_preflights_missing_second_tree(self):
+        with TemporaryDirectory(prefix='adc-pub-missing-') as tmp:
+            root = Path(tmp)
+            runtime = root / 'MacOSRuntime'
+            runtime.mkdir()
+            manifest = runtime / 'existing-runtime.json'
+            manifest.write_text('{"collectorSHA256":"v1"}\n', encoding='utf-8')
+            os.utime(runtime, (100, 100))
+
+            staging = root / '.runtime.stage'
+            cand_runtime = staging / 'MacOSRuntime'
+            cand_runtime.mkdir(parents=True)
+            (cand_runtime / 'existing-runtime.json').write_text('{"collectorSHA256":"v2"}\n', encoding='utf-8')
+
+            with self.assertRaises(FileNotFoundError):
+                publish(staging, 'MacOSRuntime', 'MacOS')
+
+            self.assertEqual(manifest.read_text(encoding='utf-8'), '{"collectorSHA256":"v1"}\n')
+            self.assertEqual(runtime.stat().st_mtime, 100)
 
 
 if __name__ == '__main__':

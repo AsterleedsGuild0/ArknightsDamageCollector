@@ -42,9 +42,9 @@ time bun --bun run tauri build --ci --no-bundle --no-sign -- --locked
 TIMEFORMAT='[package] Tauri app bundle: %3R s'
 time bun --bun run tauri bundle --ci --bundles app --no-sign
 APP="$cargo_output/release/bundle/macos/Arknights Damage Collector.app"
-# Place Mach-O helper executables in Contents/MacOS (Apple bundle layout); Contents/Resources holds only static data.
-/bin/cp -p "$PROJECT_ROOT/macos/build/tauri/MacOS/NativeBridge" "$APP/Contents/MacOS/NativeBridge"
-/bin/cp -p "$PROJECT_ROOT/macos/build/tauri/MacOS/DamageCollector" "$APP/Contents/MacOS/DamageCollector"
+# Verify Tauri externalBin placed both Mach-O helpers in Contents/MacOS and clean any stale files in Resources.
+test -f "$APP/Contents/MacOS/NativeBridge"
+test -f "$APP/Contents/MacOS/DamageCollector"
 /bin/rm -rf "$APP/Contents/Resources/MacOSRuntime/Payload" \
   "$APP/Contents/Resources/MacOSRuntime/NativeBridge" \
   "$APP/Contents/Resources/MacOSRuntime/DamageCollector"

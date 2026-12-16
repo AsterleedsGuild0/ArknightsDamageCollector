@@ -38,7 +38,7 @@ Apple Silicon 使用共用的 Vue/Vuetify/Tauri 前端。原生 AppKit 浮窗包
 
 这个客户端是经过修改的游戏副本，不是官方应用。`Preparation.swift`（保留在仓库中，不编入应用）从本机已安装的官方 iOS 客户端制作它：复制应用包，但不含加密的主可执行文件（`Arknights`）、`_CodeSignature`、`SC_Info`、描述文件和插件；修改包标识；调整框架二进制使其能在 macOS 上运行；加入本项目自己的启动器（`GameLauncher.m`、`GameWindowLayout.m`）和资源库（`ResourceView.c`）；再用应用沙盒和 `get-task-allow` 权限做 ad-hoc 签名。读取器正是凭最后这项权限读取副本的内存。修改并重签客户端副本比只读进程更进一步，可能违反游戏用户协议；官方应用及其容器只被读取。本仓库不包含任何游戏文件。
 
-启动时验证文件哈希、客户端标识、版本及签名，只连接精确路径对应的进程。构建不包含 `Preparation.swift`、`GameLauncher.m`、`GameWindowLayout.m` 或 `ResourceView.c`，先校验既有采集器，再编译新的统计采集器，使用完全相同的权限签名，并在包内清单记录新指纹。构建不会改动已安装的旧采集器或客户端。只读访问不可用时，采集器以代码 66 退出。
+启动时验证文件哈希、客户端标识、版本及签名，只连接精确路径对应的进程。构建不包含 `Preparation.swift`、`GameLauncher.m`、`GameWindowLayout.m` 或 `ResourceView.c`。默认直接从源码编译统计采集器，仅按 `macos/entitlements/collector.plist` 授予 `com.apple.security.cs.debugger` 权限并在包内清单记录指纹；仅在显式提供 `DPS_EXISTING_RESOURCES` 时，才会先校验该目录中的既有采集器与清单再用相同权限重编。构建不会改动已安装的旧采集器或客户端。只读访问不可用时，采集器以代码 66 退出。
 
 ## 统计口径
 

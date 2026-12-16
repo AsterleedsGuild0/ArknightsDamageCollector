@@ -1,4 +1,4 @@
-"""Publish the verified runtime without touching Cargo inputs on an identical build."""
+"""Publish verified runtime trees atomically without touching Cargo inputs on identical builds."""
 
 import filecmp
 import os
@@ -21,26 +21,49 @@ def identical(candidate, current):
     )
 
 
-def publish(staging, name='MacOSRuntime'):
-    candidate = staging / name
-    current = staging.parent / candidate.name
-    if os.path.lexists(current):
-        if identical(candidate, current):
+def backup_name(name):
+    return 'previous' if name == 'MacOSRuntime' else f'previous-{name}'
+
+
+def rollback(staging, committed):
+    for name, current, previous in reversed(committed):
+        if os.path.lexists(current):
+            current.rename(staging / name)
+        if previous is not None and os.path.lexists(previous):
+            previous.rename(current)
+
+
+def publish(staging, *names):
+    targets = names or ('MacOSRuntime',)
+    planned = []
+    for name in targets:
+        candidate = staging / name
+        if not os.path.lexists(candidate):
+            raise FileNotFoundError(candidate)
+        current = staging.parent / name
+        if os.path.lexists(current) and identical(candidate, current):
             print(f'[package] {name} unchanged; kept timestamps')
-            return
-        # Move the entire old tree aside, including files no longer generated.
-        # The caller owns this temporary directory and removes it on exit.
-        previous = staging / ('previous' if name == 'MacOSRuntime' else f'previous-{name}')
-        current.rename(previous)
+            continue
+        planned.append((name, candidate, current))
+
+    committed = []
+    for name, candidate, current in planned:
+        previous = None
         try:
+            if os.path.lexists(current):
+                previous = staging / backup_name(name)
+                current.rename(previous)
             candidate.rename(current)
         except OSError:
-            previous.rename(current)
+            if previous is not None and os.path.lexists(previous) and not os.path.lexists(current):
+                previous.rename(current)
+            rollback(staging, committed)
             raise
-    else:
-        candidate.rename(current)
-    print(f'[package] {name} published')
+        committed.append((name, current, previous))
+
+    for name, _, _ in committed:
+        print(f'[package] {name} published')
 
 
 if __name__ == '__main__':
-    publish(Path(sys.argv[1]), sys.argv[2] if len(sys.argv) > 2 else 'MacOSRuntime')
+    publish(Path(sys.argv[1]), *sys.argv[2:])
