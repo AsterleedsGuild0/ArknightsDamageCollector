@@ -741,6 +741,7 @@ mod tests {
         #[cfg(unix)]
         let mut command = {
             let mut command = Command::new("sh");
+            command.env("ADC_WAIT", if wait_for_eof { "1" } else { "0" });
             command.args(["-c", r#"printf '%s\n' "$ADC_FRAME"; if [ "$ADC_WAIT" = 1 ]; then read -r eof; fi; printf '%s\n' "$ADC_DETAIL" >&2; exit "$ADC_CODE""#]);
             command
         };
@@ -748,14 +749,18 @@ mod tests {
         let mut command = {
             use std::os::windows::process::CommandExt;
             let mut command = Command::new("cmd.exe");
-            command.args(["/d", "/q", "/c"]).raw_arg(
-                "echo %ADC_FRAME%&if %ADC_WAIT%==1 set /p eof=&1>&2 echo %ADC_DETAIL%&exit /b %ADC_CODE%",
-            );
+            command
+                .args(["/d", "/q", "/c"])
+                .raw_arg("echo %ADC_FRAME%&");
+            // A false cmd.exe IF can skip the rest of the command line, including EXIT.
+            if wait_for_eof {
+                command.raw_arg("set /p eof=&");
+            }
+            command.raw_arg("1>&2 echo %ADC_DETAIL%&exit /b %ADC_CODE%");
             command
         };
         command
             .env("ADC_FRAME", r#"live {"phase":"live","revision":1,"total":1020,"groupState":"active","round":1,"rows":[]}"#)
-            .env("ADC_WAIT", if wait_for_eof { "1" } else { "0" })
             .env("ADC_CODE", code.to_string())
             .env("ADC_DETAIL", detail);
         Overlay::spawn(id, Path::new(OVERLAY_EXE), command, feed, |_| {}).unwrap()
@@ -825,6 +830,15 @@ mod tests {
         assert_eq!(final_frame["phase"], "error");
         assert!(final_frame["diagnostic"].is_null());
         assert_eq!(final_frame["detail"], "upstream error");
+
+        let (next, input) = bridge(&session.live, 2, true, 0, "clean exit");
+        await_live(&events);
+        drop(input);
+        session.finish(next).unwrap();
+        let stopped = events.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(stopped["overlayId"], 2);
+        assert_eq!(stopped["phase"], "stopped");
+        assert!(stopped["detail"].is_null() && stopped["diagnostic"].is_null());
     }
 
     #[test]
