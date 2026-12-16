@@ -67,7 +67,7 @@ const display = computed(() => {
   if (isOpacity.value) return `${Math.round(value.value * 100)}%`;
   if (props.field === 'windowSeconds') return t('settings.keepSeconds', { seconds: value.value });
   if (props.field === 'maxRows') return t('widgets.rowsValue', { count: value.value });
-  if (props.field === 'sampleHz' || props.field === 'refreshHz') return `${value.value} Hz`;
+  if (props.field.endsWith('Hz')) return `${value.value} Hz`;
   if (isOffsetY.value) return `${value.value > 0 ? `+${value.value}` : value.value} px`;
   if (
     props.field === 'size' ||

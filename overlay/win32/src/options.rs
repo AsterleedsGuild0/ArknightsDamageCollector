@@ -20,8 +20,9 @@ pub const USAGE: &str = "Usage: arknights-damage-overlay [--collector <exe>] [--
     The overlay starts the collector in the background without terminal I/O, so it will not\n\
     ask unless this option is passed. The GUI passes it automatically.\n\
     --config: path to a JSON file containing the GUI's `overlay` object; missing fields use defaults.\n\
-    `sampleHz` sets collector sampling (default 50), `refreshHz` sets widget refresh (default\n\
-    25); both range from 1 to 100 Hz. `recordCaptures` also saves JSONL to disk when true\n\
+     `sampleHz` sets statistics sampling (default 50), `cameraHz` sets camera sampling (default\n\
+     60), and `refreshHz` sets widget refresh (default 25). All three are independent and range\n\
+     from 1 to 100 Hz. `recordCaptures` also saves JSONL to disk when true\n\
     (default false). The live stream works without any capture files.\n\
     --lang: language of the widgets, tray menu and messages (default: the Windows display\n\
     language if it is Simplified Chinese, else English).\n\

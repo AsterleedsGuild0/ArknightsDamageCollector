@@ -182,6 +182,9 @@ const zhCN: Messages = {
     keepSeconds: '{seconds} 秒',
     sampleHz: '战斗采样频率',
     sampleHint: '每秒读取战斗数据的次数。频率越高，CPU 负载越大；如果开启记录，文件也可能更大。',
+    cameraHz: '镜头采样频率',
+    cameraHint:
+      '独立采样镜头，计算干员标签的屏幕位置。标签仍按浮窗刷新频率重绘。调高此项不会增加伤害采样次数或存档快照数量。',
     refreshHz: '浮窗刷新频率',
     refreshHint: '限制浮窗每秒重绘的次数。提高上限可能增加 CPU 负载，但不会增加采样次数。',
     recordCaptures: '保存战斗历史到磁盘',

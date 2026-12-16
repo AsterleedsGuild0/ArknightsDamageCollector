@@ -2,6 +2,7 @@
 //! observations follow the collector; widget painting and game-window placement have their own clock.
 use crate::{
     camera::Camera,
+    camera_link::Link,
     capture::{self, Board, UnitTile},
     collector::Collector,
     config::{self, Config, WidgetId},
@@ -10,7 +11,7 @@ use crate::{
     options::{self, Command},
     paint::Painter,
     placement::{self, Drag},
-    protocol::{STOP, interval},
+    protocol::{STOP, frame_timer, interval, next_tick},
     text,
     view::{self, Picture, Rect},
     wide,
@@ -35,10 +36,7 @@ use windows_sys::Win32::{
     Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType},
     System::{
         LibraryLoader::GetModuleHandleW,
-        Threading::{
-            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateMutexW, CreateWaitableTimerExW,
-            GetCurrentThreadId, INFINITE, SetWaitableTimer, TIMER_ALL_ACCESS,
-        },
+        Threading::{CreateMutexW, GetCurrentThreadId, INFINITE, SetWaitableTimer},
     },
     UI::{
         HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
@@ -136,10 +134,13 @@ pub fn main() {
     let _tray = controller.and_then(Tray::add);
 
     let thread_id = message_thread();
+    let (camera_token, camera_link) = Link::create(config.camera_hz)
+        .unwrap_or_else(|error| fail(&text::cannot_create_camera_link(error)));
     let collector = Collector::spawn(
         &collector_exe,
         &output,
         &config,
+        camera_token,
         options.allow_uac,
         move || {
             wake(thread_id);
@@ -154,6 +155,7 @@ pub fn main() {
         paused: None,
         live_output: capture::LiveOutput::default(),
         collector,
+        camera_link,
         problem: None,
         board: Board::new(keep(&config)),
         sample: Board::sample(),
@@ -240,6 +242,7 @@ struct App {
     paused: Option<Board>,
     live_output: capture::LiveOutput,
     collector: Collector,
+    camera_link: Link,
     /// A pipe failure. Drain the child so a more specific final diagnostic can take precedence.
     problem: Option<String>,
     board: Board,
@@ -442,6 +445,9 @@ impl App {
         let now = Instant::now();
         if config.sample_hz != self.config.sample_hz {
             self.next_status = now;
+        }
+        if config.camera_hz != self.config.camera_hz {
+            self.camera_link.set_hz(config.camera_hz);
         }
         if config.refresh_hz != self.config.refresh_hz {
             self.next_frame = now;
@@ -811,19 +817,21 @@ impl App {
         {
             fail(&text::cannot_draw_widget(error));
         }
-        // Use the camera from the same sample as the tiles, never a previous view.
+        // Read after painting: head windows can move even when every picture is unchanged.
         let heads = &self.config.widgets.heads;
         let lift = f64::from(heads.offset_y * base * heads.scale);
-        let camera = board
-            .placement()
-            .filter(|_| heads.enabled)
-            .and_then(|placement| {
-                Camera::battle(
-                    placement,
-                    client.right - client.left,
-                    client.bottom - client.top,
-                )
-            });
+        let camera =
+            board
+                .keyed_placement()
+                .filter(|_| heads.enabled)
+                .and_then(|(key, placement)| {
+                    Camera::battle(
+                        placement,
+                        self.camera_link.latest(*key),
+                        client.right - client.left,
+                        client.bottom - client.top,
+                    )
+                });
         for (unit, window) in &mut game.heads {
             let (Some(unit), Some(camera), Some((width, height))) =
                 (unit.as_ref(), camera.as_ref(), window.size())
@@ -903,27 +911,6 @@ impl Drop for Popup {
         // SAFETY: This is the menu returned by CreatePopupMenu, owned only by this guard.
         unsafe { DestroyMenu(self.0) };
     }
-}
-
-/// Keep the clock in phase; skip elapsed ticks rather than busy-looping to catch up.
-fn next_tick(previous: Instant, period: Duration, finished: Instant) -> Instant {
-    let remainder = finished.saturating_duration_since(previous).as_nanos() % period.as_nanos();
-    finished + (period - Duration::from_nanos(remainder as u64))
-}
-
-fn frame_timer() -> Option<OwnedHandle> {
-    // SAFETY: Null attributes and name create an anonymous timer. Older Windows/Wine can use
-    // the regular message wait timeout if it does not support high-resolution waitable timers.
-    let handle = unsafe {
-        CreateWaitableTimerExW(
-            null(),
-            null(),
-            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-            TIMER_ALL_ACCESS,
-        )
-    };
-    // SAFETY: A non-null return is a new owned handle.
-    (!handle.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
 fn wait_until(deadline: Instant, timer: Option<&OwnedHandle>) {

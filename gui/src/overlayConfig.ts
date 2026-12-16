@@ -23,6 +23,7 @@ const positioned = { ...common, dock: Number(dockModes.inside), dockY: -1 };
 export const overlayDefaults = {
   keepSeconds: 0,
   sampleHz: 50,
+  cameraHz: 60,
   refreshHz: 25,
   recordCaptures: false,
   widgets: {
@@ -94,6 +95,7 @@ const hzRange = { min: 1, max: 100, step: 1 };
 /** Bounds shared by settings normalization and the slider controls. */
 export const ranges = {
   sampleHz: hzRange,
+  cameraHz: hzRange,
   refreshHz: hzRange,
   scale: { min: 0.25, max: 4, step: 0.05 },
   opacity: { min: 0.1, max: 1, step: 0.05 },

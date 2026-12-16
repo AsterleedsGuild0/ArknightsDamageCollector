@@ -196,6 +196,13 @@ function choosePreset(value: OverlayPreset | null) {
         class="mb-3"
       />
       <WidgetSlider
+        v-model="config.cameraHz"
+        field="cameraHz"
+        :label="t('settings.cameraHz')"
+        :hint="t('settings.cameraHint')"
+        class="mb-3"
+      />
+      <WidgetSlider
         v-model="config.refreshHz"
         field="refreshHz"
         :label="t('settings.refreshHz')"

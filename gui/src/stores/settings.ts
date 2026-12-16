@@ -198,6 +198,7 @@ export const useSettingsStore = defineStore('settings', () => {
       const { isMacos } = useLiveStore();
       if (isMacos) {
         delete sent.overlay.sampleHz;
+        delete sent.overlay.cameraHz;
         delete sent.overlay.refreshHz;
         delete sent.overlay.recordCaptures;
       }
@@ -233,8 +234,8 @@ export const useSettingsStore = defineStore('settings', () => {
       if (isMacos && draft.value) {
         // A file copied from Windows can have settings that macOS cannot edit.
         // Follow the receipt for those fields, including on reset or undo.
-        const { sampleHz, refreshHz, recordCaptures } = overlay;
-        Object.assign(draft.value.overlay, { sampleHz, refreshHz, recordCaptures });
+        const { sampleHz, cameraHz, refreshHz, recordCaptures } = overlay;
+        Object.assign(draft.value.overlay, { sampleHz, cameraHz, refreshHz, recordCaptures });
       }
       saved.value = { ...result.settings, overlay };
       if (restore?.scope === 'overlay') reset.value = undo ? null : { sequence: result.sequence };

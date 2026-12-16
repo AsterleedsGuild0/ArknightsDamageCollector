@@ -6,6 +6,9 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod camera;
+#[cfg(windows)]
+#[path = "../../../src/camera_link.rs"]
+pub mod camera_link;
 mod capture;
 #[cfg(any(windows, test))]
 #[path = "../../../src/clients.rs"]

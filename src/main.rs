@@ -2,15 +2,17 @@
 compile_error!("This collector targets Windows x86-64. The JSONL format is platform-independent.");
 
 mod battle;
+pub mod camera_link;
 mod protocol;
 mod record;
+mod sampling;
 mod uac;
 mod windows;
 mod worker;
 
-use battle::Decoder;
 use protocol::{Event, Phase};
 use record::{Observation, Recorder, RoundHistory};
+use sampling::{CameraConfig, Sampler};
 use std::{
     env,
     ffi::OsString,
@@ -227,24 +229,45 @@ fn poll(
     allow_uac: bool,
     mut sample_hz: u32,
 ) -> io::Result<()> {
-    let mut monitor = Monitor::new(allow_uac);
+    let camera = if overlay {
+        let token = env::var(camera_link::ENV).map_err(io::Error::other)?;
+        Some(camera_link::decode(&token).map_err(|e| stage("camera_link", e))?)
+    } else {
+        None
+    };
+    let mut monitor = Monitor::new(allow_uac, camera);
     let mut reporter = Reporter {
         overlay,
         last_notice: None,
     };
     let input = io::stdin();
-    while !stopped.load(Ordering::Acquire) {
+    let mut stopping = false;
+    loop {
         let started = Instant::now();
-        if overlay {
+        stopping |= stopped.load(Ordering::Acquire);
+        if overlay && !stopping {
             let mut commands = [0; 64];
             let n = uac::read_available(&input, &mut commands, 1)
                 .map_err(|error| stage("overlay_control", error))?;
-            if controls(&commands[..n], &mut sample_hz, recorder)?.is_break() {
-                break;
-            }
+            stopping = controls(&commands[..n], &mut sample_hz, recorder)?.is_break();
         }
-        let target = windows::discover().map_err(|error| stage("discover_process", error))?;
-        monitor.step(target, recorder, &mut reporter, sample_hz)?;
+        // Once attached the producer owns discovery. Drain its ordered observations
+        // before retiring the stream, even when Stop arrives during a long write.
+        let target = match &monitor.active {
+            Some(Attached {
+                pid,
+                source: Source::Local(_) | Source::Elevated(_),
+                ..
+            }) => Target::Game(*pid),
+            _ if stopping => break,
+            _ => windows::discover().map_err(|error| stage("discover_process", error))?,
+        };
+        monitor.step(
+            target,
+            recorder,
+            &mut reporter,
+            if stopping { 0 } else { sample_hz },
+        )?;
         let phase = monitor
             .active
             .as_ref()
@@ -257,10 +280,14 @@ fn poll(
                 .flush()
                 .map_err(|error| stage("write_capture", error))?;
         }
-        let interval = if monitor.active.is_some() {
-            protocol::interval(sample_hz)
-        } else {
-            DISCOVERY_INTERVAL
+        if stopping && monitor.active.is_none() {
+            break;
+        }
+        let interval = match monitor.active.as_ref().map(|s| &s.source) {
+            Some(Source::Local(_)) => sampling::CONTROL_POLL,
+            Some(Source::Elevated(_)) if stopping => Duration::from_millis(5),
+            Some(_) => protocol::interval(sample_hz).min(sampling::CONTROL_POLL),
+            None => DISCOVERY_INTERVAL,
         };
         thread::park_timeout(interval.saturating_sub(started.elapsed()));
     }
@@ -364,7 +391,7 @@ fn write_event(mut out: impl Write, overlay: bool, event: Event) -> io::Result<(
 
 enum Source {
     Attaching,
-    Local(Game, Decoder),
+    Local(Sampler),
     Elevated(uac::Session),
 }
 
@@ -497,15 +524,17 @@ struct Monitor {
     rejected: Option<u32>,
     stream_id: u64,
     consent: Consent,
+    camera: Option<[u8; 16]>,
 }
 
 impl Monitor {
-    fn new(allow_uac: bool) -> Self {
+    fn new(allow_uac: bool, camera: Option<[u8; 16]>) -> Self {
         Self {
             active: None,
             rejected: None,
             stream_id: 0,
             consent: Consent(allow_uac),
+            camera,
         }
     }
 
@@ -550,7 +579,16 @@ impl Monitor {
         let session = self.active.as_mut().expect("allocated or reused above");
         if matches!(session.source, Source::Attaching) {
             session.source = match Game::attach(pid) {
-                Ok(Some(game)) => Source::Local(game, Decoder::default()),
+                Ok(Some(game)) => {
+                    let camera = self.camera.map(|token| CameraConfig {
+                        token,
+                        stream_id: session.stream.id,
+                    });
+                    Source::Local(
+                        Sampler::start(pid, game, sample_hz, camera)
+                            .map_err(|e| stage("start_sampler", e))?,
+                    )
+                }
                 Ok(None) => Source::Attaching,
                 Err(failure) => {
                     if failure.error.kind() == io::ErrorKind::Unsupported {
@@ -568,7 +606,12 @@ impl Monitor {
                         "{}; asking Windows for consent to start the read-only worker once.",
                         stage(failure.stage, failure.error)
                     );
-                    let worker = uac::Session::launch(pid).map_err(|error| {
+                    session.stream.connect_worker(&mut self.stream_id);
+                    let camera = self.camera.map(|token| CameraConfig {
+                        token,
+                        stream_id: session.stream.id,
+                    });
+                    let worker = uac::Session::launch(pid, camera).map_err(|error| {
                         if error.raw_os_error() == Some(1223) {
                             // The overlay rewords this message by its text
                             // (`overlay/win32/src/text.rs`).
@@ -580,14 +623,13 @@ impl Monitor {
                             stage("uac_launch", error)
                         }
                     })?;
-                    session.stream.connect_worker(&mut self.stream_id);
                     reporter.notice(Notice::ElevatedConnecting);
                     Source::Elevated(worker)
                 }
             };
         }
         let mut stdout = reporter.overlay.then(io::stdout);
-        let append = |stream, seq, obs: &Observation| {
+        let mut append = |stream, seq, obs: &Observation| {
             recorder.publish(
                 stream,
                 seq,
@@ -595,21 +637,32 @@ impl Monitor {
                 stdout.as_mut().map(|out| out as &mut dyn Write),
             )
         };
-        let emit = |event| reporter.event(event);
+        let mut emit = |event| reporter.event(event);
         let result = match &mut session.source {
             Source::Attaching => session
                 .stream
                 .dispatch([Ok(Message::Waiting)], emit, append)?,
-            Source::Local(game, decoder) => {
-                let messages = match worker::sample(game, decoder) {
-                    Ok(messages) => messages,
-                    Err(error) if error.kind() == io::ErrorKind::Unsupported => {
-                        self.reject(pid, stage("sample_frame", error), reporter);
-                        return Ok(());
+            Source::Local(sampler) => {
+                sampler.set_rate(sample_hz);
+                let mut outcome = ControlFlow::Continue(());
+                for _ in 0..sampling::BATCH {
+                    let message = match sampler.next() {
+                        Ok(Some(message)) => message,
+                        Ok(None) => break,
+                        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                            self.reject(pid, stage("sample_frame", error), reporter);
+                            return Ok(());
+                        }
+                        Err(error) => return Err(stage("sample_frame", error)),
+                    };
+                    outcome = session
+                        .stream
+                        .dispatch([Ok(message)], &mut emit, &mut append)?;
+                    if outcome.is_break() {
+                        break;
                     }
-                    Err(error) => return Err(stage("sample_frame", error)),
-                };
-                session.stream.dispatch(messages.map(Ok), emit, append)?
+                }
+                outcome
             }
             Source::Elevated(pipe) => {
                 let messages = std::iter::from_fn(|| {
@@ -617,7 +670,7 @@ impl Monitor {
                         .map_err(|error| stage("uac_channel", error))
                         .transpose()
                 })
-                .take(8);
+                .take(sampling::BATCH);
                 session.stream.dispatch(messages, emit, append)?
             }
         };

@@ -200,6 +200,7 @@ test('a drag updates saved docking without overwriting pending edits', () => {
 const customized = {
   keepSeconds: 180,
   sampleHz: 75,
+  cameraHz: 90,
   refreshHz: 40,
   recordCaptures: true,
   widgets: {
@@ -224,15 +225,18 @@ function receipt(args, sequence, overlay = args.settings.overlay, deliveryError 
 
 test('legacy settings save independent rates and require an opt-in for recording', async () => {
   const store = freshSettings({ keepSeconds: 90 });
-  expect(store.draft.overlay).toMatchObject({ sampleHz: 50, refreshHz: 25, recordCaptures: false });
-  store.draft.overlay.refreshHz = 1;
+  const defaults = { sampleHz: 50, cameraHz: 60, refreshHz: 25, recordCaptures: false };
+  expect(store.draft.overlay).toMatchObject(defaults);
   store.draft.overlay.sampleHz = 100;
+  store.draft.overlay.cameraHz = 72;
+  store.draft.overlay.refreshHz = 1;
   store.draft.overlay.recordCaptures = true;
-  expect(store.saved.overlay).toMatchObject({ sampleHz: 50, refreshHz: 25, recordCaptures: false });
+  expect(store.saved.overlay).toMatchObject(defaults);
   onSave = (args) => receipt(args, 1);
   expect(await store.save()).toBe(true);
   expect(store.saved.overlay).toMatchObject({
     sampleHz: 100,
+    cameraHz: 72,
     refreshHz: 1,
     recordCaptures: true,
     keepSeconds: 90,
@@ -241,23 +245,28 @@ test('legacy settings save independent rates and require an opt-in for recording
 });
 
 test('sampling and redraw controls normalize hand-edited values to whole Hz within range', () => {
-  expect(fillOverlay({ sampleHz: -1, refreshHz: 101 })).toMatchObject({
+  expect(fillOverlay({ sampleHz: -1, cameraHz: 0, refreshHz: 101 })).toMatchObject({
     sampleHz: 1,
+    cameraHz: 1,
     refreshHz: 100,
   });
-  expect(fillOverlay({ sampleHz: 20.8, refreshHz: 30.2 })).toMatchObject({
+  expect(fillOverlay({ sampleHz: 20.8, cameraHz: 89.6, refreshHz: 30.2 })).toMatchObject({
     sampleHz: 21,
+    cameraHz: 90,
     refreshHz: 30,
   });
-  expect(fillOverlay({ sampleHz: '75', refreshHz: null, recordCaptures: 'true' })).toMatchObject({
+  expect(fillOverlay({ cameraHz: 120 }).cameraHz).toBe(100);
+  const invalid = { sampleHz: '75', cameraHz: '80', refreshHz: null, recordCaptures: 'true' };
+  expect(fillOverlay(invalid)).toMatchObject({
     sampleHz: 50,
+    cameraHz: 60,
     refreshHz: 25,
     recordCaptures: false,
   });
 });
 
 test('saving macOS settings clears hidden imported capture options without leaving a dirty draft', async () => {
-  const store = freshSettings({ sampleHz: 75, refreshHz: 40, recordCaptures: true });
+  const store = freshSettings({ sampleHz: 75, cameraHz: 90, refreshHz: 40, recordCaptures: true });
   useLiveStore().platform = 'macos';
   store.draft.overlay.keepSeconds = 60;
   let submitted;
@@ -267,6 +276,7 @@ test('saving macOS settings clears hidden imported capture options without leavi
   };
   expect(await store.save()).toBe(true);
   expect(submitted).not.toHaveProperty('sampleHz');
+  expect(submitted).not.toHaveProperty('cameraHz');
   expect(submitted).not.toHaveProperty('refreshHz');
   expect(submitted).not.toHaveProperty('recordCaptures');
   expect(store.dirty).toBe(false);
@@ -355,6 +365,7 @@ test('overlay defaults reset widgets, retention and rates, with undo preserving 
   const store = freshSettings(customized);
   store.draft.outputDir = '/pending';
   store.draft.overlay.sampleHz = 12;
+  store.draft.overlay.cameraHz = 97;
   store.draft.overlay.widgets.curve.dock = 2;
   store.draft.overlay.widgets.meter.opacity = 0.2;
   const writes = [];
@@ -377,6 +388,7 @@ test('overlay defaults reset widgets, retention and rates, with undo preserving 
   expect(store.draft.overlay.widgets.curve.dock).toBe(2);
   expect(store.draft.overlay.widgets.meter.opacity).toBe(0.2);
   expect(store.draft.overlay.sampleHz).toBe(12);
+  expect(store.draft.overlay.cameraHz).toBe(97);
   expect(store.draft.outputDir).toBe('/pending');
   expect(store.dirty).toBe(true);
   const staleUndo = await store.restoreOverlayDefaults();

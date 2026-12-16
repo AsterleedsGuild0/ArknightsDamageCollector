@@ -376,6 +376,13 @@ pub fn collector_stop_timeout() -> &'static str {
     )
 }
 
+pub fn cannot_create_camera_link(error: impl Display) -> String {
+    text!(
+        format!("Cannot create shared memory for camera updates: {error}"),
+        format!("无法为相机更新创建共享内存：{error}"),
+    )
+}
+
 pub fn cannot_start(program: &Path, error: impl Display) -> String {
     text!(
         format!("Cannot start {}: {error}", program.display()),

@@ -2,7 +2,7 @@
 //!
 //! Tile spacing and elevation follow Arknights-Tile-Pos (MIT,
 //! https://github.com/yuanyan3060/Arknights-Tile-Pos). The screenshot fits are used
-//! only when this placement has no sampled camera.
+//! only when the camera reader verifies the current placement but has no pose.
 use crate::capture::{Placement, UnitTile};
 use crate::protocol::CameraPose;
 use std::ops::RangeInclusive;
@@ -75,7 +75,14 @@ fn calibrated(placement: &Placement) -> Option<CameraPose> {
 }
 
 impl Camera {
-    pub fn battle(placement: &Placement, width: i32, height: i32) -> Option<Self> {
+    pub fn battle(
+        placement: &Placement,
+        latest: Option<Option<CameraPose>>,
+        width: i32,
+        height: i32,
+    ) -> Option<Self> {
+        // An absent publication cannot authorize a projection, not even the fixed view.
+        let pose = latest?;
         if placement.units.is_empty()
             || (placement.width, placement.height) != MAP
             || height <= 0
@@ -87,7 +94,7 @@ impl Camera {
         {
             return None;
         }
-        let pose = placement.camera.or_else(|| calibrated(placement))?;
+        let pose = pose.or_else(|| calibrated(placement))?;
         if !pose.valid() {
             return None;
         }
@@ -172,7 +179,6 @@ mod tests {
             width,
             height,
             units: vec![unit(row, 5)],
-            camera: None,
         }
     }
 
@@ -184,7 +190,7 @@ mod tests {
             36,
             30,
         );
-        let camera = Camera::battle(&season, 5120, 2160).unwrap();
+        let camera = Camera::battle(&season, Some(None), 5120, 2160).unwrap();
         // Health bar centers found in a 5120×2160 capture of the m01 board.
         for (row, col, x, y) in [
             (30, 3, 2148.5, 816.0),
@@ -198,7 +204,7 @@ mod tests {
             assert!((240.0..280.0).contains(&spot.tile), "tile {}", spot.tile);
         }
         // The same view at another size scales with it.
-        let small = Camera::battle(&season, 2560, 1080)
+        let small = Camera::battle(&season, Some(None), 2560, 1080)
             .unwrap()
             .spot(&unit(31, 4))
             .unwrap();
@@ -213,7 +219,7 @@ mod tests {
             36,
             16,
         );
-        let camera = Camera::battle(&arena, 3199, 1349).unwrap();
+        let camera = Camera::battle(&arena, Some(None), 3199, 1349).unwrap();
         // Health bar centers found in a 3199×1349 capture of an arena battle.
         for (row, col, height, x, y) in [
             (15, 6, 0, 1086.0, 562.0),
@@ -257,7 +263,7 @@ mod tests {
                     ..unit(row, col)
                 })
                 .into();
-            let camera = Camera::battle(&board, 5110, 2150).unwrap();
+            let camera = Camera::battle(&board, Some(None), 5110, 2150).unwrap();
             for (unit, (_, _, _, x, y)) in board.units.iter().zip(bars) {
                 let spot = camera.spot(unit).unwrap();
                 assert!((spot.x - x).abs() < 4.0 && (spot.y - y).abs() < 4.0);
@@ -270,9 +276,9 @@ mod tests {
         let level = "Activities/ACT3AUTOCHESS/level_act3autochess_m06";
         let mut board = placement(level, 55, 36, 4);
         board.units = vec![unit(4, 39), unit(3, 5)];
-        assert!(Camera::battle(&board, 5110, 2150).is_none());
+        assert!(Camera::battle(&board, Some(None), 5110, 2150).is_none());
         board.units[1] = unit(25, 29);
-        assert!(Camera::battle(&board, 5110, 2150).is_none());
+        assert!(Camera::battle(&board, Some(None), 5110, 2150).is_none());
     }
 
     fn sampled(position: [f32; 3]) -> CameraPose {
@@ -284,8 +290,8 @@ mod tests {
     }
 
     #[test]
-    fn follows_details_and_return_instead_of_using_the_fixed_view() {
-        let mut board = placement(
+    fn follows_details_and_return_without_another_placement_or_a_stale_fallback() {
+        let board = placement(
             "Activities/ACT3AUTOCHESS/level_act3autochess_m01",
             55,
             36,
@@ -298,8 +304,7 @@ mod tests {
             ([-20.000_002, -20.31, -9.26], 926.73, 274.53),
             ([-22.399_992, -19.510_002, -9.26], 1222.75, 354.51),
         ] {
-            board.camera = Some(sampled(position));
-            let spot = Camera::battle(&board, 2600, 1080)
+            let spot = Camera::battle(&board, Some(Some(sampled(position))), 2600, 1080)
                 .unwrap()
                 .spot(&tile)
                 .unwrap();
@@ -308,8 +313,13 @@ mod tests {
                 "{spot:?}"
             );
         }
-        board.camera.as_mut().unwrap().rotation = [0.0; 4];
-        assert!(Camera::battle(&board, 2600, 1080).is_none());
+        let invalid = CameraPose {
+            rotation: [0.0; 4],
+            ..sampled([-22.4, -19.51, -9.26])
+        };
+        assert!(Camera::battle(&board, Some(Some(invalid)), 2600, 1080).is_none());
+        assert!(Camera::battle(&board, None, 2600, 1080).is_none());
+        assert!(Camera::battle(&board, Some(None), 2600, 1080).is_some());
     }
 
     #[test]
@@ -321,14 +331,13 @@ mod tests {
             22,
         );
         board.units = vec![unit(22, 22), unit(22, 33)];
-        assert!(Camera::battle(&board, 1920, 1080).is_none());
+        assert!(Camera::battle(&board, Some(None), 1920, 1080).is_none());
         for (position, visible) in [
             ([-5.4, -11.51, -8.76], [true, false]),
             ([0.0, -12.81, -11.76], [true, true]),
             ([5.6, -11.51, -8.76], [false, true]),
         ] {
-            board.camera = Some(sampled(position));
-            let camera = Camera::battle(&board, 1920, 1080).unwrap();
+            let camera = Camera::battle(&board, Some(Some(sampled(position))), 1920, 1080).unwrap();
             for (unit, visible) in board.units.iter().zip(visible) {
                 assert_eq!(camera.spot(unit).is_some(), visible);
             }
@@ -339,18 +348,18 @@ mod tests {
     fn places_nothing_on_unfitted_maps_rows_or_narrow_windows() {
         let level = "Activities/ACT3AUTOCHESS/level_act3autochess_m05";
         let season = placement(level, 55, 36, 31);
-        assert!(Camera::battle(&season, 1920, 1080).is_some());
-        assert!(Camera::battle(&season, 1920, 1200).is_none());
+        assert!(Camera::battle(&season, Some(None), 1920, 1080).is_some());
+        assert!(Camera::battle(&season, Some(None), 1920, 1200).is_none());
         let other = placement("Obt/Main/level_main_01-07", 55, 36, 31);
-        assert!(Camera::battle(&other, 1920, 1080).is_none());
+        assert!(Camera::battle(&other, Some(None), 1920, 1080).is_none());
         let size = placement("Activities/ACT3AUTOCHESS/x", 40, 36, 31);
-        assert!(Camera::battle(&size, 1920, 1080).is_none());
+        assert!(Camera::battle(&size, Some(None), 1920, 1080).is_none());
         // Rows no view was fitted to, a board split across two views, and an empty board.
-        assert!(Camera::battle(&placement(level, 55, 36, 25), 1920, 1080).is_none());
+        assert!(Camera::battle(&placement(level, 55, 36, 25), Some(None), 1920, 1080).is_none());
         let mut split = placement(level, 55, 36, 31);
         split.units.push(unit(16, 5));
-        assert!(Camera::battle(&split, 1920, 1080).is_none());
+        assert!(Camera::battle(&split, Some(None), 1920, 1080).is_none());
         split.units.clear();
-        assert!(Camera::battle(&split, 1920, 1080).is_none());
+        assert!(Camera::battle(&split, Some(None), 1920, 1080).is_none());
     }
 }

@@ -1,6 +1,7 @@
 //! The child belongs to the overlay's kill-on-close job from creation. Snapshots arrive on its
 //! stdout, independently of optional disk recording or the rate at which widgets are painted.
 use crate::{
+    camera_link,
     capture::{Board, Entry, Input},
     config::Config,
     protocol::OVERLAY_ENV,
@@ -44,6 +45,7 @@ impl Collector {
         exe: &Path,
         output: &Path,
         config: &Config,
+        camera_token: [u8; 16],
         allow_uac: bool,
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
@@ -59,6 +61,7 @@ impl Collector {
         let mut command = Command::new(exe);
         command
             .env(OVERLAY_ENV, "1")
+            .env(camera_link::ENV, camera_link::encode(camera_token))
             .arg("--output-dir")
             .arg(output)
             .arg("--sample-hz")

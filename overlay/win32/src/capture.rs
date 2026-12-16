@@ -1,6 +1,6 @@
 //! Reconciles one collector child's status and snapshot pipes. Both identify the same polls
 //! by `(stream_id, sequence)`. Rows are cumulative snapshots, never deltas.
-use crate::protocol::{Event, MAX_SAMPLE_GAP_SECONDS, Phase, SCHEMA_VERSION};
+use crate::protocol::{CameraKey, Event, MAX_SAMPLE_GAP_SECONDS, Phase, SCHEMA_VERSION, board_key};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -37,9 +37,6 @@ pub struct Placement {
     pub width: u32,
     pub height: u32,
     pub units: Vec<UnitTile>,
-    // Only the native overlay projects labels; keep the GUI's live payload unchanged.
-    #[serde(skip_serializing)]
-    pub camera: Option<crate::protocol::CameraPose>,
 }
 
 /// An operator's tile: `col` from the left and `row` from the top, and its height type.
@@ -280,7 +277,7 @@ pub struct Board {
     /// Minimum snapshot position required for live rates and active status.
     fresh_from: Position,
     samples: VecDeque<Sample>,
-    placement: Option<Placement>,
+    placement: Option<(CameraKey, Placement)>,
     keep: Option<Duration>,
     retention: Option<Retention>,
 }
@@ -458,13 +455,31 @@ impl Board {
             damage.insert(key.clone(), c.damage());
             healing.insert(key.clone(), c.healing);
         }
-        self.placement = entry.board.filter(|board| {
-            phase == Phase::Capturing
-                && board.valid()
-                && self.latest_event().is_some_and(|event| {
-                    event.phase == Phase::Capturing && event.position() == position
-                })
-        });
+        self.placement = entry
+            .board
+            .filter(|board| {
+                phase == Phase::Capturing
+                    && board.valid()
+                    && self.latest_event().is_some_and(|event| {
+                        event.phase == Phase::Capturing && event.position() == position
+                    })
+            })
+            .map(|placement| {
+                let key = CameraKey {
+                    stream_id: entry.stream_id,
+                    round_marker: entry.round_marker,
+                    board: board_key(
+                        &placement.level,
+                        placement.width,
+                        placement.height,
+                        placement
+                            .units
+                            .iter()
+                            .map(|u| (u.key.as_str(), u.col, u.row, u.height)),
+                    ),
+                };
+                (key, placement)
+            });
         self.push(Sample {
             sequence: entry.sequence,
             estimated: entry.estimated,
@@ -854,6 +869,10 @@ impl Board {
 
     /// Only fresh tiles from a currently recording local frame may be projected onto the game.
     pub fn placement(&self) -> Option<&Placement> {
+        self.keyed_placement().map(|(_, placement)| placement)
+    }
+
+    pub fn keyed_placement(&self) -> Option<&(CameraKey, Placement)> {
         self.placement.as_ref()
     }
 
@@ -1404,10 +1423,12 @@ mod tests {
     }
 
     #[test]
-    fn camera_updates_replace_the_same_tick_and_do_not_survive_a_missing_pose() {
+    fn camera_key_follows_accepted_tiles_not_the_jsonl_pose_or_sequence() {
         let mut board = Board::new(None);
         let now = Instant::now();
         observe(&mut board, live(1, 1), 1.0, 100.0, now);
+        let first = board.keyed_placement().unwrap().0;
+        let mut key = None;
         for (i, x) in [Some(-22.4), Some(-20.0), Some(-22.4), None]
             .into_iter()
             .enumerate()
@@ -1422,11 +1443,25 @@ mod tests {
                 });
             }
             board.observe(serde_json::from_value(value).unwrap(), now);
-            let placement = board.placement().unwrap();
-            assert_eq!(placement.camera.map(|p| p.position[0]), x);
+            let current = board.keyed_placement().unwrap().0;
+            assert_ne!(current.board, first.board);
+            assert_eq!(current, *key.get_or_insert(current));
             assert_eq!(board.samples.len(), 2);
             assert_eq!(board.rows()[0].dps, Some(50.0));
         }
+        let next = Event {
+            stream_id: 2,
+            ..live(4, 2)
+        };
+        observe(&mut board, next, 0.0, 1.0, now);
+        let replacement = board.keyed_placement().unwrap().0;
+        assert_eq!(replacement.board, key.unwrap().board);
+        assert_eq!((replacement.stream_id, replacement.round_marker), (2, 2));
+        assert!(board.freeze().keyed_placement().is_none());
+        board.follow(event(5, 0, Phase::Spectating), now);
+        assert_eq!(board.keyed_placement().unwrap().0, replacement);
+        board.disconnect(2, now);
+        assert!(board.keyed_placement().is_none());
     }
 
     #[test]
@@ -1937,7 +1972,7 @@ mod tests {
             assert_eq!(delayed.total_healing, Some(150.0));
             assert!(delayed.recent_dps.is_none() && delayed.recent_hps.is_none());
             assert!(delayed.rows[0].recent_dps.is_none() && delayed.rows[0].recent_hps.is_none());
-            assert!(delayed.board.is_none() && board.placement().is_none());
+            assert!(delayed.board.is_none() && board.keyed_placement().is_none());
             assert!(board.recent_dps().is_none() && board.recent_hps().is_none());
             board.follow(live(3, 1), later);
             assert_ne!(board.live_phase(true), "live");

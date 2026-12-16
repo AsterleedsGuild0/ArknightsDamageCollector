@@ -57,7 +57,7 @@ use windows_sys::{
     core::w,
 };
 
-use crate::worker::Message;
+use crate::{protocol, sampling::CameraConfig, worker::Message};
 
 pub(crate) const WORKER_FLAG: &str = "--uac-reader";
 const TOKEN_BYTES: usize = 16;
@@ -68,6 +68,7 @@ const MAX_PACKET: usize = HEADER_SIZE + MAX_PAYLOAD;
 const READ_CHUNK: usize = 8 * 1024;
 const CLIENT_ACCESS: u32 = FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 const RATE_PACKET: usize = HEADER_SIZE + 1;
+const INIT_PACKET: usize = RATE_PACKET + size_of::<u64>() + TOKEN_BYTES;
 /// `SECURITY_MANDATORY_MEDIUM_RID`, the integrity level of a normal user process.
 const MEDIUM_INTEGRITY: u32 = 0x2000;
 
@@ -141,18 +142,19 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub(crate) fn launch(game_pid: u32) -> io::Result<Self> {
+    pub(crate) fn launch(game_pid: u32, camera: Option<CameraConfig>) -> io::Result<Self> {
         let token = random_token()?;
         let pipe = create_pipe(&token)?;
         let ready = create_ready_event(&token)?;
         let process = launch_worker(&token, game_pid)?;
-        Self::from_worker(pipe, ready, process)
+        Self::from_worker(pipe, ready, process, camera)
     }
 
     fn from_worker(
         pipe: OwnedHandle,
         ready: OwnedHandle,
         process: OwnedHandle,
+        camera: Option<CameraConfig>,
     ) -> io::Result<Self> {
         let pid = unsafe { GetProcessId(process.as_raw_handle()) };
         if pid == 0 {
@@ -164,6 +166,7 @@ impl Session {
                 ready,
                 process,
                 pid,
+                camera,
                 started: Instant::now(),
             }),
             input: Packets::default(),
@@ -173,35 +176,22 @@ impl Session {
 
     pub(crate) fn next(&mut self, hz: u32) -> io::Result<Option<Message>> {
         if let Some(pending) = &self.pending {
-            if !pending.accept(&self.pipe)? {
+            if hz == 0 {
+                return Ok(Some(Message::Stopped));
+            }
+            if !pending.accept(&self.pipe, hz)? {
                 return Ok(None);
             }
             self.pending = None;
+            self.sent_hz = Some(hz);
         }
         if self.sent_hz != Some(hz) {
-            let command = [1, 0, 0, 0, hz as u8];
-            let mut written = 0;
-            // SAFETY: The authenticated, nonblocking server owns this byte pipe.
-            if unsafe {
-                WriteFile(
-                    self.pipe.as_raw_handle(),
-                    command.as_ptr(),
-                    RATE_PACKET as u32,
-                    &mut written,
-                    null_mut(),
-                )
-            } == 0
+            let command = if hz == 0 { protocol::STOP } else { hz as u8 };
+            // The worker may already have queued its final frames and exited.
+            if let Err(error) = write_command(&self.pipe, &[1, 0, 0, 0, command])
+                && !matches!(error.raw_os_error(), Some(109 | 232 | 233))
             {
-                let error = io::Error::last_os_error();
-                // The worker may already have queued its final frames and exited.
-                if !matches!(error.raw_os_error(), Some(109 | 232 | 233)) {
-                    return Err(error);
-                }
-            } else if written != RATE_PACKET as u32 {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "incomplete rate command",
-                ));
+                return Err(error);
             }
             self.sent_hz = Some(hz);
         }
@@ -211,7 +201,32 @@ impl Session {
     }
 }
 
+fn write_command(pipe: &OwnedHandle, bytes: &[u8]) -> io::Result<()> {
+    let mut written = 0;
+    // SAFETY: The authenticated server owns the pipe; the command stays live through WriteFile.
+    if unsafe {
+        WriteFile(
+            pipe.as_raw_handle(),
+            bytes.as_ptr(),
+            bytes.len() as u32,
+            &mut written,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if written as usize != bytes.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "incomplete worker command",
+        ));
+    }
+    Ok(())
+}
+
 struct Handshake {
+    camera: Option<CameraConfig>,
     ready: OwnedHandle,
     process: OwnedHandle,
     pid: u32,
@@ -219,7 +234,7 @@ struct Handshake {
 }
 
 impl Handshake {
-    fn accept(&self, pipe: &OwnedHandle) -> io::Result<bool> {
+    fn accept(&self, pipe: &OwnedHandle, hz: u32) -> io::Result<bool> {
         if self.started.elapsed() >= HANDSHAKE_TIMEOUT {
             return Err(handshake_timeout());
         }
@@ -235,6 +250,18 @@ impl Handshake {
                     if pid != self.pid {
                         return Err(permission_denied("unexpected elevated pipe client"));
                     }
+                    // The random mapping token never appears on the elevated command line.
+                    // A zero stream denotes standalone collection without an overlay.
+                    let mut init = [0u8; INIT_PACKET];
+                    init[..HEADER_SIZE]
+                        .copy_from_slice(&((INIT_PACKET - HEADER_SIZE) as u32).to_le_bytes());
+                    init[HEADER_SIZE] = hz as u8;
+                    if let Some(camera) = self.camera {
+                        init[RATE_PACKET..RATE_PACKET + 8]
+                            .copy_from_slice(&camera.stream_id.to_le_bytes());
+                        init[RATE_PACKET + 8..].copy_from_slice(&camera.token);
+                    }
+                    write_command(pipe, &init)?;
                     // The worker can only wait on this event, and cannot send a
                     // record until the server authenticates its actual process ID.
                     if unsafe { SetEvent(self.ready.as_raw_handle()) } == 0 {
@@ -338,12 +365,29 @@ impl Writer {
         ))
     }
 
+    fn initial(pipe: &OwnedHandle) -> io::Result<(u32, Option<CameraConfig>)> {
+        let mut init = [0; INIT_PACKET];
+        if read_available(pipe, &mut init, INIT_PACKET)? != INIT_PACKET
+            || init[..HEADER_SIZE] != ((INIT_PACKET - HEADER_SIZE) as u32).to_le_bytes()
+            || !(1..=protocol::MAX_HZ).contains(&u32::from(init[HEADER_SIZE]))
+        {
+            return Err(invalid_packet("invalid worker configuration"));
+        }
+        let stream_id = u64::from_le_bytes(init[RATE_PACKET..RATE_PACKET + 8].try_into().unwrap());
+        let camera = (stream_id != 0).then(|| CameraConfig {
+            stream_id,
+            token: init[RATE_PACKET + 8..].try_into().unwrap(),
+        });
+        Ok((u32::from(init[HEADER_SIZE]), camera))
+    }
+
     pub(crate) fn serve(mut self, game_pid: u32) -> io::Result<()> {
-        let mut hz = crate::protocol::DEFAULT_SAMPLE_HZ;
+        let (mut hz, camera) = Self::initial(&self.pipe)?;
         let pipe = &self.pipe;
         let packet = &mut self.packet;
         crate::worker::serve(
             game_pid,
+            camera,
             |message| Self::send(pipe, packet, message),
             || {
                 hz = Self::rate(pipe, hz)?;
@@ -356,10 +400,14 @@ impl Writer {
         let mut bytes = [0; RATE_PACKET * 16];
         let count = read_available(pipe, &mut bytes, RATE_PACKET)?;
         for command in bytes[..count].chunks_exact(RATE_PACKET) {
+            if command[..HEADER_SIZE] != 1u32.to_le_bytes() {
+                return Err(invalid_packet("invalid command length"));
+            }
+            if command[HEADER_SIZE] == protocol::STOP {
+                return Ok(0);
+            }
             hz = u32::from(command[HEADER_SIZE]);
-            if command[..HEADER_SIZE] != 1u32.to_le_bytes()
-                || !(1..=crate::protocol::MAX_HZ).contains(&hz)
-            {
+            if !(1..=protocol::MAX_HZ).contains(&hz) {
                 return Err(invalid_packet("invalid sampling rate command"));
             }
         }
@@ -793,7 +841,11 @@ mod tests {
         let ready = create_ready_event(&token)?;
         let process =
             owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) })?;
-        let mut session = Session::from_worker(server, ready, process)?;
+        let camera = CameraConfig {
+            token: [41; 16],
+            stream_id: 7,
+        };
+        let mut session = Session::from_worker(server, ready, process, Some(camera))?;
         let signal = open_ready_event(&token)?;
         let pipe = open_pipe(&token)?;
         authenticate_server(&pipe, pid)?;
@@ -801,7 +853,7 @@ mod tests {
         let mut send = |message: &Message| Writer::send(&pipe, &mut packet, message);
         assert!(session.next(50)?.is_none());
         assert!(wait(&signal, 0)?);
-        assert_eq!(Writer::rate(&pipe, 1)?, 50);
+        assert_eq!(Writer::initial(&pipe)?, (50, Some(camera)));
         assert!(session.next(1)?.is_none());
         assert!(session.next(100)?.is_none());
         assert_eq!(Writer::rate(&pipe, 50)?, 100);
@@ -831,18 +883,19 @@ mod tests {
         };
         send(&Message::Frame(frame.clone()))?;
         send(&Message::InvalidFrame)?;
+        assert!(matches!(session.next(0)?, Some(Message::Waiting)));
+        assert_eq!(Writer::rate(&pipe, 100)?, 0);
         send(&Message::Stopped)?;
         drop(pipe);
 
-        assert!(matches!(session.next(100)?, Some(Message::Waiting)));
         for phase in phases {
-            assert!(matches!(session.next(100)?, Some(Message::State(state)) if state == phase));
+            assert!(matches!(session.next(0)?, Some(Message::State(state)) if state == phase));
         }
-        assert!(matches!(session.next(100)?, Some(Message::Frame(received)) if received == frame));
-        assert!(matches!(session.next(100)?, Some(Message::InvalidFrame)));
-        assert!(matches!(session.next(100)?, Some(Message::Stopped)));
+        assert!(matches!(session.next(0)?, Some(Message::Frame(received)) if received == frame));
+        assert!(matches!(session.next(0)?, Some(Message::InvalidFrame)));
+        assert!(matches!(session.next(0)?, Some(Message::Stopped)));
         assert_eq!(
-            session.next(100).err().unwrap().kind(),
+            session.next(0).err().unwrap().kind(),
             io::ErrorKind::BrokenPipe
         );
         Ok(())

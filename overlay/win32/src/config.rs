@@ -2,7 +2,7 @@
 //! input or read from `--config <file>`. Every field is optional: a partial object is merged over
 //! the defaults below, and numbers are clamped to what the overlay can draw. The GUI mirrors these
 //! defaults (`gui/src/overlayConfig.ts`); change both together.
-use crate::protocol::{DEFAULT_SAMPLE_HZ, MAX_HZ, RECORD_OFF, RECORD_ON};
+use crate::protocol::{DEFAULT_CAMERA_HZ, DEFAULT_SAMPLE_HZ, MAX_HZ, RECORD_OFF, RECORD_ON};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -283,6 +283,7 @@ pub struct Widgets {
 #[serde(rename_all = "camelCase")]
 pub struct Config {
     pub sample_hz: u32,
+    pub camera_hz: u32,
     pub refresh_hz: u32,
     /// Also write the live snapshots to a JSONL archive.
     pub record_captures: bool,
@@ -295,6 +296,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             sample_hz: DEFAULT_SAMPLE_HZ,
+            camera_hz: DEFAULT_CAMERA_HZ,
             refresh_hz: DEFAULT_REFRESH_HZ,
             record_captures: false,
             keep_seconds: 0,
@@ -363,6 +365,7 @@ impl Config {
         // Match the GUI's normalization when opening a hand-edited settings file directly.
         for (key, default) in [
             ("sampleHz", DEFAULT_SAMPLE_HZ),
+            ("cameraHz", DEFAULT_CAMERA_HZ),
             ("refreshHz", DEFAULT_REFRESH_HZ),
         ] {
             if let Some(value) = merged.get_mut(key) {
@@ -420,8 +423,7 @@ impl Config {
         heads.text.clamp();
     }
 
-    /// Only changed collector settings become control bytes. Widget edits, refresh changes
-    /// and reapplying the same form must not perturb sampling or an open archive.
+    /// The statistics pipe carries only sampling and recording changes; camera Hz uses its link.
     pub fn collector_changes(&self, previous: &Self) -> impl Iterator<Item = u8> {
         let sample = (self.sample_hz != previous.sample_hz).then_some(self.sample_hz as u8);
         let recording =
@@ -632,19 +634,22 @@ mod tests {
     }
 
     #[test]
-    fn old_settings_and_live_saves_normalize_the_two_rates_independently() {
+    fn old_settings_and_live_saves_normalize_the_three_rates_independently() {
         let old = Config::parse(r#"{"widgets":{"meter":{"x":0.7}}}"#).unwrap();
         assert_eq!(
-            (old.sample_hz, old.refresh_hz),
-            (DEFAULT_SAMPLE_HZ, DEFAULT_REFRESH_HZ)
+            (old.sample_hz, old.camera_hz, old.refresh_hz),
+            (DEFAULT_SAMPLE_HZ, DEFAULT_CAMERA_HZ, DEFAULT_REFRESH_HZ)
         );
         assert!(!old.record_captures);
         let saved = Update::parse(
-            r#"{"revision":3,"config":{"sampleHz":-7,"refreshHz":300,"recordCaptures":true}}"#,
+             r#"{"revision":3,"config":{"sampleHz":-7,"cameraHz":67.6,"refreshHz":300,"recordCaptures":true}}"#,
         )
         .unwrap()
         .apply(&old, None);
-        assert_eq!((saved.sample_hz, saved.refresh_hz), (1, MAX_HZ));
+        assert_eq!(
+            (saved.sample_hz, saved.camera_hz, saved.refresh_hz),
+            (1, 68, MAX_HZ)
+        );
         assert!(saved.record_captures);
         assert_eq!(saved.widgets.meter.common.position.x, 0.7);
 
@@ -661,8 +666,11 @@ mod tests {
         let sample = Config::parse(r#"{"sampleHz":10,"refreshHz":1}"#).unwrap();
         let record =
             Config::parse(r#"{"sampleHz":10,"refreshHz":100,"recordCaptures":true}"#).unwrap();
-        let form =
-            Config::parse(r#"{"sampleHz":10,"refreshHz":25,"recordCaptures":true}"#).unwrap();
+        let form = Config::parse(
+            r#"{"sampleHz":10,"cameraHz":1000,"refreshHz":100,"recordCaptures":true}"#,
+        )
+        .unwrap();
+        assert_eq!(form.camera_hz, MAX_HZ);
         assert!(sample.collector_changes(&before).eq([10]));
         assert!(record.collector_changes(&sample).eq([RECORD_ON]));
         assert!(form.collector_changes(&record).next().is_none());

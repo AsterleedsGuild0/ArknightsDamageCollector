@@ -190,6 +190,9 @@ const en = {
     sampleHz: 'Battle sampling rate',
     sampleHint:
       'How often the collector reads battle data. Higher rates use more CPU and can produce larger files if recording is on.',
+    cameraHz: 'Camera sampling rate',
+    cameraHint:
+      'Samples the camera independently to position operator labels. Labels redraw at the overlay refresh rate. Raising this rate adds no damage samples or saved snapshots.',
     refreshHz: 'Overlay refresh rate',
     refreshHint:
       'Limits how often the overlay redraws. A higher limit can use more CPU but does not create new samples.',
