@@ -1465,6 +1465,7 @@ fn series_for(
         return (0.0, Vec::new());
     };
     let start = (last.seconds - f64::from(window_seconds)).max(first.seconds);
+    let from = samples.partition_point(|s| s.seconds < start);
     let keys: Vec<Option<&String>> = match series {
         Series::Total => vec![None],
         Series::Operators => {
@@ -1483,26 +1484,25 @@ fn series_for(
     let lines = keys
         .into_iter()
         .map(|key| {
-            let points = samples
-                .iter()
-                .enumerate()
-                .filter(|(_, sample)| sample.seconds >= start)
-                .map(|(index, sample)| {
-                    let value = match metric {
-                        Metric::Damage => match key {
+            let points = match metric {
+                Metric::Damage => samples
+                    .range(from..)
+                    .map(|sample| {
+                        let value = match key {
                             Some(key) => sample.damage.get(key).copied(),
                             None => Some(sample.damage.values().sum()),
-                        },
-                        Metric::Dps | Metric::Hps => capture::rate_for(
-                            samples,
-                            index,
-                            key.map(String::as_str),
-                            metric == Metric::Hps,
-                        ),
-                    };
-                    (sample.seconds, value.map(|v| v.max(0.0)))
-                })
-                .collect();
+                        };
+                        (sample.seconds, value.map(|v| v.max(0.0)))
+                    })
+                    .collect(),
+                Metric::Dps | Metric::Hps => capture::rates(
+                    samples,
+                    from,
+                    key.map(String::as_str),
+                    metric == Metric::Hps,
+                )
+                .collect(),
+            };
             let label = key.map_or(text::total(), |key| text::operator(key));
             (label.to_owned(), points)
         })

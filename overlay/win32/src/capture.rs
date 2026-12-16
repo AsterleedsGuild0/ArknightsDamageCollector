@@ -1,12 +1,10 @@
-//! Reconciles one collector child's status pipe and capture file. Both identify the same polls
+//! Reconciles one collector child's status and snapshot pipes. Both identify the same polls
 //! by `(stream_id, sequence)`. Rows are cumulative snapshots, never deltas.
-use crate::protocol::{Event, MAX_SAMPLE_GAP_SECONDS, Phase, SCHEMA_VERSION};
+use crate::protocol::{CameraKey, Event, MAX_SAMPLE_GAP_SECONDS, Phase, SCHEMA_VERSION, board_key};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, VecDeque},
-    fs::{self, File},
-    io::{self, Read},
-    path::{Path, PathBuf},
+    io,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -18,7 +16,7 @@ pub const WINDOW: f64 = 5.0;
 const HISTORY: f64 = 600.0 + WINDOW;
 
 #[derive(Clone, Deserialize)]
-struct Entry {
+pub(crate) struct Entry {
     schema_version: u32,
     stream_id: u64,
     sequence: u64,
@@ -143,55 +141,68 @@ pub struct Sample {
     pub healing: Totals,
 }
 
-/// Start at the nearest baseline at least five game seconds old, or the
-/// oldest continuous observation. Newly deployed operators need a baseline.
-pub fn rate_for(
-    samples: &VecDeque<Sample>,
-    at: usize,
-    key: Option<&str>,
+/// Walk the window once per series instead of rescanning five seconds of
+/// high-frequency history at every plotted point. Include the nearest baseline
+/// at least five game seconds before the first requested point if available.
+pub fn rates<'a>(
+    samples: &'a VecDeque<Sample>,
+    first: usize,
+    key: Option<&'a str>,
     healing: bool,
-) -> Option<f64> {
-    let now = &samples[at];
-    if now.carried {
-        return None;
-    }
+) -> impl Iterator<Item = (f64, Option<f64>)> + 'a {
     let values: fn(&Sample) -> &Totals = if healing {
         |s| &s.healing
     } else {
         |s| &s.damage
     };
-    // Never infer a new operator's initial counters. Restart only the affected
-    // window at the first comparable sample, leaving other operators intact.
-    let measured = |s: &Sample| match key {
-        Some(id) => values(s).contains_key(id),
-        None => !now.damage.is_empty() && values(s).keys().eq(now.damage.keys()),
+    let value = move |s: &Sample| match key {
+        Some(id) => values(s).get(id).copied(),
+        None if !values(s).is_empty() => Some(values(s).values().sum::<f64>()),
+        None => None,
     };
-    if !measured(now) {
-        return None;
-    }
-    let mut base = now;
-    for earlier in samples.range(..at).rev() {
-        if earlier.carried
-            || !(0.0..=MAX_SAMPLE_GAP_SECONDS).contains(&(base.seconds - earlier.seconds))
-            || !measured(earlier)
-        {
-            break;
-        }
-        base = earlier;
-        if now.seconds - base.seconds >= WINDOW {
-            break;
-        }
-    }
-    let span = now.seconds - base.seconds;
-    if span < 1.0 {
-        return None;
-    }
-    let value = |s: &Sample| match key {
-        Some(id) => values(s)[id],
-        None => values(s).values().sum::<f64>(),
-    };
-    let difference = value(now) - value(base);
-    (difference >= 0.0).then_some(difference / span)
+    let cutoff = samples[first].seconds;
+    let start = samples
+        .partition_point(|s| cutoff - s.seconds >= WINDOW)
+        .saturating_sub(1);
+    let mut base = start;
+    (start..samples.len())
+        .map(move |at| {
+            let now = &samples[at];
+            if now.carried || key.is_some_and(|id| !values(now).contains_key(id)) {
+                base = at + 1;
+                return (now.seconds, None);
+            }
+            if at > base {
+                let prev = &samples[at - 1];
+                if !(0.0..=MAX_SAMPLE_GAP_SECONDS).contains(&(now.seconds - prev.seconds))
+                    || key.is_none() && !values(prev).keys().eq(values(now).keys())
+                {
+                    base = at;
+                }
+            }
+            while base < at && now.seconds - samples[base + 1].seconds >= WINDOW {
+                base += 1;
+            }
+            let span = now.seconds - samples[base].seconds;
+            let rate = if at >= first && span >= 1.0 {
+                value(now)
+                    .zip(value(&samples[base]))
+                    .and_then(|(end, start)| (end >= start).then_some((end - start) / span))
+            } else {
+                None
+            };
+            (now.seconds, rate)
+        })
+        .skip(first - start)
+}
+
+fn rate_for(
+    samples: &VecDeque<Sample>,
+    at: usize,
+    key: Option<&str>,
+    healing: bool,
+) -> Option<f64> {
+    rates(samples, at, key, healing).next()?.1
 }
 
 /// An operator's counter in `totals`; one without a counter has 0.
@@ -219,13 +230,21 @@ struct Retention {
     expired: bool,
 }
 
-// Status events can announce the next round before the file reader reaches
+// Status events can announce the next round before the snapshot pipe delivers
 // the preceding round's last line. Markers without rows cost no history slots.
 #[derive(Clone)]
 struct PriorRound {
     id: Position,
     number: u64,
     before: Position,
+}
+
+/// A local status transition waiting for the last earlier capturing row on stdout.
+#[derive(Clone)]
+struct PendingEvent {
+    through: Position,
+    event: Event,
+    received: Instant,
 }
 
 type Endpoint = (Entry, Option<f64>);
@@ -239,7 +258,7 @@ struct PendingRound {
     latest: Endpoint,
 }
 
-/// One Board belongs to one capture file (and hence one capture_id). A local round, the latest
+/// One Board belongs to one collector process. A local round, the latest
 /// lifecycle state and the latest snapshot have independent high-water marks: a later nonlocal
 /// status can retire labels without rejecting an earlier, still unread settlement correction.
 #[derive(Clone)]
@@ -254,19 +273,20 @@ pub struct Board {
     delayed: bool,
     round: Option<(u64, u64)>,
     latest: Option<(Event, Instant)>,
+    pending_events: VecDeque<PendingEvent>,
     last_record: Position,
     archive_only: bool,
     unpublished: bool,
     // A replacement of the GUI's last live measurement must reach its peak
-    // checkpoint even when the file and the round markers arrive out of order.
+    // checkpoint even when snapshots and round markers arrive out of order.
     published_tick: Option<(u64, f64)>,
     prior: VecDeque<PriorRound>,
     pending: VecDeque<PendingRound>,
     visible_from: Position,
-    /// Minimum file position required for live rates and active status.
+    /// Minimum snapshot position required for live rates and active status.
     fresh_from: Position,
     samples: VecDeque<Sample>,
-    placement: Option<Placement>,
+    placement: Option<(CameraKey, Placement)>,
     keep: Option<Duration>,
     retention: Option<Retention>,
 }
@@ -290,6 +310,7 @@ impl Board {
             delayed: false,
             round: None,
             latest: None,
+            pending_events: VecDeque::new(),
             last_record: (0, 0),
             archive_only: false,
             unpublished: false,
@@ -343,7 +364,7 @@ impl Board {
         self.keep = keep;
     }
 
-    fn observe(&mut self, entry: Entry, now: Instant) {
+    pub(crate) fn observe(&mut self, entry: Entry, now: Instant) {
         let position = (entry.stream_id, entry.sequence);
         let round = (entry.stream_id, entry.round_marker);
         if entry.schema_version != SCHEMA_VERSION
@@ -354,6 +375,8 @@ impl Board {
         {
             return;
         }
+        // This ordered row also proves that no earlier stdout row is left to deliver.
+        self.advance_events((entry.stream_id, entry.sequence - 1));
         if self.round.is_some_and(|current| round < current) {
             // Never roll back the visible board, its clock or its retention timer.
             if let Some(prior) = self.prior.iter().find(|r| r.id == round)
@@ -374,7 +397,7 @@ impl Board {
         } else {
             Phase::Capturing
         };
-        self.follow(
+        self.apply_event(
             Event {
                 stream_id: entry.stream_id,
                 sequence: entry.sequence,
@@ -385,7 +408,7 @@ impl Board {
             now,
         );
         self.last_record = position;
-        // The pipe can announce this poll long before its first complete file row.
+        // The status pipe can announce this poll before its first complete snapshot.
         if let Some((event, received)) = &mut self.latest
             && event.position() == position
         {
@@ -422,7 +445,7 @@ impl Board {
         {
             self.queue_endpoint(self.display_round, endpoint);
         }
-        // A skipped poll may be a duplicate or an interruption whose status is
+        // A gap may be an interruption whose status is
         // still in the pipe. A carried total is not a baseline for a correction.
         if self.delayed
             || self.samples.back().is_some_and(|last| {
@@ -444,13 +467,32 @@ impl Board {
             damage.insert(key.clone(), c.damage());
             healing.insert(key.clone(), c.healing);
         }
-        self.placement = entry.board.filter(|board| {
-            phase == Phase::Capturing
-                && board.valid()
-                && self.latest_event().is_some_and(|event| {
-                    event.phase == Phase::Capturing && event.position() == position
-                })
-        });
+        self.placement = entry
+            .board
+            .filter(|board| {
+                phase == Phase::Capturing
+                    && self.pending_events.is_empty()
+                    && board.valid()
+                    && self.latest_event().is_some_and(|event| {
+                        event.phase == Phase::Capturing && event.position() == position
+                    })
+            })
+            .map(|placement| {
+                let key = CameraKey {
+                    stream_id: entry.stream_id,
+                    round_marker: entry.round_marker,
+                    board: board_key(
+                        &placement.level,
+                        placement.width,
+                        placement.height,
+                        placement
+                            .units
+                            .iter()
+                            .map(|u| (u.key.as_str(), u.col, u.row, u.height)),
+                    ),
+                };
+                (key, placement)
+            });
         self.push(Sample {
             sequence: entry.sequence,
             estimated: entry.estimated,
@@ -569,7 +611,7 @@ impl Board {
         self.drain_pending()
     }
 
-    /// Only file progress can close a marker's window for late rows.
+    /// Only snapshot progress can close a marker's window for late rows.
     pub fn take_prior(&mut self) -> Vec<Self> {
         if self.unpublished && !self.ended {
             self.published_tick = self.seconds().map(|seconds| (self.display_round, seconds));
@@ -595,12 +637,74 @@ impl Board {
         results
     }
 
-    /// Applies each wire event immediately. In particular, marker-zero PRELOAD/BEGIN is not
-    /// proof of another local round. A local event and its JSON record may arrive in either order.
+    /// Hide tiles as soon as stderr reports a transition. A local settlement changes the GUI
+    /// statistics only after preceding live observations have been delivered: the collector
+    /// sequences every changed capturing row and skips exact duplicates without taking a number.
     pub fn follow(&mut self, event: Event, now: Instant) {
         if event.sequence == 0 {
             return;
         }
+        let pending = self.pending_events.back();
+        if pending.is_some_and(|p| event.position() <= p.event.position()) {
+            return;
+        }
+        let previous = pending.map(|p| p.event).or_else(|| self.latest_event());
+        if event.round_marker != 0
+            && let Some(previous) = previous
+            && previous.stream_id == event.stream_id
+            && previous.sequence < event.sequence
+        {
+            let through = if previous.phase == Phase::Capturing
+                && previous.round_marker == event.round_marker
+                && event.phase == Phase::Settling
+            {
+                Some((event.stream_id, event.sequence - 1))
+            } else {
+                pending.map(|p| p.through)
+            };
+            if let Some(through) = through.filter(|&through| self.last_record < through) {
+                self.placement = None;
+                self.pending_events.push_back(PendingEvent {
+                    through,
+                    event,
+                    received: now,
+                });
+                return;
+            }
+        }
+        // A marker-zero phase fences the display immediately, but proves nothing about
+        // stdout progress. Keep the settlement barrier for the next local marker.
+        // A disconnect or a different stream still closes the old event queue.
+        if event.round_marker != 0
+            || event.sequence == u64::MAX
+            || pending.is_some_and(|p| p.event.stream_id != event.stream_id)
+        {
+            self.advance_events(event.position());
+        }
+        self.apply_event(event, now);
+    }
+
+    /// Called after publishing a batch, not before the last live row's GUI snapshot.
+    pub fn finish_observations(&mut self) -> bool {
+        self.advance_events(self.last_record)
+    }
+
+    fn advance_events(&mut self, through: Position) -> bool {
+        let mut advanced = false;
+        while self
+            .pending_events
+            .front()
+            .is_some_and(|p| p.through <= through)
+        {
+            let pending = self.pending_events.pop_front().unwrap();
+            self.apply_event(pending.event, pending.received);
+            advanced = true;
+        }
+        advanced
+    }
+
+    /// Marker-zero PRELOAD/BEGIN is not proof of another local round.
+    fn apply_event(&mut self, event: Event, now: Instant) {
         let position = event.position();
         let mut new_round = false;
         if let Some(round) = event.local_round() {
@@ -652,7 +756,7 @@ impl Board {
         if active {
             if !new_round && self.retention.as_ref().is_some_and(|hold| hold.expired) {
                 // Reopening this marker requires fresh rows; never resurrect a pre-gap row
-                // still buffered in the file after the resumption event.
+                // still buffered in the pipe after the resumption event.
                 self.visible_from = position;
             }
             self.retention = None;
@@ -717,20 +821,33 @@ impl Board {
         copy
     }
 
-    /// A successful read at EOF is not evidence of a live collector. Retain measured
-    /// totals until the first fresh row starts a new rate window.
-    pub fn check_freshness(&mut self, now: Instant, read_failed: bool) {
-        let silent = !self.ended
-            && self.latest.is_some_and(|(event, received)| {
-                event.phase == Phase::Capturing
-                    && now.saturating_duration_since(received) > Duration::from_secs(3)
-            });
+    fn stale_at(&self) -> Option<Instant> {
+        let (event, received) = self.latest?;
+        (!self.ended && !self.delayed && !self.is_empty() && event.phase == Phase::Capturing)
+            .then(|| received + Duration::from_secs(3))
+    }
+
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let expiry = self
+            .retention
+            .as_ref()
+            .filter(|hold| !hold.expired)
+            .zip(self.keep)
+            .map(|(hold, keep)| hold.since + keep);
+        self.stale_at().into_iter().chain(expiry).min()
+    }
+
+    /// Retain measured totals until the first fresh row starts a new rate window.
+    pub fn check_freshness(&mut self, now: Instant, read_failed: bool) -> bool {
+        let silent = self.stale_at().is_some_and(|due| now >= due);
         // A phase announcement may precede its row. An explicit read
         // failure breaks continuity even while waiting for settlement.
-        if (read_failed || silent) && !self.is_empty() {
+        if silent || (read_failed && !self.delayed && !self.is_empty()) {
             self.delayed = true;
             self.placement = None;
+            return true;
         }
+        false
     }
 
     fn active(&self) -> bool {
@@ -827,6 +944,10 @@ impl Board {
 
     /// Only fresh tiles from a currently recording local frame may be projected onto the game.
     pub fn placement(&self) -> Option<&Placement> {
+        self.keyed_placement().map(|(_, placement)| placement)
+    }
+
+    pub fn keyed_placement(&self) -> Option<&(CameraKey, Placement)> {
         self.placement.as_ref()
     }
 
@@ -948,6 +1069,14 @@ impl LiveOutput {
         operator_name: impl Fn(&str) -> String,
         mut publish: impl FnMut(String),
     ) {
+        // A marker-zero status can fence the display before stdout delivers the last
+        // capturing rows. Only a new observation, never a status replay, can add a peak.
+        let backfill = paused.is_none()
+            && phase == "waitingBattle"
+            && board.unpublished
+            && !board.ended
+            && !board.delayed
+            && board.last_record < board.fresh_from;
         let archives = if paused.is_some() {
             board.take_paused()
         } else {
@@ -960,6 +1089,9 @@ impl LiveOutput {
         }
         if let Some(line) = self.next(paused.unwrap_or(board), phase, detail, &operator_name) {
             publish(line);
+            if backfill && let Some(line) = self.historical_observation(board) {
+                publish(line);
+            }
         }
         if paused.is_some()
             && let Some(line) = self.paused_observation(board, operator_name)
@@ -983,6 +1115,28 @@ impl LiveOutput {
         payload.revision += 1;
         let line = Self::encode(&payload)?;
         self.last = Some(payload);
+        Some(line)
+    }
+
+    /// Pair the visible, rate-free totals with a measurement for history only. The
+    /// launcher's current snapshot and our display deduplication stay on the former.
+    fn historical_observation(&mut self, board: &Board) -> Option<String> {
+        let at = board.samples.len().checked_sub(1)?;
+        let rate = |key, healing| rate_for(&board.samples, at, key, healing);
+        let last = self.last.as_mut()?;
+        let mut payload = last.clone();
+        payload.archive_only = true;
+        payload.phase = "live";
+        payload.group_state = Some("active");
+        payload.revision += 1;
+        payload.recent_dps = rate(None, false);
+        payload.recent_hps = rate(None, true);
+        for row in &mut payload.rows {
+            row.recent_dps = rate(Some(&row.id), false);
+            row.recent_hps = rate(Some(&row.id), true);
+        }
+        let line = Self::encode(&payload)?;
+        last.revision = payload.revision;
         Some(line)
     }
 
@@ -1119,62 +1273,54 @@ fn live_snapshot(
     }
 }
 
-/// Follows a capture file that the collector appends to and flushes line by line.
-pub struct Tail {
-    file: File,
+/// Incremental, bounded JSONL decoder for the collector's stdout pipe.
+#[derive(Default)]
+pub(crate) struct Input {
     pending: Vec<u8>,
 }
 
-impl Tail {
-    pub fn open(path: &Path) -> io::Result<Self> {
-        Ok(Self {
-            file: File::open(path)?,
-            pending: Vec::new(),
-        })
-    }
-
-    /// Feeds every newly completed line to the board; a trailing partial line waits for its
-    /// newline. Lines that do not parse are skipped.
-    pub fn poll(&mut self, board: &mut Board, now: Instant) -> io::Result<()> {
-        self.file.read_to_end(&mut self.pending)?;
-        let Some(end) = self.pending.iter().rposition(|&b| b == b'\n') else {
-            return Ok(());
-        };
-        for line in self.pending[..end].split(|&b| b == b'\n') {
-            if let Ok(entry) = serde_json::from_slice::<Entry>(line) {
-                board.observe(entry, now);
+impl Input {
+    pub(crate) fn feed(&mut self, bytes: &[u8], mut on_entry: impl FnMut(Entry)) -> io::Result<()> {
+        for chunk in bytes.split_inclusive(|&b| b == b'\n') {
+            if self.pending.len() + chunk.len() > 256 * 1024 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "oversized snapshot",
+                ));
             }
+            if chunk.last() != Some(&b'\n') {
+                self.pending.extend_from_slice(chunk);
+                continue;
+            }
+            let entry: Entry = if self.pending.is_empty() {
+                serde_json::from_slice(chunk)?
+            } else {
+                self.pending.extend_from_slice(chunk);
+                let entry = serde_json::from_slice(&self.pending)?;
+                self.pending.clear();
+                entry
+            };
+            if entry.schema_version != SCHEMA_VERSION || !entry.valid_counters() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid snapshot",
+                ));
+            }
+            on_entry(entry);
         }
-        self.pending.drain(..=end);
         Ok(())
     }
-}
 
-/// The collector names its capture `<epoch_nanos>-<collector pid>.jsonl`. Files from earlier runs
-/// that reused the PID are skipped through `not_before` (epoch nanoseconds).
-pub fn find_capture(
-    dir: &Path,
-    collector_pid: u32,
-    not_before: u128,
-) -> io::Result<Option<PathBuf>> {
-    let entries = match fs::read_dir(dir) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        entries => entries?,
-    };
-    let suffix = format!("-{collector_pid}.jsonl");
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name();
-        let started = name
-            .to_str()
-            .and_then(|name| name.strip_suffix(&suffix))
-            .filter(|nanos| !nanos.is_empty() && nanos.bytes().all(|b| b.is_ascii_digit()))
-            .and_then(|nanos| nanos.parse::<u128>().ok());
-        if started.is_some_and(|started| started >= not_before) {
-            return Ok(Some(entry.path()));
+    pub(crate) fn finish(&self) -> io::Result<()> {
+        if self.pending.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated snapshot",
+            ))
         }
     }
-    Ok(None)
 }
 
 #[cfg(test)]
@@ -1193,7 +1339,7 @@ pub mod fixture {
         }
     }
 
-    /// A v3 wire row including the true cumulative counters and a visibly different tile at
+    /// A wire row including the true cumulative counters and a visibly different tile at
     /// each poll. Even a malformed board on an ended row must not put a label back onscreen.
     pub fn frame(event: Event, seconds: f64, damage: f64) -> serde_json::Value {
         serde_json::json!({
@@ -1235,34 +1381,64 @@ mod tests {
         board.rows().iter().map(|row| row.damage).collect()
     }
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("adc-overlay-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    #[test]
+    fn the_pipe_publishes_each_complete_snapshot_even_across_split_reads() {
+        let first = frame(live(1, 1), 1.0, 100.0);
+        let second = frame(live(2, 1), 2.0, 300.0).to_string();
+        let third = frame(live(3, 1), 3.0, 400.0);
+        let (head, rest) = second.split_at(40);
+        let mut input = Input::default();
+        let mut board = Board::new(None);
+        let now = Instant::now();
+        let mut received = Vec::new();
+        let mut accept = |entry| {
+            board.observe(entry, now);
+            received.push(board.total_damage());
+        };
+        input
+            .feed(format!("{first}\n{head}").as_bytes(), &mut accept)
+            .unwrap();
+        assert_eq!(
+            input.finish().unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        input
+            .feed(format!("{rest}\n{third}\n").as_bytes(), accept)
+            .unwrap();
+        input.finish().unwrap();
+        assert_eq!(received, [100.0, 300.0, 400.0]);
+        assert_eq!(board.seconds(), Some(3.0));
     }
 
     #[test]
-    fn waits_for_the_newline_before_reading_a_partial_line() {
-        let dir = scratch("partial");
-        let path = dir.join("1-7.jsonl");
-        let first = frame(live(1, 1), 1.0, 100.0);
-        let second = frame(live(2, 1), 2.0, 300.0).to_string();
-        let (head, rest) = second.split_at(40);
-        let mut writer = File::create(&path).unwrap();
-        write!(writer, "{first}\n{head}").unwrap();
-        let mut tail = Tail::open(&path).unwrap();
+    fn invalid_or_oversized_pipe_rows_cannot_replace_a_valid_snapshot() {
+        let mut invalid = frame(live(2, 1), 2.0, 100.0);
+        invalid["schema_version"] = (SCHEMA_VERSION - 1).into();
+        let mut input = Input::default();
+        for bytes in [
+            format!("{invalid}\n").into_bytes(),
+            b"{}\n".to_vec(),
+            vec![b'x'; 256 * 1024 + 1],
+        ] {
+            let error = input
+                .feed(&bytes, |_| panic!("invalid snapshot delivered"))
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn a_high_frequency_chart_keeps_the_baseline_before_its_visible_window() {
         let mut board = Board::new(None);
-
         let now = Instant::now();
-        tail.poll(&mut board, now).unwrap();
-        assert_eq!(board.rows()[0].damage, 100.0);
-
-        writeln!(writer, "{rest}").unwrap();
-        tail.poll(&mut board, now).unwrap();
-        assert_eq!(board.rows()[0].damage, 300.0);
-        assert_eq!(board.seconds(), Some(2.0));
-        fs::remove_dir_all(dir).unwrap();
+        for i in 0..=350 {
+            let seconds = i as f64 / 50.0;
+            observe(&mut board, live(i + 1, 1), seconds, seconds * seconds, now);
+        }
+        let mut plotted = rates(board.samples(), 300, Some(KEY), false);
+        assert_eq!(plotted.next(), Some((6.0, Some(7.0))));
+        assert_eq!(plotted.last(), Some((7.0, Some(9.0))));
+        assert_eq!(board.recent_hps(), Some(2.25));
     }
 
     #[test]
@@ -1309,7 +1485,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_other_schemas_and_missing_v3_provenance() {
+    fn rejects_other_schemas_and_missing_provenance() {
         let mut board = Board::new(None);
         let mut value = frame(live(1, 1), 1.0, 100.0);
         value["schema_version"] = (SCHEMA_VERSION - 1).into();
@@ -1329,7 +1505,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_v3_counters_never_split_the_total_from_the_rows() {
+    fn invalid_counters_never_split_the_total_from_the_rows() {
         let now = Instant::now();
         let mut board = Board::new(None);
         observe(&mut board, live(1, 1), 1.0, 100.0, now);
@@ -1352,6 +1528,48 @@ mod tests {
         observe(&mut board, live(3, 1), 3.0, 300.0, now);
         assert_eq!(snapshot(&board).total, Some(300.0));
         assert_eq!(board.recent_dps(), None);
+    }
+
+    #[test]
+    fn camera_key_follows_accepted_tiles_not_the_jsonl_pose_or_sequence() {
+        let mut board = Board::new(None);
+        let now = Instant::now();
+        observe(&mut board, live(1, 1), 1.0, 100.0, now);
+        let first = board.keyed_placement().unwrap().0;
+        let mut key = None;
+        for (i, x) in [Some(-22.4), Some(-20.0), Some(-22.4), None]
+            .into_iter()
+            .enumerate()
+        {
+            let mut value = frame(live(2 + i as u64, 1), 2.0, 150.0);
+            value["board"]["units"][0]["col"] = 4.into();
+            if let Some(x) = x {
+                value["board"]["camera"] = serde_json::json!({
+                    "position": [x, -19.51, -9.26],
+                    "rotation": [-0.258819, 0, 0, 0.9659259],
+                    "vertical_fov": 40
+                });
+            }
+            board.observe(serde_json::from_value(value).unwrap(), now);
+            let current = board.keyed_placement().unwrap().0;
+            assert_ne!(current.board, first.board);
+            assert_eq!(current, *key.get_or_insert(current));
+            assert_eq!(board.samples.len(), 2);
+            assert_eq!(board.rows()[0].dps, Some(50.0));
+        }
+        let next = Event {
+            stream_id: 2,
+            ..live(4, 2)
+        };
+        observe(&mut board, next, 0.0, 1.0, now);
+        let replacement = board.keyed_placement().unwrap().0;
+        assert_eq!(replacement.board, key.unwrap().board);
+        assert_eq!((replacement.stream_id, replacement.round_marker), (2, 2));
+        assert!(board.freeze().keyed_placement().is_none());
+        board.follow(event(5, 0, Phase::Spectating), now);
+        assert_eq!(board.keyed_placement().unwrap().0, replacement);
+        board.disconnect(2, now);
+        assert!(board.keyed_placement().is_none());
     }
 
     #[test]
@@ -1686,21 +1904,21 @@ mod tests {
     }
 
     #[test]
-    fn finds_only_this_collectors_capture_from_this_run() {
-        let dir = scratch("find");
-        for name in ["100-7.jsonl", "500-77.jsonl", "500-8.jsonl", "x500-7.jsonl"] {
-            File::create(dir.join(name)).unwrap();
+    fn malformed_and_oversized_snapshots_never_enter_the_live_board() {
+        let mut wrong_version = frame(live(1, 1), 1.0, 10.0);
+        wrong_version["schema_version"] = (SCHEMA_VERSION - 1).into();
+        for bytes in [
+            format!("{wrong_version}\n").into_bytes(),
+            vec![b'x'; 256 * 1024 + 1],
+            b"{}\n".to_vec(),
+        ] {
+            let error = Input::default()
+                .feed(&bytes, |_| panic!("invalid snapshot delivered"))
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         }
-        assert_eq!(find_capture(&dir, 7, 200).unwrap(), None);
-
-        File::create(dir.join("500-7.jsonl")).unwrap();
-        assert_eq!(
-            find_capture(&dir, 7, 200).unwrap(),
-            Some(dir.join("500-7.jsonl"))
-        );
-        assert_eq!(find_capture(&dir.join("missing"), 7, 0).unwrap(), None);
-        fs::remove_dir_all(dir).unwrap();
     }
+
     #[test]
     fn long_multibyte_names_and_escaped_labels_cannot_break_the_live_stream() {
         let mut board = Board::new(None);
@@ -1841,12 +2059,19 @@ mod tests {
             assert!(emit(&mut output, &board).is_some());
             assert!(board.placement().is_some());
             assert_eq!(board.recent_dps(), Some(500.0));
-            let later = now + Duration::from_secs(if error { 1 } else { 4 });
-            board.check_freshness(now, false);
+            let deadline = board.next_deadline().unwrap();
+            assert_eq!(deadline, now + Duration::from_secs(3));
+            let later = if error {
+                now + Duration::from_secs(1)
+            } else {
+                deadline
+            };
+            assert!(!board.check_freshness(now, false));
             assert!(emit(&mut output, &board).is_none());
-            board.check_freshness(later, error);
+            assert!(board.check_freshness(later, error));
             assert!(emit(&mut output, &board).is_some());
-            board.check_freshness(later, false);
+            assert!(!board.check_freshness(later, false));
+            assert_eq!(board.next_deadline(), None);
             assert!(!board.expire(later));
             assert!(emit(&mut output, &board).is_none());
             let delayed = snapshot(&board);
@@ -1855,7 +2080,7 @@ mod tests {
             assert_eq!(delayed.total_healing, Some(150.0));
             assert!(delayed.recent_dps.is_none() && delayed.recent_hps.is_none());
             assert!(delayed.rows[0].recent_dps.is_none() && delayed.rows[0].recent_hps.is_none());
-            assert!(delayed.board.is_none() && board.placement().is_none());
+            assert!(delayed.board.is_none() && board.keyed_placement().is_none());
             assert!(board.recent_dps().is_none() && board.recent_hps().is_none());
             board.follow(live(3, 1), later);
             assert_ne!(board.live_phase(true), "live");
@@ -2285,11 +2510,9 @@ mod tests {
 
     #[test]
     fn a_later_live_row_in_the_same_poll_cannot_hide_a_published_tick_correction() {
-        let dir = scratch("roster-amendment");
-        let path = dir.join("1-7.jsonl");
         for last_in_poll in [4, 5, 6] {
-            let mut file = File::create(&path).unwrap();
-            let mut tail = Tail::open(&path).unwrap();
+            let mut batch = Vec::new();
+            let mut input = Input::default();
             let mut board = Board::new(None);
             let mut output = LiveOutput::default();
             let mut frames = Vec::new();
@@ -2307,11 +2530,14 @@ mod tests {
                     row["operators"]["char_b"] = frame(event, seconds, b)["operators"][KEY].clone();
                     row["operators"]["char_b"]["healing"] = 5.into();
                 }
-                writeln!(file, "{row}").unwrap();
+                writeln!(batch, "{row}").unwrap();
                 if event.sequence > 2 && event.sequence < last_in_poll {
                     continue;
                 }
-                tail.poll(&mut board, Instant::now()).unwrap();
+                input
+                    .feed(&batch, |entry| board.observe(entry, Instant::now()))
+                    .unwrap();
+                batch.clear();
                 let phase = board.live_phase(true);
                 output.emit(&mut board, None, (phase, None), str::to_owned, |line| {
                     frames.push(
@@ -2334,7 +2560,6 @@ mod tests {
             assert_eq!(frames.last().unwrap()["round"], 2);
             assert_eq!(frames.len(), if last_in_poll == 4 { 6 } else { 5 });
         }
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

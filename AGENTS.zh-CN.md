@@ -2,15 +2,15 @@
 
 ## 项目概览
 
-`arknights-damage-collector` 是一个 Windows x64 Rust 命令行程序。它以只读方式读取《明日方舟》官方 PC 客户端卫戍协议模式（`AutoChessGameMode`）中每名干员的累计伤害和治疗量；战斗中还读取己方已部署干员所在的地块。通过校验的快照追加写入本地 JSONL。只支持客户端数据布局 `2.8.01`（`record::LAYOUT = "windows-pc-2.8.01"`）。采集器的范围之外：逐击事件、悬浮窗、抓包、内存写入或注入、绕过保护、领袖榜和队友伤害。
+`arknights-damage-collector` 是一个 Windows x64 Rust 命令行程序。它以只读方式读取《明日方舟》官方 PC 客户端卫戍协议模式（`AutoChessGameMode`）中每名干员的累计伤害和治疗量；战斗中还读取己方已部署干员所在的地块。通过校验的快照由本地管道传输，可选批量写入 JSONL。只支持客户端数据布局 `2.8.01`（`record::LAYOUT = "windows-pc-2.8.01"`）。采集器的范围之外：逐击事件、悬浮窗、抓包、内存写入或注入、绕过保护、领袖榜和队友伤害。
 
-仓库是一个 Cargo workspace：根目录是采集器，`overlay/win32` 是 Win32 覆盖层，`gui/src-tauri` 是 Tauri GUI。GUI 按保存的设置启动覆盖层，覆盖层再启动采集器并读取其 JSONL；两者都不读取游戏内存。覆盖层只查询游戏的窗口和映像名；在 Linux 上，GUI 会读取游戏的 `/proc/<pid>/comm` 和 `/proc/<pid>/environ`，以加入其 Wine 会话。唯一的网络访问是 GUI 通过 HTTPS 下载干员名称表，即 MAA 的 `battle_data.json`。
+仓库是一个 Cargo workspace：根目录是采集器，`overlay/win32` 是 Win32 覆盖层，`gui/src-tauri` 是 Tauri GUI。GUI 按保存的设置启动覆盖层，覆盖层再启动采集器并从标准输出而非文件读取 JSONL；两者都不读取游戏内存。覆盖层只查询游戏的窗口和映像名；在 Linux 上，GUI 会读取游戏的 `/proc/<pid>/comm` 和 `/proc/<pid>/environ`，以加入其 Wine 会话。唯一的网络访问是 GUI 通过 HTTPS 下载干员名称表，即 MAA 的 `battle_data.json`。
 
 ## 架构与数据流
 
 采集器是单个二进制 crate。其模块都在 `src/main.rs` 中声明，跨模块共享的条目用 `pub(crate)`。
 
-1. `collect()` 先检查进程的完整性级别：低于中等时（`uac::below_medium_integrity`）以 `check_integrity` 报错退出，因为这样的进程看不到以管理员身份启动的游戏。之后用 `thread::park_timeout` 每 500 ms 轮询一次。`windows::discover()` 按可执行文件名精确匹配 `Arknights.exe`，返回 `Target::{Idle, MultipleGames, Game(pid)}`。有多个客户端时不会挑选其中一个。
+1. `collect()` 先检查进程的完整性级别：低于中等时（`uac::below_medium_integrity`）以 `check_integrity` 报错退出，因为这样的进程看不到以管理员身份启动的游戏。无客户端时每 500 ms 检查一次。连接后由读取线程在采样前检查目标。`windows::discover()` 按可执行文件名精确匹配 `Arknights.exe`，返回 `Target::{Idle, MultipleGames, Game(pid)}`。有多个客户端时不会挑选其中一个。
 2. `Monitor::step()` 管理连接。`Reporter` 在提示变化时打印，`Stream::dispatch` 按顺序发送每次阶段变化，包括同一批提权消息内的所有变化。遇到新 PID 时，`Game::attach()` 依次执行：
    1. 打开受限查询句柄。
    2. 检查映像文件名、映像位于本地磁盘（盘符路径且该盘不是 `DRIVE_REMOTE`，在打开文件之前检查）、x64 PE32+ 头和 Authenticode 发布者 `Shanghai Hypergryph Network Technology Co., Ltd.`。任一项不通过、没有有效签名，或查询句柄被 Win32 `5` 拒绝的进程都按 `Unsupported` 处理，绝不致命：任何程序都可以取这个名字。
@@ -18,8 +18,8 @@
    4. 定位同目录下的 `GameAssembly.dll` 映像。
 
    每次新连接都会执行 `stream_id += 1` 并使用新的 `RoundHistory`。
-3. `worker::sample()` 调用 `Decoder::sample(&impl Memory, Image)`。`worker::classify()` 将 `Snapshot::{Waiting, State(Phase), Live(Frame)}` 分别转为一条 `worker::Message`。遇到 `Snapshot::Interrupted(frame)` 时，先发送 `Message::Frame(frame)`，再发送 `Message::State(Phase::Uncertain)`，使中断前后的速率分开计算。预加载和开始过渡报告不带分组的 `Starting`。只有 `MAIN` 确认己方参战后才开启分组，即使此时还没有计数。普通战斗的己方完成标记、当前战斗状态的完成标记或 `END` 可以结算已有分组。联防和 Boss 战不使用普通战斗的己方完成标记。阶段不写入 JSONL。
-4. `Message::Frame` 先经过 `RoundHistory::observe()` 去重，结算时沿用计数，再交给 `Recorder::append()` 写入。
+3. `sampling::Sampler` 在浮窗模式下调用 `Decoder::sample_stats()`，独立采集时调用 `Decoder::sample()`。`worker::classify()` 将 `Snapshot::{Waiting, State(Phase), Live(Frame)}` 分别转为一条 `worker::Message`。遇到 `Snapshot::Interrupted(frame)` 时，先发送 `Message::Frame(frame)`，再发送 `Message::State(Phase::Uncertain)`，使中断前后的速率分开计算。预加载和开始过渡报告不带分组的 `Starting`。只有 `MAIN` 确认己方参战后才开启分组，即使此时还没有计数。普通战斗的己方完成标记、当前战斗状态的完成标记或 `END` 可以结算已有分组。联防和 Boss 战不使用普通战斗的己方完成标记。阶段不写入 JSONL。
+4. `Message::Frame` 先经过 `RoundHistory::observe()` 去重，结算时沿用计数，再交给 `Recorder::publish()` 发布。
 5. 提权路径：`uac::Session::launch()` 用 `ShellExecuteExW("runas")` 启动同一个可执行文件，附带隐藏参数 `--uac-reader <token> <parent_pid> <game_pid>`。子进程运行 `worker::serve()`，通过命名管道发送 `Message`；主进程每次轮询最多读取 8 条。**只有主进程写文件。**
 
 错误的处理结果由 `io::ErrorKind` 和原始 Win32 错误码决定：
@@ -32,11 +32,12 @@
 |`open_read_handle` 阶段的原始 Win32 错误 `5`|唯一的 UAC 触发条件：当前进程必须未提权且 UAC 策略允许；否则报错退出|
 |其他错误，包括取消 UAC（`1223`）|致命：`run()` 返回错误，进程以退出码 1 结束|
 
-JSONL v3 规则（见 `src/record.rs`、`README.zh-CN.md`）：
+JSONL v4 规则（见 `src/record.rs`、`README.zh-CN.md`）：
 
-- 每行是一份累计快照（`schema_version: 3`），不是增量。按 `(capture_id, stream_id, round_marker)` 分组，从最后一行取各干员的伤害和 `healing`。不要把各帧相加，也不要把治疗量计入伤害。
+- 每行是一份累计快照（`schema_version: 4`），不是增量。按 `(capture_id, stream_id, round_marker)` 分组，从最后一行取各干员的伤害和 `healing`。不要把各帧相加，也不要把治疗量计入伤害。
+- 可选的 `board.camera` 保存独立采集时通过校验的 `CameraPose`。浮窗改用 `camera_link`。镜头移动不产生统计消息、序号间隔或归档记录。
 - 可选的帧级字段 `board` 含 `level`（关卡路径）、`width`、`height`（地图宽、高的格数）及 `units`。每个干员条目含 `key`、从左数的 `col`、从上数的 `row` 和地块高度类型 `height`（0 为地面，1 为高台）。结算时或棋盘未能一致读取时省略 `board`。
-- `sequence` 是流内的采样顺序，包含未写快照的采样。`round_marker` 按数据中心、席位、游戏回合和战斗类型分组。对局身份变化、重启、时钟回退或战斗中计数重置时新开分组；结算修正不换组。
+- `sequence` 是流内的采样顺序，包含只有状态的采样。连续重复的相同战斗帧只算一次观测。`round_marker` 按数据中心、席位、游戏回合和战斗类型分组。对局身份变化、重启、时钟回退或战斗中计数重置时新开分组；结算修正不换组。
 - 未从已观察到的空表开始连续采集己方数据时，非空表标记为 `estimated`。表指针缺失不算清空。结算沿用计数时保留原有标记。
 - `counters_carried_forward: true` 表示结束帧出现时计数表已消失，其计数沿用同一轮的最后一帧。之后如果出现非空的结算帧，会作为修正记录下来。
 - 缺失数据不补零。文件格式与平台无关。修改字段等于修改协议，需要提升 `schema_version`，并同时更新 `README.md` 和 `README.zh-CN.md` 中的字段表。
@@ -98,7 +99,7 @@ scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版
   - `CharAdvancedStats` 槽位：物理 `1`、法术 `2`、真实 `3`、治疗 `4`（`healing`）、元素 `5`；忽略槽位 `0`。
   - 只保留以 `char_` 开头的键。
 - **`unsafe`**：只允许出现在 Win32 调用处。`src/windows.rs` 为每个 `unsafe` 块写了 `// SAFETY:` 注释；`src/uac.rs` 以及 `src/main.rs` 中 `single_instance()` 的大部分 `unsafe` 块没有。新获得的句柄要立即包装成 `OwnedHandle`（参见 `uac::owned`）。其他资源使用 RAII 守卫（`TrustState`、`ComApartment`、`SecurityDescriptor`）。
-- **采集器并发**：同步、单线程、有界轮询。`main.rs` 和 `worker.rs` 各自定义了 `POLL_INTERVAL`（500 ms）。提权路径每次轮询最多读取 8 条消息，每次轮询的 IPC 读取量也有上限。不要引入异步运行时、依赖注入框架或额外线程；除主线程外，只有 `ctrlc` 的处理线程。
+- **采集器并发**：连接游戏的进程（含提权路径）使用原生统计线程和镜头线程，共享同一个通过验证的只读 `Game`。统计采样（`sampleHz`，默认 50）使用容量为 8 的有序消息队列。只有统计线程持有 `Decoder`，只有父进程分配观测序号和写盘。镜头检测（`cameraHz`，默认 60）和浮窗绘制（`refreshHz`，默认 25）独立调度。三项均为 1–100 Hz，跳过错过的周期。丢失己方视角时立即失效，切换目标时丢弃尚未完成的旧镜头读取，正常停止时先排空统计队列。
 - **测试注入点**：`battle::Memory`、`worker::serve` 的 `send` 闭包、`Consent::may_launch` 的 `is_elevated` 闭包。
 - **状态管理**：状态放在明确的枚举和小结构体里，例如 `Status`、`Source::{Local, Elevated}`、`Attached`、`Consent(bool)`、`Decoder { tracking, round }`、`RoundHistory { last }`。需要新状态时扩展这些类型，不要额外添加零散的布尔标志。
 - **语言**：文档成对维护：英文版 `README.md`、`AGENTS.md`，简体中文版 `README.zh-CN.md`、`AGENTS.zh-CN.md`。修改其中一份时，要在同一次改动中同步另一种语言的版本。代码、注释、CLI 帮助和控制台文本使用英文。命令、路径和代码标识保留原文。
@@ -119,7 +120,7 @@ scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版
   - 提权的采集子进程从不写文件。
   - 保留双向身份验证：管道客户端的 PID 必须等于主进程启动的子进程；管道服务端的 PID 必须等于主进程，且原生映像路径与子进程相同。
   - 同时保留 32 位十六进制随机令牌、受保护的 DACL、`PIPE_REJECT_REMOTE_CLIENTS`、10 s 握手超时，以及 `u32` 小端长度前缀分帧（载荷 1 B 至 64 KiB）。
-- **写盘**：收到第一条被接受的观测时，记录器才用 `create_new` 创建 `<epoch_nanos>-<pid>.jsonl`，从不覆盖已有文件。每次写入一个 JSON 对象和一个换行符，随即刷新。
+- **写盘**：覆盖层的 `recordCaptures` 默认关闭，独立命令行默认归档。统计线程在首次采样前和记录开关变更时，将 `Message::Recording` 和观测结果放进同一有序队列。处理开关不消耗采样序号。父进程缓存完整的 JSONL 记录（最多 32 MiB），第一次写出非空批次时才用 `create_new` 创建 `<epoch_nanos>-<pid>.jsonl`。结算、切换分组、退出模式或游戏、正常停止、关闭记录或达到缓存上限时写盘。提权子进程绝不写文件。
 - **单实例**：通过命名互斥体 `Local\ArknightsDamageCollector` 保证只运行一个实例。
 
 ## 重要文件
@@ -130,20 +131,21 @@ scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版
 |`src/windows.rs`|进程发现、客户端身份校验（PE、Authenticode）、`Game` 连接、基于 `ReadProcessMemory` 的 `Memory` 实现|
 |`src/battle.rs`|布局常量、`Memory` trait、`Decoder`、结构与稳定性校验|
 |`src/battle/garrison.rs`|Windows PC 2.8.01 卫戍协议状态机、己方出战、结算与棋子归属|
-|`src/worker.rs`|`Message` 传输枚举、`sample`/`classify`、提权子进程的 `serve` 循环|
+|`src/worker.rs`、`src/sampling.rs`|`Message`、分类、提权 `serve` 循环、独立读取线程、定时与有界传输|
+|`src/camera_link.rs`|通过会话内私有共享内存传输最新镜头。仅在管道认证后将随机令牌传给提权进程。投影前匹配流、分组和布阵，不能用匹配键代替归属校验。|
 |`src/uac.rs`|提权检测、`runas` 启动、命名管道和就绪事件、握手、消息分帧|
-|`src/record.rs`|`Frame`/`OperatorDamage`、含 `UnitTile` 条目的可选 `Board`、`RoundHistory`、`Recorder`、JSONL v3 的 `Entry`|
-|`README.md`、`README.zh-CN.md`|用户文档（英文、简体中文）：用法、UAC 行为、组件及 JSONL v3 字段表；两份内容保持一致|
+|`src/record.rs`|`Frame`/`OperatorDamage`、含 `UnitTile` 条目和 `CameraPose` 的可选 `Board`、`RoundHistory`、`Recorder`、JSONL v4 的 `Entry`|
+|`README.md`、`README.zh-CN.md`|用户文档（英文、简体中文）：用法、UAC 行为、组件及 JSONL v4 字段表；两份内容保持一致|
 |`LICENSE`、`THIRD-PARTY-NOTICES.txt`|项目采用 GPL-3.0-or-later（各 `Cargo.toml` 和 `gui/package.json` 的 `license`）。声明文件列出移植或随包分发的第三方内容（镜头模型、MAA 名称表；macOS 应用另见 `macos/THIRD-PARTY-NOTICES.txt`）。两个发布脚本都运行 `scripts/third-party-licenses.js <output> <target>=<packages>...` 生成 `THIRD-PARTY-LICENSES.txt`：各程序在其目标平台上链接的 crate（取自 `cargo metadata --filter-platform` 的普通依赖，不含过程宏和构建脚本）以及前端 `dependencies` 及其全部依赖的许可证；某个依赖既没有许可名称也没有许可文件时脚本失败；包内不带许可文件的依赖（少数 crate，如 `webview2-com`）会连同许可名称、仓库和发布时的修订号单独列出，并注明未收录其许可文本。许可文件从包内任意位置收集，因为有的只适用于包的一部分；`gui/tests/licenses.test.js`（由 `bun test tests` 运行；它让 Cargo 离线解析本机目标，因此需要本机构建 GUI 时已下载的 crate，或先运行 `cargo fetch --locked`）检查其中一个位于 crate 根目录之下的文件。`dist-linux.sh` 另把 llvm-mingw 的许可证放为 `LLVM-MINGW-LICENSE.txt`。两个发布脚本都把这两个文件和 `MAA-OPERATORS-LICENSE.txt` 一起放进发行包；移植或随包分发新内容时要补充条目|
 |`AGENTS.md`、`AGENTS.zh-CN.md`|本指南的英文版和简体中文版；两份内容保持一致|
 |`Cargo.toml`、`Cargo.lock`|workspace 成员、最低工具链版本、采集器依赖和 `windows-sys` 特性列表，以及 `static_vcruntime` 的 `[patch.crates-io]` 来源（其 3.0.0 发布包在 Windows 上无法解包）；整个 workspace 共用一个已提交的锁文件|
-|`overlay/win32/src/capture.rs`|只读取 JSONL v3。分开记录伤害和 `healing`，仅在 `Phase::Capturing` 阶段提供由 `board` 解析的 `Placement`。曲线图保留 605 秒游戏时间的样本；若有更早的样本，还保留位于截止点或其之前的一个基准样本。DPS/HPS 选取至少 5 秒前的最近样本，否则用最早样本；跨度不足 1 秒不计算|
+|`overlay/win32/src/capture.rs`|只读取 JSONL v4。分开记录伤害和 `healing`，仅在 `Phase::Capturing` 阶段提供由 `board` 解析的 `Placement`。曲线图保留 605 秒游戏时间的样本；若有更早的样本，还保留位于截止点或更早的一个基准样本。同一游戏时间的镜头变化替换最新样本。DPS/HPS 选取至少 5 秒前的最近样本，否则用最早样本；跨度不足 1 秒不计算|
 |`overlay/win32/src/config.rs`、`options.rs`|组件配置：`--config <file>` 读取的就是 GUI 保存为 `overlay` 的 camelCase JSON 对象。部分配置与默认值合并后再限制取值范围。`meter`（伤害统计）、`status`（状态行）和 `curve`（曲线图）的位置按游戏客户区内的可用范围取比例；`heads`（干员标签）跟随地块，没有独立位置。各组件均有缩放、不透明度、背景和文字样式|
 |`overlay/win32/src/view.rs`|纯布局：用绘制指令 `Op` 组成组件的 `Picture`，由 `Measure` 提供文字宽度。`view::head` 将每个选中的指标排成一行：伤害和占比的名称取自 `text.rs`，DPS 和 HPS 在两种语言中都保留缩写。名称排在一列，下一列的数值左对齐，整个标签在干员头顶居中显示。可在任意平台构建和测试|
 |`overlay/win32/src/paint.rs`|GDI 在背景色上不透明绘制。只有颜色与背景色完全相同的像素采用背景 alpha，再将组件不透明度计入每个预乘像素。Wine 配合 xwayland-satellite 会把 alpha 为 0 的像素画成黑色，因此 alpha 最低为 1。在 Windows 上，被遮挡的像素在预乘后清零|
 |`overlay/win32/src/game.rs`|在 Windows 上，只要游戏可见且未最小化、未被隐藏，即使游戏失焦也显示组件。`covering` 每次循环只枚举一次游戏前方的窗口，按普通可见窗口的可见边框计算遮挡，跳过最小化窗口和点击穿透的分层窗口。若游戏不在窗口层叠顺序中，则隐藏组件。不以其他窗口为基准调整层叠顺序：以管理员权限的窗口作为 `hWndInsertAfter` 调用 `SetWindowPos` 可能返回错误码 5。也不将游戏设为 owner，否则会共享输入队列。Wine 下保留编辑模式之外的前台限制，以及首次显示窗口时的指针限制|
 |`overlay/win32/src/widget.rs`|每个组件或标签一个分层窗口。平时点击穿透；有独立位置的组件在编辑模式下通过鼠标捕获实现拖动（`windows-sys` 特性 `Win32_UI_Input_KeyboardAndMouse`）。`widget::Input::Press` 携带 `WM_LBUTTONDOWN` 给出的按下位置，以组件左上角为原点，作为拖动偏移量|
-|`overlay/win32/src/camera.rs`|Arknights-Tile-Pos 镜头模型（MIT）。`VIEWS` 中的两个镜头按卫戍协议三期截图标定：己方棋盘（地图第 28–35 行）和与对手共用的竞技场（第 13–20 行，全景视角）。只有己方已部署干员都在同一镜头的行范围内时才选用该镜头；棋盘上没有己方干员、己方干员分布在两处或站在其他行时，不选镜头，也不显示标签。只在 55 × 36 格的 `act3autochess` 地图上投影，且客户区宽高比不得小于 16:9。覆盖层不读取游戏的实时镜头，因此查看干员详情或切换到竞技场的其他视角时，标签会错位|
+|`overlay/win32/src/camera.rs`|用与当前布阵匹配的最新已验证镜头投影 Arknights-Tile-Pos（MIT）地块模型，隐藏画面外的标签。只支持 55 × 36 格的 `act3autochess` 地图及宽高比不小于 16:9 的客户区。仅在缺少镜头且所有干员都位于同一标定区域时使用 `VIEWS`：己方棋盘第 28–35 行或第 1–4 行（第 38–44 列），全景竞技场第 13–20 行或第 23–26 行（第 19–35 列）。不沿用上一帧镜头|
 |`overlay/win32/src/app.rs`|采集器子进程生命周期、游戏窗口查找、焦点与指针判断、Windows 托盘，以及从标准输入读取 `options::Command` 的线程。编辑模式下，已启用且有独立位置的组件带边框和名称显示，无数据时使用 `Board::sample()`。Windows 上被按住的组件跟随指针。Linux 的 Wine 下，组件窗口留在原处，一份可点击穿透的副本（`Game.ghost`）跟随指针，松开后组件才移到副本的位置。Xwayland 将指针下方的窗口位置加上指针在窗口内的位置，作为报告的指针坐标。过去在鼠标按住时移动窗口，也会改变报告的指针坐标，导致组件远远跑在鼠标前面。拖动只上报改动的位置字段；滚轮缩放（每格 1.1 倍）只上报 `scale`。上报行包含最近应用的表单修订号，例如 `layout {"revision":3,"layout":{"meter":{"x":0.2}}}`。标签窗口复用，每次循环重新定位，不可拖动|
 |`gui/src-tauri/src/main.rs`、`error.rs`、`locale.rs`|Tauri 命令以 `Error` 类型报告错误。`start_overlay` 启动后通过 `update` 发送已保存的设置；`save_settings` 先写文件，再向运行中的覆盖层发送 `update`（发送失败返回 `Error::OverlayConfig`）。`set_overlay_edit` 发送编辑模式命令（`Error::OverlayEdit`）；`overlay_status` 报告 `OverlayStatus::Running { editing }`，覆盖层退出后则报告展平的 `Exited(Exit)`，其中包含本次退出的序号、版本、操作系统、采集器的预期路径、GUI 启动的程序及其参数、退出码和错误信息。“覆盖层”页只在用户点击复制时用 `gui/src/report.ts` 把这些事实组成排查报告，任何出错退出都提供，包括没有退出码或错误信息的情况；`copy_text` 仅由 Rust 通过 `tauri-plugin-clipboard-manager` 把文本写入剪贴板，因此 WebView 不需要新的剪贴板权限。`Session.lifecycle` 持有覆盖层标准输入（`launcher::Input`），串行执行启停和标准输入命令；轮询仅短暂持有 `Session.overlay` 锁；`Session.language` 保存最新的语言，拿到 `lifecycle` 的命令应用它。其他命令：`load_settings`、`stop_overlay`、`system_languages`、`operator_table`、`save_operators`。退出时停止覆盖层；再次启动时 `tauri-plugin-single-instance` 将已有 GUI 切到前台|
 |`gui/src-tauri/src/settings.rs`|`Settings.overlay` 按不透明的 `serde_json::Map` 保存。`save_settings` 以 `base` 比较有独立位置的组件的 `x`、`y`、`scale`：未改动的字段保留磁盘值，且不发给运行中的覆盖层。`Session.settings` 串行处理写入和通知；其中的 `LayoutOrder` 会丢弃已被更新的表单保存改写的上报字段。接受的变化合并到 `settings.json` 的 `overlay.widgets`。GUI 通过 `overlay-layout` 按顺序收到已保存的布局变化；覆盖层上报写盘失败则发出 `overlay-layout-error`|

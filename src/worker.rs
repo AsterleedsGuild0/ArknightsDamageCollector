@@ -1,18 +1,18 @@
-use std::{io, thread, time::Duration};
+use std::{io, thread};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    battle::{Decoder, Snapshot},
+    battle::Snapshot,
     protocol::Phase,
     record::Frame,
+    sampling::{self, CameraConfig, Sampler, Schedule},
     windows::{self, Game, Target},
 };
 
-const POLL_INTERVAL: Duration = Duration::from_millis(500);
-
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Message {
+    Recording(bool),
     Frame(Frame),
     State(Phase),
     Waiting,
@@ -37,41 +37,43 @@ impl Message {
 
 pub(crate) fn serve(
     game_pid: u32,
+    camera: Option<CameraConfig>,
     mut send: impl FnMut(&Message) -> io::Result<()>,
+    mut control: impl FnMut() -> io::Result<Schedule>,
 ) -> io::Result<()> {
-    let mut game = None;
-    let mut decoder = Decoder::default();
-    loop {
+    let sampler = loop {
+        let schedule = control()?;
+        if schedule == Schedule::STOP {
+            return send(&Message::Stopped);
+        }
         match windows::discover() {
             Ok(Target::Game(pid)) if pid == game_pid => {}
             Ok(_) => return send(&Message::Stopped),
             Err(error) => return send(&Message::failure("discover_process", error)),
         }
-
-        if let Some(game) = &game {
-            let messages = match sample(game, &mut decoder) {
-                Ok(messages) => messages,
-                Err(error) => return send(&Message::failure("sample_frame", error)),
-            };
-            for message in messages {
-                send(&message)?;
-            }
-        } else {
-            game = match Game::attach(game_pid) {
-                Ok(game) => game,
-                Err(failure) => return send(&Message::failure(failure.stage, failure.error)),
-            };
-            send(&Message::Waiting)?;
+        match Game::attach(game_pid) {
+            Ok(Some(game)) => match Sampler::start(game_pid, game, schedule, camera) {
+                Ok(sampler) => break sampler,
+                Err(error) => return send(&Message::failure("start_sampler", error)),
+            },
+            Ok(None) => send(&Message::Waiting)?,
+            Err(failure) => return send(&Message::failure(failure.stage, failure.error)),
         }
-        thread::sleep(POLL_INTERVAL);
+        thread::park_timeout(crate::protocol::interval(schedule.hz));
+    };
+    loop {
+        sampler.configure(control()?);
+        match sampler.next() {
+            Ok(Some(message)) => {
+                send(&message)?;
+                if matches!(message, Message::Stopped) {
+                    return Ok(());
+                }
+            }
+            Ok(None) => thread::park_timeout(sampling::CONTROL_POLL),
+            Err(error) => return send(&Message::failure("sample_frame", error)),
+        }
     }
-}
-
-pub(crate) fn sample(
-    game: &Game,
-    decoder: &mut Decoder,
-) -> io::Result<impl Iterator<Item = Message> + use<>> {
-    classify(decoder.sample(game, game.image()))
 }
 
 /// A failed placement recheck follows the validated counters in observation order.

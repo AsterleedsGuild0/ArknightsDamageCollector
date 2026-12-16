@@ -9,9 +9,11 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
+    time::{Duration, Instant},
 };
 
 const COLLECTOR_EXE: &str = "arknights-damage-collector.exe";
+const STOP_GRACE: Duration = Duration::from_secs(2);
 
 pub const OVERLAY_EXE: &str = "arknights-damage-overlay.exe";
 
@@ -61,7 +63,24 @@ impl Overlay {
         feed: &Feed,
         on_layout: impl Fn(LayoutReport) + Send + 'static,
     ) -> Result<(Self, Input), Error> {
-        let mut command = command(overlay, settings, operators)?;
+        let command = command(overlay, settings, operators)?;
+        // Nothing ends Wine processes when their GUI dies. Release those single-instance locks
+        // before starting; leave processes started elsewhere alone.
+        #[cfg(unix)]
+        {
+            let me = std::process::id();
+            end(&|gui| gui == me || !proton::is_running(gui), None)?;
+        }
+        Self::spawn(id, overlay, command, feed, on_layout)
+    }
+
+    fn spawn(
+        id: u64,
+        overlay: &Path,
+        mut command: Command,
+        feed: &Feed,
+        on_layout: impl Fn(LayoutReport) + Send + 'static,
+    ) -> Result<(Self, Input), Error> {
         let program = command.get_program().to_string_lossy().into_owned();
         let args = command
             .get_args()
@@ -75,15 +94,8 @@ impl Overlay {
         let job = job::kill_on_close().map_err(Error::start)?;
         #[cfg(windows)]
         let mut child = job::spawn(&job, &mut command).map_err(Error::start)?;
-        // Nothing ends Wine processes when the GUI that started them dies, and a leftover overlay
-        // keeps the overlay's single-instance lock. End those that this GUI, or a GUI that is
-        // gone, started, from whichever folder; processes started any other way are left alone.
         #[cfg(unix)]
-        let mut child = {
-            let me = std::process::id();
-            end(&|gui| gui == me || !proton::is_running(gui), None)?;
-            command.spawn().map_err(Error::start)?
-        };
+        let mut child = command.spawn().map_err(Error::start)?;
         let generation = feed.begin(id);
         let readers = live::Readers::start(&mut child, feed.clone(), generation, on_layout);
         let input = Input::take(&mut child);
@@ -116,9 +128,13 @@ impl Overlay {
         if !self.readers.ready_to_report() {
             return Ok(None);
         }
+        self.report_exit(status);
+        Ok(Some(status))
+    }
+
+    fn report_exit(&self, status: ExitStatus) {
         self.feed
             .exited(self.generation, status.success(), self.last_message());
-        Ok(Some(status))
     }
 
     pub fn last_message(&self) -> Option<String> {
@@ -141,22 +157,55 @@ impl Overlay {
         &self.args
     }
 
-    /// Ends the overlay and the collector, also after the overlay has exited on its own, and
-    /// returns once both are gone, so the next start can take their single-instance locks.
-    pub fn stop(mut self) -> Result<(), Error> {
+    /// Release both instance locks even on failure. Only an exit observed before enforcing
+    /// cleanup can tell us whether the collector finished its final archive write.
+    fn end_with_timeout(&mut self, grace: Duration) -> Result<ExitStatus, Error> {
+        // EOF on stdin asks the overlay to drain the last snapshots and the collector to flush.
+        let deadline = Instant::now() + grace;
+        let status = loop {
+            let status = self.child.try_wait().map_err(Error::stop)?;
+            if status.is_some() || Instant::now() >= deadline {
+                break status;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
         #[cfg(windows)]
         job::end(&self.job)?;
         #[cfg(unix)]
         {
             let me = std::process::id();
-            end(&|gui| gui == me, Some(&mut self.child))?;
+            end(
+                &|gui| gui == me,
+                status.is_none().then_some(&mut self.child),
+            )?;
         }
         self.child.wait().map_err(Error::stop)?;
-        // Save the last move before another overlay can start with the saved layout. The pipe
-        // closes once no process holds it; an inherited copy left open must not hold up Stop.
+        // The final layout and stderr diagnostic may still be in the pipes after exit. An
+        // inherited descriptor left open by a descendant must not hold up Stop indefinitely.
         self.readers.drain();
-        self.feed.stop(self.generation, None);
+        status.ok_or_else(|| {
+            self.feed.fail(self.generation, "stopForced", None);
+            Error::StopForced
+        })
+    }
+
+    /// A previous run's exit is diagnostic information, not a failure of the new start.
+    pub fn cleanup(&mut self) -> Result<(), Error> {
+        let status = self.end_with_timeout(STOP_GRACE)?;
+        self.report_exit(status);
         Ok(())
+    }
+
+    pub fn stop(&mut self) -> Result<(), Error> {
+        let status = self.end_with_timeout(STOP_GRACE)?;
+        if status.success() {
+            self.feed.stop(self.generation, None);
+            return Ok(());
+        }
+        let detail = self.last_message().unwrap_or_else(|| status.to_string());
+        self.feed
+            .fail(self.generation, "stopFailed", Some(detail.clone()));
+        Err(Error::StopFailed { detail })
     }
 }
 
@@ -667,5 +716,146 @@ mod proton {
             ));
             assert!(!runs_program(b"", overlay));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+    use std::sync::mpsc::{self, Receiver};
+    use tauri::ipc::{Channel, InvokeResponseBody};
+
+    const WRITE_ERROR: &str =
+        "Collector exited (1): write_capture: cannot create directory (os error 183)";
+
+    // Use real stdin/stdout/stderr and the production launcher/pipe readers, without starting
+    // the game or locating a Wine session. The last diagnostic is produced only after EOF.
+    fn bridge(
+        feed: &Feed,
+        id: u64,
+        wait_for_eof: bool,
+        code: u8,
+        detail: &str,
+    ) -> (Overlay, Input) {
+        #[cfg(unix)]
+        let mut command = {
+            let mut command = Command::new("sh");
+            command.env("ADC_WAIT", if wait_for_eof { "1" } else { "0" });
+            command.args(["-c", r#"printf '%s\n' "$ADC_FRAME"; if [ "$ADC_WAIT" = 1 ]; then read -r eof; fi; printf '%s\n' "$ADC_DETAIL" >&2; exit "$ADC_CODE""#]);
+            command
+        };
+        #[cfg(windows)]
+        let mut command = {
+            use std::os::windows::process::CommandExt;
+            let mut command = Command::new("cmd.exe");
+            command
+                .args(["/d", "/q", "/c"])
+                .raw_arg("echo %ADC_FRAME%&");
+            // A false cmd.exe IF can skip the rest of the command line, including EXIT.
+            if wait_for_eof {
+                command.raw_arg("set /p eof=&");
+            }
+            command.raw_arg("1>&2 echo %ADC_DETAIL%&exit /b %ADC_CODE%");
+            command
+        };
+        command
+            .env("ADC_FRAME", r#"live {"phase":"live","revision":1,"total":1020,"groupState":"active","round":1,"rows":[]}"#)
+            .env("ADC_CODE", code.to_string())
+            .env("ADC_DETAIL", detail);
+        Overlay::spawn(id, Path::new(OVERLAY_EXE), command, feed, |_| {}).unwrap()
+    }
+
+    fn subscribe(feed: &Feed) -> Receiver<Value> {
+        let (tx, rx) = mpsc::channel();
+        feed.subscribe(Channel::new(move |body| {
+            let InvokeResponseBody::Json(text) = body else {
+                panic!("expected a snapshot")
+            };
+            tx.send(serde_json::from_str(&text).unwrap()).unwrap();
+            Ok(())
+        }));
+        rx
+    }
+
+    fn await_live(events: &Receiver<Value>) {
+        loop {
+            let frame = events.recv_timeout(Duration::from_secs(5)).unwrap();
+            if frame["phase"] == "live" {
+                assert_eq!(frame["total"], 1020.);
+                return;
+            }
+            assert!(frame["phase"] == "starting" || frame["phase"] == "stopped");
+        }
+    }
+
+    #[test]
+    fn failed_stop_preserves_final_stderr_and_a_clean_restart_clears_the_warning() {
+        let session = crate::Session::default();
+        let events = subscribe(&session.live);
+        for (id, code, detail) in [(1, 1, WRITE_ERROR), (2, 0, "a nonfatal notice")] {
+            let (overlay, input) = bridge(&session.live, id, true, code, detail);
+            await_live(&events);
+            drop(input);
+            let result = session.finish(overlay);
+            let final_frame = events.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(final_frame["overlayId"], id);
+            assert_eq!(final_frame["total"], 1020.);
+            assert_eq!(final_frame["groupState"], "lastObserved");
+            if code == 0 {
+                result.unwrap();
+                assert_eq!(final_frame["phase"], "stopped");
+                assert!(final_frame["detail"].is_null() && final_frame["diagnostic"].is_null());
+            } else {
+                assert!(
+                    matches!(result, Err(Error::StopFailed { detail }) if detail == WRITE_ERROR)
+                );
+                assert_eq!(final_frame["phase"], "error");
+                assert_eq!(final_frame["diagnostic"], "stopFailed");
+                assert_eq!(final_frame["detail"], WRITE_ERROR);
+            }
+            assert!(crate::lock(&session.overlay).is_none());
+        }
+    }
+
+    #[test]
+    fn cleanup_of_a_spontaneous_failure_does_not_reject_the_next_start() {
+        let session = crate::Session::default();
+        let events = subscribe(&session.live);
+        let (mut overlay, _input) = bridge(&session.live, 1, false, 7, "upstream error");
+        await_live(&events);
+        assert_eq!(overlay.child.wait().unwrap().code(), Some(7));
+        session.cleanup(overlay).unwrap();
+        let final_frame = events.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(final_frame["phase"], "error");
+        assert!(final_frame["diagnostic"].is_null());
+        assert_eq!(final_frame["detail"], "upstream error");
+
+        let (next, input) = bridge(&session.live, 2, true, 0, "clean exit");
+        await_live(&events);
+        drop(input);
+        session.finish(next).unwrap();
+        let stopped = events.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(stopped["overlayId"], 2);
+        assert_eq!(stopped["phase"], "stopped");
+        assert!(stopped["detail"].is_null() && stopped["diagnostic"].is_null());
+    }
+
+    #[test]
+    fn forced_cleanup_is_not_a_final_write_diagnostic() {
+        let feed = Feed::default();
+        let events = subscribe(&feed);
+        // Hold stdin open so the child cannot finish during the zero-length grace period.
+        let (mut overlay, _input) = bridge(&feed, 1, true, 0, "not written before EOF");
+        await_live(&events);
+        assert!(matches!(
+            overlay.end_with_timeout(Duration::ZERO),
+            Err(Error::StopForced)
+        ));
+        assert!(!overlay.is_running().unwrap());
+        let final_frame = events.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(final_frame["phase"], "error");
+        assert_eq!(final_frame["diagnostic"], "stopForced");
+        assert!(final_frame["detail"].is_null());
     }
 }

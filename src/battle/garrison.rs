@@ -75,8 +75,8 @@ pub(super) enum View {
     Local(Local),
 }
 
-/// The reference chain and ownership evidence are compared again after reading counters.
-#[derive(PartialEq, Eq)]
+/// The reference chain and ownership evidence for one local view.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Local {
     pub id: Engagement,
     pub ended: bool,

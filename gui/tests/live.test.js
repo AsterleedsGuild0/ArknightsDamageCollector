@@ -199,6 +199,10 @@ test('a drag updates saved docking without overwriting pending edits', () => {
 
 const customized = {
   keepSeconds: 180,
+  sampleHz: 75,
+  cameraHz: 90,
+  refreshHz: 40,
+  recordCaptures: true,
   widgets: {
     meter: {
       x: 0.43,
@@ -218,6 +222,65 @@ const customized = {
 function receipt(args, sequence, overlay = args.settings.overlay, deliveryError = null) {
   return { sequence, settings: { ...args.settings, overlay }, layout: {}, deliveryError };
 }
+
+test('legacy settings save independent rates and require an opt-in for recording', async () => {
+  const store = freshSettings({ keepSeconds: 90 });
+  const defaults = { sampleHz: 50, cameraHz: 60, refreshHz: 25, recordCaptures: false };
+  expect(store.draft.overlay).toMatchObject(defaults);
+  store.draft.overlay.sampleHz = 100;
+  store.draft.overlay.cameraHz = 72;
+  store.draft.overlay.refreshHz = 1;
+  store.draft.overlay.recordCaptures = true;
+  expect(store.saved.overlay).toMatchObject(defaults);
+  onSave = (args) => receipt(args, 1);
+  expect(await store.save()).toBe(true);
+  expect(store.saved.overlay).toMatchObject({
+    sampleHz: 100,
+    cameraHz: 72,
+    refreshHz: 1,
+    recordCaptures: true,
+    keepSeconds: 90,
+  });
+  expect(store.dirty).toBe(false);
+});
+
+test('sampling and redraw controls normalize hand-edited values to whole Hz within range', () => {
+  expect(fillOverlay({ sampleHz: -1, cameraHz: 0, refreshHz: 101 })).toMatchObject({
+    sampleHz: 1,
+    cameraHz: 1,
+    refreshHz: 100,
+  });
+  expect(fillOverlay({ sampleHz: 20.8, cameraHz: 89.6, refreshHz: 30.2 })).toMatchObject({
+    sampleHz: 21,
+    cameraHz: 90,
+    refreshHz: 30,
+  });
+  expect(fillOverlay({ cameraHz: 120 }).cameraHz).toBe(100);
+  const invalid = { sampleHz: '75', cameraHz: '80', refreshHz: null, recordCaptures: 'true' };
+  expect(fillOverlay(invalid)).toMatchObject({
+    sampleHz: 50,
+    cameraHz: 60,
+    refreshHz: 25,
+    recordCaptures: false,
+  });
+});
+
+test('saving macOS settings clears hidden imported capture options without leaving a dirty draft', async () => {
+  const store = freshSettings({ sampleHz: 75, cameraHz: 90, refreshHz: 40, recordCaptures: true });
+  useLiveStore().platform = 'macos';
+  store.draft.overlay.keepSeconds = 60;
+  let submitted;
+  onSave = (args) => {
+    submitted = args.settings.overlay;
+    return receipt(args, 1);
+  };
+  expect(await store.save()).toBe(true);
+  expect(submitted).not.toHaveProperty('sampleHz');
+  expect(submitted).not.toHaveProperty('cameraHz');
+  expect(submitted).not.toHaveProperty('refreshHz');
+  expect(submitted).not.toHaveProperty('recordCaptures');
+  expect(store.dirty).toBe(false);
+});
 
 for (const [action, run] of [
   ['language change', (store) => store.setLanguage('en')],
@@ -298,9 +361,11 @@ test('the position action resets only coordinates and docking, including after a
   expect(store.dirty).toBe(true);
 });
 
-test('overlay defaults reset every widget and retention, with undo preserving unsaved edits', async () => {
+test('overlay defaults reset widgets, retention and rates, with undo preserving unsaved edits', async () => {
   const store = freshSettings(customized);
   store.draft.outputDir = '/pending';
+  store.draft.overlay.sampleHz = 12;
+  store.draft.overlay.cameraHz = 97;
   store.draft.overlay.widgets.curve.dock = 2;
   store.draft.overlay.widgets.meter.opacity = 0.2;
   const writes = [];
@@ -322,6 +387,8 @@ test('overlay defaults reset every widget and retention, with undo preserving un
   expect(store.saved.overlay).toEqual(fillOverlay(customized));
   expect(store.draft.overlay.widgets.curve.dock).toBe(2);
   expect(store.draft.overlay.widgets.meter.opacity).toBe(0.2);
+  expect(store.draft.overlay.sampleHz).toBe(12);
+  expect(store.draft.overlay.cameraHz).toBe(97);
   expect(store.draft.outputDir).toBe('/pending');
   expect(store.dirty).toBe(true);
   const staleUndo = await store.restoreOverlayDefaults();
@@ -1301,6 +1368,54 @@ async function liveReplay() {
   return { live, tick };
 }
 
+test('a queued spike updates history without reviving current rates after preparation', async () => {
+  for (const queued of [false, true]) {
+    const { live, tick } = await liveReplay();
+    tick(1, 0, 0, null);
+    tick(1, 1, 100, 100);
+    if (queued) {
+      tick(1, 1.02, 1020, null, { phase: 'waitingBattle', groupState: 'lastObserved' });
+      tick(1, 1.02, 1020, 1000, { archiveOnly: true });
+      expect(live.snapshot).toMatchObject({
+        phase: 'waitingBattle',
+        board: null,
+        recentDps: null,
+        recentHps: null,
+      });
+      expect(live.snapshot.rows[0]).toMatchObject({ recentDps: null, recentHps: null });
+      expect(live.history).toHaveLength(0);
+    } else {
+      tick(1, 1.02, 1020, 1000);
+    }
+    const settled = { phase: 'waitingBattle', groupState: 'ended' };
+    tick(1, 1.04, 1020, null, settled);
+    tick(1, 1.06, 1050, null, settled);
+    tick(2, 0, 0, null);
+    const [record] = live.history;
+    expect(record.snapshot).toMatchObject({ total: 1050, totalHealing: 262.5, board: null });
+    expect([record.peakDps, record.peakHps]).toEqual([1000, 250]);
+    expect(record.operatorPeaks.a).toEqual({ dps: 1000, hps: 250 });
+    expect(record.trend.map((point) => point.seconds)).toEqual([0, 1, 1.02]);
+  }
+});
+
+test('50 Hz trends cover ordinary and extended boss waves before rolling at five minutes', async () => {
+  const { live, tick } = await liveReplay();
+  for (const [round, duration] of [[1, 90], [2, 225], [3, 301]]) {
+    for (let i = 0; i <= duration * 50; i++) {
+      tick(round, i / 50, i * 2, i === 1 ? 900 : 100);
+    }
+    const start = Math.max(0, duration - 300);
+    const expected = Array.from({ length: (duration - start) * 2 + 1 }, (_, i) => start + i / 2);
+    expect(live.trend.map((p) => p.seconds)).toEqual(expected);
+    expect(live.trend.at(-1).operators.a).toEqual({ dps: 100, hps: 25 });
+    expect([live.peakDps, live.peakHps]).toEqual([900, 225]);
+    tick(round + 1, 0, 0, null);
+    expect(live.history[0].trend.map((p) => p.seconds)).toEqual(expected);
+    expect(live.history[0].operatorPeaks.a).toEqual({ dps: 900, hps: 225 });
+  }
+});
+
 test('a measured end only supersedes changed counters, including after visible expiry', async () => {
   for (const mode of ['direct', 'expired', 'reactivated']) {
     for (const archiveOnly of [true, false]) {
@@ -1423,7 +1538,7 @@ test('intermediate settlement amendments preserve the same peak rollback as sepa
 
 test('settlement trims old chart points on the display and in archive-only updates', async () => {
   for (const archiveOnly of [true, false])
-    for (const endpoint of [62, 70]) {
+    for (const endpoint of [302, 310]) {
       const { live, tick } = await liveReplay();
       tick(1, 1, 100, null);
       tick(1, 2, 600, 500);
@@ -1435,7 +1550,7 @@ test('settlement trims old chart points on the display and in archive-only updat
         rateSegment: 3,
         archiveOnly,
       });
-      const expected = endpoint === 62 ? [2, 3] : [];
+      const expected = endpoint === 302 ? [2, 3] : [];
       if (!archiveOnly) expect(live.trend.map((p) => p.seconds)).toEqual(expected);
       tick(2, 1, 9, null);
       expect(live.history[0].trend.map((p) => p.seconds)).toEqual(expected);

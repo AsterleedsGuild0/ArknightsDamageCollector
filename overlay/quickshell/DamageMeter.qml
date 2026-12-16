@@ -24,7 +24,7 @@ QtObject {
     function onFrame(line) {
         let f;
         try { f = JSON.parse(line); } catch (err) { return; }
-        if (f.schema_version !== 3) return;
+        if (f.schema_version !== 3 && f.schema_version !== 4) return;
         const nextGroup = `${f.capture_id}/${f.stream_id}/${f.round_marker}`;
         if (nextGroup === group && f.sequence <= sequence) return;
         if (nextGroup !== group || f.sequence !== sequence + 1 || f.estimated !== estimated
@@ -36,8 +36,11 @@ QtObject {
         const totals = {};
         for (const [name, d] of Object.entries(f.operators))
             totals[name] = d.physical + d.arts + d.true_damage + d.elemental;
-        if (!f.counters_carried_forward)
+        if (!f.counters_carried_forward) {
+            // Camera motion can change the snapshot without advancing battle time.
+            if (samples.length && samples[samples.length - 1].t === f.game_seconds) samples.pop();
             samples.push({ t: f.game_seconds, totals: totals });
+        }
         while (samples.length > 1 && f.game_seconds - samples[0].t > 5) samples.shift();
         operators = Object.entries(totals).map(([name, total]) => ({
             name: name.replace(/^char_\d+_/, ""),

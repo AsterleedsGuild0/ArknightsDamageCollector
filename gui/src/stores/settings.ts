@@ -17,6 +17,7 @@ import {
   type Layout,
   type OverlayConfig,
 } from '../overlayConfig';
+import { useLiveStore } from './live';
 
 type DisplaySettings = Omit<Settings, 'overlay'> & { overlay: OverlayConfig };
 type Restore =
@@ -177,10 +178,11 @@ export const useSettingsStore = defineStore('settings', () => {
   async function write(settings: DisplaySettings, restore?: Restore) {
     if (saving.value || !saved.value) return false;
     saving.value = true;
-    let sent: DisplaySettings | undefined;
+    let sent: Settings | undefined;
     try {
       // Keep a detached snapshot; edits made while the file is being written stay in the draft.
-      sent = structuredClone(toRaw(settings));
+      const form = structuredClone(toRaw(settings));
+      sent = form;
       const current = saved.value.overlay.widgets;
       const base: Layout = {};
       // Omit the fields being reset from the comparison base so a late drag cannot
@@ -189,9 +191,16 @@ export const useSettingsStore = defineStore('settings', () => {
         if (restore?.scope === 'positions') {
           base[id] = { scale: current[id].scale };
           for (const key of positionKeys) {
-            sent.overlay.widgets[id][key] = overlayDefaults.widgets[id][key];
+            form.overlay.widgets[id][key] = overlayDefaults.widgets[id][key];
           }
         } else if (!restore) base[id] = widgetLayout(current[id]);
+      }
+      const { isMacos } = useLiveStore();
+      if (isMacos) {
+        delete sent.overlay.sampleHz;
+        delete sent.overlay.cameraHz;
+        delete sent.overlay.refreshHz;
+        delete sent.overlay.recordCaptures;
       }
       const undo = restore?.scope === 'overlay' ? restore.undo : undefined;
       const result = await saveSettings(sent, base, restore?.scope, undo?.id);
@@ -221,6 +230,12 @@ export const useSettingsStore = defineStore('settings', () => {
           }
         }
         mergeLayout(layout);
+      }
+      if (isMacos && draft.value) {
+        // A file copied from Windows can have settings that macOS cannot edit.
+        // Follow the receipt for those fields, including on reset or undo.
+        const { sampleHz, cameraHz, refreshHz, recordCaptures } = overlay;
+        Object.assign(draft.value.overlay, { sampleHz, cameraHz, refreshHz, recordCaptures });
       }
       saved.value = { ...result.settings, overlay };
       if (restore?.scope === 'overlay') reset.value = undo ? null : { sequence: result.sequence };

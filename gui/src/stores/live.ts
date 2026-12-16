@@ -57,6 +57,7 @@ export interface LiveRoundRecord {
 }
 
 const MAX_HISTORY_ROUNDS = 19;
+export const TREND_SECONDS = 300;
 
 // The launcher can reissue the frozen display with a newer revision while
 // stopping or restarting. A producer's error or starting notice, however,
@@ -126,7 +127,9 @@ function correctedEndpoint(source: Measurements, next: LiveSnapshot) {
 
 function recentPoints(points: LiveTrendPoint[], value: LiveSnapshot) {
   const end = value.gameSeconds;
-  return end === null ? points : points.filter((p) => p.seconds >= end - 60 && p.seconds <= end);
+  return end === null
+    ? points
+    : points.filter((p) => p.seconds >= end - TREND_SECONDS && p.seconds <= end);
 }
 
 export const useLiveStore = defineStore('live', () => {
@@ -172,11 +175,12 @@ export const useLiveStore = defineStore('live', () => {
   const failure = ref<unknown>(null);
   const busy = ref(false);
   const error = computed(() => (failure.value === null ? null : errorText(failure.value)));
-  const label = computed(() =>
-    !isMacos.value && snapshot.value.phase === 'paused'
-      ? i18n.global.t('live.displayPaused')
-      : i18n.global.t(`live.phases.${snapshot.value.phase}`),
-  );
+  const label = computed(() => {
+    const phase = snapshot.value.phase;
+    if (phase === 'paused' && !isMacos.value) return i18n.global.t('live.displayPaused');
+    if (phase === 'live' && isMacos.value) return i18n.global.t('live.phases.liveMac');
+    return i18n.global.t(`live.phases.${phase}`);
+  });
   let channel: Channel<LiveSnapshot> | undefined;
   let archiveSeq = 0;
   // Compare with the last plotted frame even if several status updates arrived in between.
@@ -315,7 +319,7 @@ export const useLiveStore = defineStore('live', () => {
     const lastPoint = trend.value.at(-1);
     if (
       lastPoint &&
-      (prev.phase !== 'live' ||
+      ((!next.archiveOnly && prev.phase !== 'live') ||
         next.rateSegment !== plottedSegment ||
         seconds - lastPoint.seconds > 3)
     ) {
@@ -363,11 +367,14 @@ export const useLiveStore = defineStore('live', () => {
     for (const row of next.rows) {
       operators[row.id] = { dps: row.recentDps, hps: row.recentHps };
     }
-    const updated = [
-      ...current.filter((point) => point.seconds >= seconds - 60 && point.seconds < seconds),
-      { seconds, recentDps: next.recentDps, recentHps: next.recentHps, operators },
-    ];
-    trend.value = updated.length > 130 ? updated.slice(updated.length - 130) : updated;
+    // Keep the latest point in each half-second of game time. Peaks above
+    // still use every tick, even those replaced before a bucket closes.
+    const bucketEnd = Math.ceil(seconds * 2) / 2;
+    let first = 0;
+    while (first < current.length && current[first].seconds < seconds - TREND_SECONDS) first++;
+    const updated = current.slice(first, last && last.seconds > bucketEnd - 0.5 ? -1 : undefined);
+    updated.push({ seconds, recentDps: next.recentDps, recentHps: next.recentHps, operators });
+    trend.value = updated;
   }
 
   function saveRound(value: LiveSnapshot) {
@@ -433,7 +440,21 @@ export const useLiveStore = defineStore('live', () => {
         lastRevision = value.revision;
         const previous = snapshot.value;
         if (value.archiveOnly) {
-          saveRound(value);
+          // A queued measurement follows its rate-free waiting frame. Update the
+          // same round's trend and rollback checkpoint without changing the display.
+          if (
+            value.phase === 'live' &&
+            value.groupState === 'active' &&
+            previous.phase === 'waitingBattle' &&
+            previous.groupState === 'lastObserved' &&
+            previous.sessionId === value.sessionId &&
+            previous.round === value.round &&
+            previous.gameSeconds === value.gameSeconds
+          ) {
+            recordTrend(previous, value);
+          } else {
+            saveRound(value);
+          }
           return;
         }
         snapshot.value = value;

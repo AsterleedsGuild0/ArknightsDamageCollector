@@ -6,6 +6,7 @@ import { ranges } from '../overlayConfig';
 const props = defineProps<{
   field: keyof typeof ranges;
   label: string;
+  hint?: string;
 }>();
 const value = defineModel<number>({ required: true });
 const { t } = useI18n();
@@ -66,6 +67,7 @@ const display = computed(() => {
   if (isOpacity.value) return `${Math.round(value.value * 100)}%`;
   if (props.field === 'windowSeconds') return t('settings.keepSeconds', { seconds: value.value });
   if (props.field === 'maxRows') return t('widgets.rowsValue', { count: value.value });
+  if (props.field.endsWith('Hz')) return `${value.value} Hz`;
   if (isOffsetY.value) return `${value.value > 0 ? `+${value.value}` : value.value} px`;
   if (
     props.field === 'size' ||
@@ -85,10 +87,14 @@ const display = computed(() => {
     density="compact"
     v-bind="sliderBounds"
     :label="label"
+    :aria-label="label"
+    :aria-valuetext="display"
+    :hint="hint"
+    :persistent-hint="Boolean(hint)"
     :ticks="ticks"
     :show-ticks="ticks ? 'always' : false"
     :tick-size="ticks ? 3 : 2"
-    hide-details
+    :hide-details="!hint"
     :class="[
       'widget-slider',
       { 'widget-slider--ticks': Boolean(ticks), 'widget-slider--opacity': isOpacity },

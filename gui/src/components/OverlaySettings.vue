@@ -187,6 +187,40 @@ function choosePreset(value: OverlayPreset | null) {
         </v-slider>
       </div>
     </div>
+    <section v-if="!live.isMacos" class="px-4 py-3 border-b">
+      <WidgetSlider
+        v-model="config.sampleHz"
+        field="sampleHz"
+        :label="t('settings.sampleHz')"
+        :hint="t('settings.sampleHint')"
+        class="mb-3"
+      />
+      <WidgetSlider
+        v-model="config.cameraHz"
+        field="cameraHz"
+        :label="t('settings.cameraHz')"
+        :hint="t('settings.cameraHint')"
+        class="mb-3"
+      />
+      <WidgetSlider
+        v-model="config.refreshHz"
+        field="refreshHz"
+        :label="t('settings.refreshHz')"
+        :hint="t('settings.refreshHint')"
+      />
+      <v-switch
+        v-model="config.recordCaptures"
+        :label="t('settings.recordCaptures')"
+        :hint="t('settings.recordHint')"
+        persistent-hint
+        density="compact"
+        color="primary"
+        class="mt-3"
+      />
+      <p class="text-body-small text-medium-emphasis mt-2">
+        {{ t('settings.captureChangesApply') }}
+      </p>
+    </section>
     <div class="widget-layout">
       <div class="widget-list">
         <div class="text-label-medium text-medium-emphasis mx-2 mb-1">{{ t('widgets.list') }}</div>

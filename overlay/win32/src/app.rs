@@ -1,9 +1,9 @@
-//! Process lifetime, the message loop, edit mode and the tray icon. Single-threaded apart from
-//! the reader of commands on stdin: the loop wakes on window messages or every `FRAME_MS`
-//! milliseconds to follow the game window.
+//! The UI thread wakes on input, collector snapshots and the next scheduled deadline. Live GUI
+//! observations follow the collector; widget painting and game-window placement have their own clock.
 use crate::{
     camera::Camera,
-    capture::{self, Board, Tail, UnitTile},
+    camera_link::Link,
+    capture::{self, Board, UnitTile},
     collector::Collector,
     config::{self, Config, WidgetId},
     game::{self, Lookup},
@@ -11,6 +11,7 @@ use crate::{
     options::{self, Command},
     paint::Painter,
     placement::{self, Drag},
+    protocol::{STOP, frame_timer, interval, next_tick},
     text,
     view::{self, Picture, Rect},
     wide,
@@ -26,14 +27,17 @@ use std::{
     ptr::{null, null_mut},
     sync::mpsc::{self, Receiver},
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{
         ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, SetLastError, WPARAM,
     },
     Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType},
-    System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
+    System::{
+        LibraryLoader::GetModuleHandleW,
+        Threading::{CreateMutexW, GetCurrentThreadId, INFINITE, SetWaitableTimer},
+    },
     UI::{
         HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
         Shell::{
@@ -41,11 +45,12 @@ use windows_sys::Win32::{
         },
         WindowsAndMessaging::{
             AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-            DispatchMessageW, GetCursorPos, IDI_APPLICATION, LoadIconW, MB_ICONERROR, MB_OK,
-            MESSAGEBOX_STYLE, MF_STRING, MSG, MessageBoxW, MsgWaitForMultipleObjects, PM_REMOVE,
-            PeekMessageW, PostMessageW, QS_ALLINPUT, RegisterClassExW, SetForegroundWindow,
-            TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP,
-            WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_QUIT, WM_RBUTTONUP, WNDCLASSEXW,
+            DispatchMessageW, GetCursorPos, HMENU, IDI_APPLICATION, LoadIconW, MB_ICONERROR, MB_OK,
+            MENUINFO, MESSAGEBOX_STYLE, MF_STRING, MIM_STYLE, MNS_MODELESS, MSG, MessageBoxW,
+            MsgWaitForMultipleObjects, PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostMessageW,
+            PostThreadMessageW, QS_ALLINPUT, RegisterClassExW, SetForegroundWindow, SetMenuInfo,
+            TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND, WM_CONTEXTMENU,
+            WM_LBUTTONUP, WM_NULL, WM_QUIT, WM_RBUTTONUP, WM_UNINITMENUPOPUP, WNDCLASSEXW,
             WS_OVERLAPPED,
         },
     },
@@ -54,8 +59,11 @@ use windows_sys::Win32::{
 const CAPTION: &str = "Arknights Damage Overlay";
 const COLLECTOR_EXE: &str = "arknights-damage-collector.exe";
 const TRAY_MESSAGE: u32 = WM_APP + 1;
-const FRAME_MS: u32 = 50;
-const POLL: Duration = Duration::from_millis(250);
+const STOP_GRACE: Duration = Duration::from_millis(1500);
+const STOP_POLL: Duration = Duration::from_millis(20);
+/// Yield to window messages and painting between bursts; remaining entries stay queued in order.
+const LIVE_BATCH: usize = 32;
+const LIVE_BUDGET: Duration = Duration::from_millis(5);
 const LOOKUP: Duration = Duration::from_millis(500);
 const GAME_GONE: Duration = Duration::from_secs(5);
 /// Without a tray under Wine, an overlay that never finds the game would linger; it exits instead.
@@ -67,6 +75,8 @@ const HEAD_HEIGHT: f64 = 1.3;
 
 thread_local! {
     static TRAY_CLICKED: Cell<bool> = const { Cell::new(false) };
+    static TRAY_COMMAND: Cell<i32> = const { Cell::new(0) };
+    static MENU_CLOSED: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn main() {
@@ -123,23 +133,29 @@ pub fn main() {
     });
     let _tray = controller.and_then(Tray::add);
 
-    let not_before = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_nanos())
-        .saturating_sub(1_000_000_000);
-    let collector = Collector::spawn(&collector_exe, &output, options.allow_uac)
-        .unwrap_or_else(|error| fail(&text::cannot_start(&collector_exe, error)));
+    let thread_id = message_thread();
+    let (camera_token, camera_link) = Link::create(config.camera_hz)
+        .unwrap_or_else(|error| fail(&text::cannot_create_camera_link(error)));
+    let collector = Collector::spawn(
+        &collector_exe,
+        &output,
+        &config,
+        camera_token,
+        options.allow_uac,
+        move || {
+            wake(thread_id);
+        },
+    )
+    .unwrap_or_else(|error| fail(&text::cannot_start(&collector_exe, error)));
     let now = Instant::now();
     let mut app = App {
-        commands: commands(),
+        commands: commands(thread_id, options.live),
         wine,
         live: options.live,
         paused: None,
         live_output: capture::LiveOutput::default(),
-        output,
-        not_before,
         collector,
-        tail: None,
+        camera_link,
         problem: None,
         board: Board::new(keep(&config)),
         sample: Board::sample(),
@@ -154,9 +170,10 @@ pub fn main() {
         hidden: false,
         seen_game: false,
         missing_since: None,
-        next_poll: now,
+        next_status: now,
+        next_frame: now,
         next_lookup: now,
-        quit: false,
+        stop_by: None,
     };
     app.emit_live();
     app.run(controller);
@@ -167,21 +184,40 @@ fn keep(config: &Config) -> Option<Duration> {
     (config.keep_seconds > 0).then(|| Duration::from_secs(config.keep_seconds.into()))
 }
 
-/// Commands from stdin (`options::command`), read on their own thread so the loop never blocks
-/// on them. The GUI sends them while the overlay runs.
-fn commands() -> Receiver<Command> {
+/// PostThreadMessage requires the destination to have a message queue, even under Wine when
+/// there is no tray window and the game hasn't been found yet.
+fn message_thread() -> u32 {
+    let mut message = MSG::default();
+    // SAFETY: A non-removing peek creates this thread's queue; the out pointer is valid.
+    unsafe {
+        PeekMessageW(&mut message, null_mut(), 0, 0, PM_NOREMOVE);
+        GetCurrentThreadId()
+    }
+}
+
+fn wake(thread_id: u32) {
+    // SAFETY: A payload-free message to the UI queue created before either reader starts.
+    unsafe { PostThreadMessageW(thread_id, WM_NULL, 0, 0) };
+}
+
+/// Read commands off the UI thread and wake it immediately even at a 1 Hz widget refresh rate.
+fn commands(thread_id: u32, live: bool) -> Receiver<Command> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         for line in io::stdin().lines().map_while(Result::ok) {
             match options::command(&line) {
                 Some(Ok(command)) => {
                     if sender.send(command).is_err() {
-                        break;
+                        return;
                     }
+                    wake(thread_id);
                 }
                 Some(Err(error)) => eprintln!("{}", text::invalid_config(error)),
                 None => {}
             }
+        }
+        if live && sender.send(Command::Quit).is_ok() {
+            wake(thread_id);
         }
     });
     receiver
@@ -205,11 +241,9 @@ struct App {
     /// The frozen display. The live board still consumes transitions and capture lines.
     paused: Option<Board>,
     live_output: capture::LiveOutput,
-    output: PathBuf,
-    not_before: u128,
     collector: Collector,
-    tail: Option<Tail>,
-    /// A capture read failure, shown instead of the collector status until reading recovers.
+    camera_link: Link,
+    /// A pipe failure. Drain the child so a more specific final diagnostic can take precedence.
     problem: Option<String>,
     board: Board,
     /// Shown in edit mode while there is no battle to show.
@@ -226,101 +260,246 @@ struct App {
     hidden: bool,
     seen_game: bool,
     missing_since: Option<Instant>,
-    next_poll: Instant,
+    next_status: Instant,
+    next_frame: Instant,
     next_lookup: Instant,
-    quit: bool,
+    stop_by: Option<Instant>,
 }
 
 impl App {
     fn run(&mut self, controller: Option<HWND>) {
         let mut message = MSG::default();
-        while !self.quit {
-            // SAFETY: No handles to wait on; returns on input or after FRAME_MS.
-            unsafe { MsgWaitForMultipleObjects(0, null(), 0, FRAME_MS, QS_ALLINPUT) };
+        let timer = frame_timer();
+        let mut popup = None;
+        loop {
             // SAFETY: `message` is a valid out pointer for the whole loop.
             while unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) } != 0 {
                 if message.message == WM_QUIT {
-                    self.quit = true;
+                    self.stop(None);
                 }
                 unsafe {
                     TranslateMessage(&message);
                     DispatchMessageW(&message);
                 }
             }
+            if MENU_CLOSED.replace(false) {
+                popup = None;
+            }
             if TRAY_CLICKED.replace(false)
+                && self.stop_by.is_none()
+                && popup.is_none()
                 && let Some(controller) = controller
             {
-                self.menu(controller);
+                popup = self.menu(controller);
             }
-            if !self.quit {
-                self.tick(Instant::now());
+            let choice = TRAY_COMMAND.replace(0);
+            match choice {
+                MENU_TOGGLE => self.hidden = !self.hidden,
+                MENU_EXIT => self.stop(Some(text::closed_from_tray())),
+                _ => {}
+            }
+            let backlog = self.tick(choice == MENU_TOGGLE);
+            if let Some(exit) = self.collector.finished() {
+                if !exit.success() || self.stop_by.is_none() {
+                    fail(&text::collector_exited(
+                        exit.code(),
+                        &self.collector.status(&self.board),
+                    ));
+                }
+                if let Some(problem) = &self.problem {
+                    fail(problem);
+                }
+                return;
+            }
+            let deadline = if let Some(stop_by) = self.stop_by {
+                if Instant::now() >= stop_by {
+                    fail(
+                        self.problem
+                            .as_deref()
+                            .unwrap_or_else(|| text::collector_stop_timeout()),
+                    );
+                }
+                self.next_status.min(stop_by)
+            } else {
+                let next = self.next_status.min(self.next_frame).min(self.next_lookup);
+                self.board.next_deadline().map_or(next, |due| due.min(next))
+            };
+            if !backlog {
+                wait_until(deadline, timer.as_ref());
             }
         }
     }
 
-    fn tick(&mut self, now: Instant) {
+    /// Returns true when a bounded drain yielded, so we service messages and continue without
+    /// sleeping. A quiet stream does not trigger GUI serialization or rebuild the widgets.
+    fn tick(&mut self, mut place: bool) -> bool {
+        let mut publish = false;
         while let Ok(command) = self.commands.try_recv() {
-            self.apply(command);
+            if self.stop_by.is_none() {
+                place = true;
+                publish |= self.apply(command);
+            }
         }
-        if now >= self.next_poll {
-            self.next_poll = now + POLL;
-            if let Some(exit) = self.collector.poll(&mut self.board, now) {
-                // Without the collector there is nothing to show; a launcher shows why it ended.
-                fail(&exit);
-            }
-            if self.tail.is_none() {
-                self.problem =
-                    match capture::find_capture(&self.output, self.collector.id(), self.not_before)
-                    {
-                        Ok(Some(path)) => match Tail::open(&path) {
-                            Ok(tail) => {
-                                self.tail = Some(tail);
-                                None
-                            }
-                            Err(error) => Some(text::cannot_open(&path, error)),
-                        },
-                        Ok(None) => None,
-                        Err(error) => Some(text::cannot_read(&self.output, error)),
-                    };
-            }
-            if let Some(tail) = &mut self.tail {
-                self.problem = tail
-                    .poll(&mut self.board, now)
-                    .err()
-                    .map(text::cannot_read_capture);
-            }
-            self.board.check_freshness(now, self.problem.is_some());
-            self.board.expire(now);
-            self.rebuild = true;
-            self.emit_live();
-        }
-        if now >= self.next_lookup {
+        let now = Instant::now();
+        if self.stop_by.is_none() && now >= self.next_lookup {
             self.next_lookup = now + LOOKUP;
-            self.lookup(now);
+            let changed = self.lookup(now);
+            place |= changed;
+            publish |= changed;
+        }
+
+        let mut entry = self.collector.next_entry();
+        let status_due = now >= self.next_status;
+        let board_due = self.board.next_deadline().is_some_and(|due| now >= due);
+        if status_due || board_due || entry.is_some() || self.collector.input_drained() {
+            let had_tiles = self.board.placement().is_some();
+            let changed = self.collector.poll(&mut self.board, now);
+            self.hide_lost_tiles(had_tiles);
+            publish |= changed;
+            self.rebuild |= changed;
+        }
+
+        let mut count = 0;
+        let mut backlog = false;
+        while let Some(result) = entry {
+            match result {
+                Ok(entry) => {
+                    let had_tiles = self.board.placement().is_some();
+                    self.board.observe(entry, now);
+                    self.hide_lost_tiles(had_tiles);
+                    self.rebuild |= self.paused.is_none();
+                    // The launcher's per-observation history must not be limited by refreshHz.
+                    self.emit_live();
+                    publish = false;
+                }
+                Err(error) => {
+                    self.problem = Some(text::cannot_read_capture(error));
+                    self.stop(None);
+                    publish = true;
+                }
+            }
+            count += 1;
+            if count == LIVE_BATCH || now.elapsed() >= LIVE_BUDGET {
+                backlog = true;
+                break;
+            }
+            entry = self.collector.next_entry();
+        }
+        if self.board.finish_observations() {
+            self.rebuild = true;
+            publish = true;
+        }
+        let delayed = self.board.check_freshness(now, self.problem.is_some());
+        let expired = self.board.expire(now);
+        if delayed || expired {
+            self.rebuild |= self.paused.is_none();
+            publish = true;
+        }
+        if publish {
             self.emit_live();
         }
-        self.follow_mouse();
-        self.place();
+
+        let frame_due = now >= self.next_frame;
+        if self.stop_by.is_none() {
+            let moved = self.follow_mouse();
+            if frame_due || place || moved || delayed || expired {
+                self.place();
+            }
+        }
+        let finished = Instant::now();
+        if frame_due {
+            self.next_frame =
+                next_tick(self.next_frame, interval(self.config.refresh_hz), finished);
+        }
+        if status_due {
+            let period = if self.stop_by.is_some() {
+                STOP_POLL
+            } else {
+                interval(self.config.sample_hz)
+            };
+            self.next_status = next_tick(self.next_status, period, finished);
+        }
+        backlog
     }
 
-    fn apply(&mut self, command: Command) {
+    /// A phase barrier must unmap old heads even at 1 Hz, without repainting the other widgets.
+    fn hide_lost_tiles(&mut self, had_tiles: bool) {
+        if had_tiles
+            && self.board.placement().is_none()
+            && let Some(game) = &mut self.game
+        {
+            for (_, window) in &mut game.heads {
+                window.hide();
+            }
+        }
+    }
+
+    fn stop(&mut self, reason: Option<&str>) {
+        if self.stop_by.is_some() {
+            return;
+        }
+        if let Some(reason) = reason {
+            eprintln!("{reason}");
+        }
+        let now = Instant::now();
+        self.stop_by = Some(now + STOP_GRACE);
+        self.next_status = now;
+        // A child already exiting may have closed stdin; drain both output pipes before judging it.
+        if let Err(error) = self.collector.control(STOP)
+            && error.kind() != io::ErrorKind::BrokenPipe
+            && self.problem.is_none()
+        {
+            self.problem = Some(text::cannot_control_collector(error));
+        }
+    }
+
+    fn configure(&mut self, config: Config) {
+        let sent = config
+            .collector_changes(&self.config)
+            .try_for_each(|byte| self.collector.control(byte));
+        if let Err(error) = sent {
+            self.problem = Some(text::cannot_control_collector(error));
+            self.stop(None);
+            return;
+        }
+        let now = Instant::now();
+        if config.sample_hz != self.config.sample_hz {
+            self.next_status = now;
+        }
+        if config.camera_hz != self.config.camera_hz {
+            self.camera_link.set_hz(config.camera_hz);
+        }
+        if config.refresh_hz != self.config.refresh_hz {
+            self.next_frame = now;
+        }
+        self.rebuild |= config.widgets != self.config.widgets;
+        self.board.set_keep(keep(&config));
+        self.config = config;
+    }
+
+    /// True when the GUI needs a snapshot after reconciling any queued collector input.
+    fn apply(&mut self, command: Command) -> bool {
         match command {
-            Command::Lang(lang) => text::set_lang(lang),
+            Command::Lang(lang) => {
+                text::set_lang(lang);
+                self.rebuild = true;
+                return true;
+            }
             Command::Config(mut config) => {
                 // The widget being dragged stays under the pointer.
                 if let Some(drag) = &self.drag {
                     config.common_mut(drag.id).position = self.config.common(drag.id).position;
                 }
-                self.board.set_keep(keep(&config));
-                self.config = *config;
+                self.configure(*config);
             }
             Command::Update(update) => {
                 self.layout_revision = update.revision;
                 let baseline = self.drag.as_mut().map(|drag| (drag.id, &mut drag.baseline));
-                self.config = update.apply(&self.config, baseline);
-                self.board.set_keep(keep(&self.config));
+                let config = update.apply(&self.config, baseline);
+                self.configure(config);
             }
             Command::Edit(on) => {
+                self.rebuild |= self.edit != on;
                 self.edit = on;
                 if !on && let Some(drag) = self.drag.take() {
                     report(drag.id, self.layout_revision, drag.changes(&self.config));
@@ -334,15 +513,17 @@ impl App {
             Command::Pause => {
                 if self.paused.is_none() {
                     self.paused = Some(self.board.freeze());
+                    self.rebuild = true;
+                    self.emit_live();
                 }
             }
             Command::Resume => {
                 self.paused = None;
-                // Consume pending lines before publishing the first resumed state.
-                self.next_poll = Instant::now();
+                self.next_status = Instant::now();
                 self.rebuild = true;
-                return;
+                return true;
             }
+            Command::Quit => self.stop(None),
             Command::ShowGame => {
                 // A second client may have started since we cached the widget target.
                 if self.collector.notice(&self.board) != Some(capture::MULTIPLE_GAMES)
@@ -352,8 +533,7 @@ impl App {
                 }
             }
         }
-        self.rebuild = true;
-        self.emit_live();
+        false
     }
 
     fn live_phase(&self) -> (&'static str, Option<String>) {
@@ -386,11 +566,12 @@ impl App {
 
     /// Edit mode: a press starts a drag, the pointer moves the widget until release, and the
     /// wheel scales it. Each move or scale is reported to the GUI, which saves it.
-    fn follow_mouse(&mut self) {
+    fn follow_mouse(&mut self) -> bool {
         let input = widget::take_input();
         let Some(game) = &self.game else {
-            return;
+            return false;
         };
+        let mut changed = !input.is_empty();
         let find = |hwnd: HWND| {
             game.widgets
                 .iter()
@@ -407,8 +588,10 @@ impl App {
                 let frame = game::visible_frame(game.hwnd).unwrap_or(client);
                 if let Some(position) = drag.move_to(point, size, client, frame) {
                     config.common_mut(drag.id).position = position;
+                    return true;
                 }
             }
+            false
         };
         for input in input {
             match input {
@@ -452,19 +635,21 @@ impl App {
         if let Some(drag) = &mut self.drag
             && let Some(cursor) = game::cursor()
         {
-            move_to(drag, (cursor.x, cursor.y), &mut self.config);
+            changed |= move_to(drag, (cursor.x, cursor.y), &mut self.config);
         }
+        changed
     }
 
-    fn lookup(&mut self, now: Instant) {
+    /// True when a game window appeared, disappeared or was replaced.
+    fn lookup(&mut self, now: Instant) -> bool {
         if self
             .game
             .as_ref()
             .is_some_and(|game| game::is_alive(game.hwnd))
         {
-            return;
+            return false;
         }
-        self.game = None;
+        let had_game = self.game.take().is_some();
         self.drag = None;
         match game::find() {
             Lookup::One(hwnd) => {
@@ -495,24 +680,19 @@ impl App {
                 let since = *self.missing_since.get_or_insert(now);
                 let limit = if self.seen_game { GAME_GONE } else { GAME_WAIT };
                 if now - since >= limit {
-                    // A launcher reading stderr (the GUI) shows this as the exit reason.
-                    eprintln!(
-                        "{}",
-                        if self.seen_game {
-                            text::game_closed()
-                        } else {
-                            text::no_game_window()
-                        }
-                    );
-                    self.quit = true;
+                    self.stop(Some(if self.seen_game {
+                        text::game_closed()
+                    } else {
+                        text::no_game_window()
+                    }));
                 }
             }
             Lookup::None => {}
         }
+        had_game || self.game.is_some()
     }
 
     fn place(&mut self) {
-        let (phase, _) = self.live_phase();
         let board = self.paused.as_ref().unwrap_or(&self.board);
         let Some(game) = &mut self.game else {
             return;
@@ -561,11 +741,19 @@ impl App {
         if self.rebuild || base != self.base || resized {
             self.rebuild = false;
             self.base = base;
+            let notice = self.collector.notice(&self.board);
+            let phase = crate::status::phase(
+                &self.board,
+                true,
+                self.paused.is_some(),
+                notice,
+                self.problem.is_some(),
+            );
             let status = crate::status::display_notice(
                 board,
                 self.paused.is_some(),
                 self.problem.as_deref(),
-                self.collector.notice(&self.board),
+                notice,
             )
             .unwrap_or_else(|| self.collector.status(&self.board).into_owned());
             let status_dot = Some(match phase {
@@ -604,9 +792,9 @@ impl App {
             }
             let mut labels = labels.into_iter();
             for (unit, window) in &mut game.heads {
-                let label = labels.next();
-                window.set(label.as_ref().map(|(_, picture)| picture.clone()));
-                *unit = label.map(|(unit, _)| unit);
+                let (tile, picture) = labels.next().unzip();
+                window.set(picture);
+                *unit = tile;
             }
         }
         // Under Wine, xwayland-satellite attaches a newly mapped popup to the X11 window the
@@ -649,17 +837,21 @@ impl App {
         {
             fail(&text::cannot_draw_widget(error));
         }
-        // Labels follow the operators; their place is only known for maps the battle camera
-        // was fitted to.
+        // Read after painting: head windows can move even when every picture is unchanged.
         let heads = &self.config.widgets.heads;
         let lift = f64::from(heads.offset_y * base * heads.scale);
-        let camera = board.placement().and_then(|placement| {
-            Camera::battle(
-                placement,
-                client.right - client.left,
-                client.bottom - client.top,
-            )
-        });
+        let camera =
+            board
+                .keyed_placement()
+                .filter(|_| heads.enabled)
+                .and_then(|(key, placement)| {
+                    Camera::battle(
+                        placement,
+                        self.camera_link.latest(*key),
+                        client.right - client.left,
+                        client.bottom - client.top,
+                    )
+                });
         for (unit, window) in &mut game.heads {
             let (Some(unit), Some(camera), Some((width, height))) =
                 (unit.as_ref(), camera.as_ref(), window.size())
@@ -670,7 +862,10 @@ impl App {
             if !(window.is_shown() || may_map) {
                 continue;
             }
-            let spot = camera.spot(unit);
+            let Some(spot) = camera.spot(unit) else {
+                window.hide();
+                continue;
+            };
             let bottom = spot.y - spot.tile * HEAD_HEIGHT - lift;
             let at = (
                 client.left + (spot.x - f64::from(width) / 2.0).round() as i32,
@@ -682,39 +877,82 @@ impl App {
         }
     }
 
-    fn menu(&mut self, controller: HWND) {
+    /// A modal tray menu would suspend snapshot delivery and prevent EOF from flushing the
+    /// collector until the user clicked somewhere. Keep its handle until WM_UNINITMENUPOPUP.
+    fn menu(&self, controller: HWND) -> Option<Popup> {
         let toggle = wide(if self.hidden {
             text::show_overlay()
         } else {
             text::hide_overlay()
         });
         let exit = wide(text::exit());
-        // SAFETY: The menu is created, used and destroyed here; the strings outlive AppendMenuW.
-        let choice = unsafe {
-            let menu = CreatePopupMenu();
-            AppendMenuW(menu, MF_STRING, MENU_TOGGLE as usize, toggle.as_ptr());
-            AppendMenuW(menu, MF_STRING, MENU_EXIT as usize, exit.as_ptr());
+        let info = MENUINFO {
+            cbSize: size_of::<MENUINFO>() as u32,
+            fMask: MIM_STYLE,
+            dwStyle: MNS_MODELESS,
+            ..Default::default()
+        };
+        // SAFETY: Popup owns the handle; AppendMenuW copies the strings before they go away.
+        unsafe {
+            let handle = CreatePopupMenu();
+            if handle.is_null() {
+                return None;
+            }
+            let menu = Popup(handle);
+            if SetMenuInfo(handle, &info) == 0
+                || AppendMenuW(handle, MF_STRING, MENU_TOGGLE as usize, toggle.as_ptr()) == 0
+                || AppendMenuW(handle, MF_STRING, MENU_EXIT as usize, exit.as_ptr()) == 0
+            {
+                return None;
+            }
             let mut cursor = POINT { x: 0, y: 0 };
             GetCursorPos(&mut cursor);
             // Required so the menu closes when the user clicks elsewhere.
             SetForegroundWindow(controller);
-            let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON;
-            let choice = TrackPopupMenu(menu, flags, cursor.x, cursor.y, 0, controller, null());
+            let shown = TrackPopupMenu(
+                handle,
+                TPM_RIGHTBUTTON,
+                cursor.x,
+                cursor.y,
+                0,
+                controller,
+                null(),
+            );
             PostMessageW(controller, WM_NULL, 0, 0);
-            DestroyMenu(menu);
-            choice
-        };
-        match choice {
-            MENU_TOGGLE => self.hidden = !self.hidden,
-            MENU_EXIT => {
-                // A launcher (the GUI) shows the last stderr line as the exit reason, so every
-                // exit writes its own, past any earlier note such as an unreadable name table.
-                eprintln!("{}", text::closed_from_tray());
-                self.quit = true;
-            }
-            _ => {}
+            (shown != 0).then_some(menu)
         }
     }
+}
+
+struct Popup(HMENU);
+
+impl Drop for Popup {
+    fn drop(&mut self) {
+        // SAFETY: This is the menu returned by CreatePopupMenu, owned only by this guard.
+        unsafe { DestroyMenu(self.0) };
+    }
+}
+
+fn wait_until(deadline: Instant, timer: Option<&OwnedHandle>) {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return;
+    }
+    if let Some(timer) = timer {
+        let handle = timer.as_raw_handle();
+        // Negative 100 ns units specify a relative time. Round up, never poll-spin for a fraction.
+        let due = -(left.as_nanos().div_ceil(100) as i64);
+        // SAFETY: The timer and its handle live through the wait; no callback is installed.
+        unsafe {
+            if SetWaitableTimer(handle, &due, 0, None, null(), 0) != 0 {
+                MsgWaitForMultipleObjects(1, &handle, 0, INFINITE, QS_ALLINPUT);
+                return;
+            }
+        }
+    }
+    let ms = left.as_nanos().div_ceil(1_000_000) as u32;
+    // SAFETY: With zero handles the wait only observes input and the timeout.
+    unsafe { MsgWaitForMultipleObjects(0, null(), 0, ms, QS_ALLINPUT) };
 }
 
 /// What the widgets are built from.
@@ -884,6 +1122,14 @@ fn controller_window() -> io::Result<HWND> {
 }
 
 unsafe extern "system" fn controller_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_UNINITMENUPOPUP {
+        MENU_CLOSED.set(true);
+        return 0;
+    }
+    if msg == WM_COMMAND && l == 0 && matches!(w as i32, MENU_TOGGLE | MENU_EXIT) {
+        TRAY_COMMAND.set(w as i32);
+        return 0;
+    }
     if msg == TRAY_MESSAGE {
         if matches!(
             (l & 0xFFFF) as u32,
@@ -933,4 +1179,21 @@ fn fail(text: &str) -> ! {
         message(text, MB_OK | MB_ICONERROR);
     }
     std::process::exit(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_and_missed_frames_do_not_add_a_full_period_or_build_a_backlog() {
+        let start = Instant::now();
+        let period = Duration::from_millis(40);
+        for (finished, next) in [(0, 40), (9, 40), (40, 80), (111, 120)] {
+            assert_eq!(
+                next_tick(start, period, start + Duration::from_millis(finished)),
+                start + Duration::from_millis(next)
+            );
+        }
+    }
 }

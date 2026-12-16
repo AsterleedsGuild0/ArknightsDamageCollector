@@ -348,13 +348,6 @@ pub fn collector_exited(code: Option<i32>, status: &str) -> String {
     }
 }
 
-pub fn cannot_open(path: &Path, error: impl Display) -> String {
-    text!(
-        format!("Cannot open {}: {error}", path.display()),
-        format!("无法打开 {}：{error}", path.display()),
-    )
-}
-
 pub fn cannot_read(path: &Path, error: impl Display) -> String {
     text!(
         format!("Cannot read {}: {error}", path.display()),
@@ -364,8 +357,29 @@ pub fn cannot_read(path: &Path, error: impl Display) -> String {
 
 pub fn cannot_read_capture(error: impl Display) -> String {
     text!(
-        format!("Cannot read the capture: {error}"),
-        format!("无法读取记录：{error}"),
+        format!("Cannot read the live capture stream: {error}"),
+        format!("无法读取实时采集数据流：{error}"),
+    )
+}
+
+pub fn cannot_control_collector(error: impl Display) -> String {
+    text!(
+        format!("Cannot send a command to the collector: {error}"),
+        format!("无法将命令发送至采集器：{error}"),
+    )
+}
+
+pub fn collector_stop_timeout() -> &'static str {
+    text!(
+        "The collector did not finish shutting down; the recording may be incomplete.",
+        "采集器未能及时退出；记录可能不完整。",
+    )
+}
+
+pub fn cannot_create_camera_link(error: impl Display) -> String {
+    text!(
+        format!("Cannot create shared memory for camera updates: {error}"),
+        format!("无法为相机更新创建共享内存：{error}"),
     )
 }
 

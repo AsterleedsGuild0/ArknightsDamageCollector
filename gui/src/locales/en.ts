@@ -41,11 +41,12 @@ const en = {
     healingSummary: 'Healing output',
     operatorsCount: '{count} active',
     editOverlay: 'Edit overlay',
-    trendChart: 'Recent 60 s',
+    trendChart: 'Recent {seconds} s',
     trendTeam: 'Team DPS & HPS',
     trendEmpty: 'No trend data for this selection yet.',
     trendOperators: 'Top operators',
     peak: 'Peak',
+    sampledPeak: 'Chart sample peak',
     peakDps: 'Peak 5 s DPS',
     peakHps: 'Peak 5 s HPS',
     incidentalDamage: 'Damage',
@@ -94,7 +95,7 @@ const en = {
     startOverlay: 'Start overlay and statistics',
     pauseDisplay: 'Pause display',
     resumeDisplay: 'Resume display',
-    displayPaused: 'Display paused. Recording continues.',
+    displayPaused: 'Display paused. Collection continues.',
     pause: 'Pause collection',
     resume: 'Resume collection',
     showGame: 'Show game',
@@ -119,6 +120,9 @@ const en = {
       streamOversized: 'A live data message exceeded the size limit.',
       streamInvalid: 'The live data message was invalid.',
       streamRead: 'Could not read the live data stream.',
+      stopFailed:
+        'Collection stopped with an error. The pending recording batch may not have been saved in full.',
+      stopForced: 'Collection was forcibly stopped. Any pending recording batch may be incomplete.',
       invalidDefaults: 'Invalid overlay defaults.',
       appBusy: 'Another statistics app is running. Close it and try again.',
       appLockAccess: 'Cannot access the statistics app lock.',
@@ -149,7 +153,8 @@ const en = {
       uncertain: 'Waiting for your battle area',
       waitingDamage: 'Waiting for damage or healing',
       syncing: 'Synchronizing',
-      live: 'Live · sampling every 0.5 s',
+      live: 'Collecting battle data',
+      liveMac: 'Live · sampling every 0.5 s',
       paused: 'Collection paused',
       stalled: 'Game clock is stationary',
       delayed: 'Data delayed · retained last observation',
@@ -186,8 +191,21 @@ const en = {
     keepHintMac: 'Keep totals until the timeout or the next battle, whichever comes first.',
     timed: 'Set a duration',
     keepSeconds: '{seconds} s',
+    sampleHz: 'Battle sampling rate',
+    sampleHint:
+      'How often the collector reads battle data. Higher rates use more CPU and can produce larger files if recording is on.',
+    cameraHz: 'Camera sampling rate',
+    cameraHint:
+      'Samples the camera independently to position operator labels. Labels redraw at the overlay refresh rate. Raising this rate adds no damage samples or saved snapshots.',
+    refreshHz: 'Overlay refresh rate',
+    refreshHint:
+      'Limits how often the overlay redraws. A higher limit can use more CPU but does not create new samples.',
+    recordCaptures: 'Save battle history to disk',
+    recordHint:
+      'Applies to new samples, not queued ones. Changed snapshots are written to local JSONL at round end, when you leave the mode or game, stop collection or turn recording off, or when the buffer reaches 32 MiB.',
+    captureChangesApply: 'Save to apply these settings without restarting.',
     estimateHint:
-      'Recording pauses while you spectate. If you join mid-battle, switch back or miss samples, the overlay marks totals as estimated when they may include another player’s counters.',
+      'Collection pauses while you spectate. If you join mid-battle, switch back or miss samples, the overlay marks totals as estimated when they may include another player’s counters.',
     captureDir: 'Capture directory',
     captureDirPlaceholder: 'Collector default',
     captureDirHint:
@@ -254,7 +272,7 @@ const en = {
     headsHintMac:
       'On macOS, the 2.8.01 reader cannot verify which deployed operators are yours. Overhead labels are unavailable on all maps. Damage and healing statistics still work.',
     headsHint:
-      "Labels show during battles on garrison protocol season 3 maps, in a game window at least as wide as 16:9. They are misplaced while an operator's details are open or the arena is not in panorama view.",
+      'Labels follow the battle camera on season 3 garrison protocol maps in windows at least as wide as 16:9. If the camera is unavailable, labels use a fixed view where possible and may be misplaced.',
   },
   operators: {
     checkNames: 'Some name tables could not be read. Check operator settings.',
@@ -322,6 +340,8 @@ const en = {
     gameEnvironment: 'Cannot start the overlay: the game process has no {variable}.',
     startOverlay: 'Cannot start the overlay: {detail}',
     stopOverlay: 'Cannot stop the overlay: {detail}',
+    stopFailed: '@:live.diagnostics.stopFailed · {detail}',
+    stopForced: '@:live.diagnostics.stopForced',
     stopTimedOut: 'The overlay or the collector did not exit.',
     overlayStatus: 'Cannot read the overlay status: {detail}',
     overlayLanguage: 'Cannot switch the overlay language: {detail}',

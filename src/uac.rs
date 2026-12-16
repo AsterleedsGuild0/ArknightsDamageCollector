@@ -27,8 +27,8 @@ use windows_sys::{
             TokenIntegrityLevel,
         },
         Storage::FileSystem::{
-            CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_READ_ATTRIBUTES, FILE_WRITE_DATA,
-            OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile, SECURITY_ANONYMOUS,
+            CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+            FILE_WRITE_DATA, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_ANONYMOUS,
             SECURITY_SQOS_PRESENT, SYNCHRONIZE, WriteFile,
         },
         System::{
@@ -38,7 +38,7 @@ use windows_sys::{
             Pipes::{
                 ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId,
                 GetNamedPipeServerProcessId, PIPE_NOWAIT, PIPE_REJECT_REMOTE_CLIENTS,
-                PIPE_TYPE_BYTE,
+                PIPE_TYPE_BYTE, PeekNamedPipe,
             },
             Threading::{
                 CreateEventW, GetCurrentProcess, GetCurrentProcessId, GetProcessId, OpenEventW,
@@ -57,7 +57,10 @@ use windows_sys::{
     core::w,
 };
 
-use crate::worker::Message;
+use crate::{
+    sampling::{CameraConfig, Schedule},
+    worker::Message,
+};
 
 pub(crate) const WORKER_FLAG: &str = "--uac-reader";
 const TOKEN_BYTES: usize = 16;
@@ -66,7 +69,9 @@ const MAX_PAYLOAD: usize = 64 * 1024;
 const HEADER_SIZE: usize = size_of::<u32>();
 const MAX_PACKET: usize = HEADER_SIZE + MAX_PAYLOAD;
 const READ_CHUNK: usize = 8 * 1024;
-const CLIENT_ACCESS: u32 = FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+const CLIENT_ACCESS: u32 = FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+const CONTROL_PACKET: usize = HEADER_SIZE + 1;
+const INIT_PACKET: usize = CONTROL_PACKET + size_of::<u64>() + TOKEN_BYTES;
 /// `SECURITY_MANDATORY_MEDIUM_RID`, the integrity level of a normal user process.
 const MEDIUM_INTEGRITY: u32 = 0x2000;
 
@@ -136,21 +141,23 @@ pub(crate) struct Session {
     pipe: OwnedHandle,
     pending: Option<Handshake>,
     input: Packets,
+    sent: Option<Schedule>,
 }
 
 impl Session {
-    pub(crate) fn launch(game_pid: u32) -> io::Result<Self> {
+    pub(crate) fn launch(game_pid: u32, camera: Option<CameraConfig>) -> io::Result<Self> {
         let token = random_token()?;
         let pipe = create_pipe(&token)?;
         let ready = create_ready_event(&token)?;
         let process = launch_worker(&token, game_pid)?;
-        Self::from_worker(pipe, ready, process)
+        Self::from_worker(pipe, ready, process, camera)
     }
 
     fn from_worker(
         pipe: OwnedHandle,
         ready: OwnedHandle,
         process: OwnedHandle,
+        camera: Option<CameraConfig>,
     ) -> io::Result<Self> {
         let pid = unsafe { GetProcessId(process.as_raw_handle()) };
         if pid == 0 {
@@ -162,18 +169,34 @@ impl Session {
                 ready,
                 process,
                 pid,
+                camera,
                 started: Instant::now(),
             }),
             input: Packets::default(),
+            sent: None,
         })
     }
 
-    pub(crate) fn next(&mut self) -> io::Result<Option<Message>> {
+    pub(crate) fn next(&mut self, schedule: Schedule) -> io::Result<Option<Message>> {
         if let Some(pending) = &self.pending {
-            if !pending.accept(&self.pipe)? {
+            if schedule == Schedule::STOP {
+                return Ok(Some(Message::Stopped));
+            }
+            if !pending.accept(&self.pipe, schedule)? {
                 return Ok(None);
             }
             self.pending = None;
+            self.sent = Some(schedule);
+        }
+        if self.sent != Some(schedule) {
+            let command = schedule.encode();
+            // The worker may already have queued its final frames and exited.
+            if let Err(error) = write_command(&self.pipe, &[1, 0, 0, 0, command])
+                && !matches!(error.raw_os_error(), Some(109 | 232 | 233))
+            {
+                return Err(error);
+            }
+            self.sent = Some(schedule);
         }
         // Once authenticated, only the pipe signals EOF: the process can exit while
         // there are still records queued in the pipe or in our parser.
@@ -181,7 +204,32 @@ impl Session {
     }
 }
 
+fn write_command(pipe: &OwnedHandle, bytes: &[u8]) -> io::Result<()> {
+    let mut written = 0;
+    // SAFETY: The authenticated server owns the pipe; the command stays live through WriteFile.
+    if unsafe {
+        WriteFile(
+            pipe.as_raw_handle(),
+            bytes.as_ptr(),
+            bytes.len() as u32,
+            &mut written,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if written as usize != bytes.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "incomplete worker command",
+        ));
+    }
+    Ok(())
+}
+
 struct Handshake {
+    camera: Option<CameraConfig>,
     ready: OwnedHandle,
     process: OwnedHandle,
     pid: u32,
@@ -189,7 +237,7 @@ struct Handshake {
 }
 
 impl Handshake {
-    fn accept(&self, pipe: &OwnedHandle) -> io::Result<bool> {
+    fn accept(&self, pipe: &OwnedHandle, schedule: Schedule) -> io::Result<bool> {
         if self.started.elapsed() >= HANDSHAKE_TIMEOUT {
             return Err(handshake_timeout());
         }
@@ -205,6 +253,18 @@ impl Handshake {
                     if pid != self.pid {
                         return Err(permission_denied("unexpected elevated pipe client"));
                     }
+                    // The random mapping token never appears on the elevated command line.
+                    // A zero stream denotes standalone collection without an overlay.
+                    let mut init = [0u8; INIT_PACKET];
+                    init[..HEADER_SIZE]
+                        .copy_from_slice(&((INIT_PACKET - HEADER_SIZE) as u32).to_le_bytes());
+                    init[HEADER_SIZE] = schedule.encode();
+                    if let Some(camera) = self.camera {
+                        init[CONTROL_PACKET..CONTROL_PACKET + 8]
+                            .copy_from_slice(&camera.stream_id.to_le_bytes());
+                        init[CONTROL_PACKET + 8..].copy_from_slice(&camera.token);
+                    }
+                    write_command(pipe, &init)?;
                     // The worker can only wait on this event, and cannot send a
                     // record until the server authenticates its actual process ID.
                     if unsafe { SetEvent(self.ready.as_raw_handle()) } == 0 {
@@ -221,6 +281,51 @@ impl Handshake {
             false => Ok(false),
         }
     }
+}
+
+/// Single-reader pipe. Consume only complete commands without waiting for the next write.
+pub(crate) fn read_available(
+    input: &impl AsRawHandle,
+    bytes: &mut [u8],
+    width: usize,
+) -> io::Result<usize> {
+    let mut available = 0;
+    // SAFETY: The borrowed pipe stays open and only the byte count is requested.
+    if unsafe {
+        PeekNamedPipe(
+            input.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            &mut available,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let count = (available as usize).min(bytes.len()) / width * width;
+    if count == 0 {
+        return Ok(0);
+    }
+    let mut read = 0;
+    // SAFETY: This is the only reader; count is bounded by both buffer and available data.
+    if unsafe {
+        ReadFile(
+            input.as_raw_handle(),
+            bytes.as_mut_ptr(),
+            count as u32,
+            &mut read,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if read as usize != count {
+        return Err(invalid_packet("truncated control command"));
+    }
+    Ok(count)
 }
 
 pub(crate) struct Writer {
@@ -263,18 +368,68 @@ impl Writer {
         ))
     }
 
-    pub(crate) fn send(&mut self, message: &Message) -> io::Result<()> {
-        self.packet.clear();
-        self.packet.resize(HEADER_SIZE, 0);
-        serde_json::to_writer(CappedPacket(&mut self.packet), message)?;
-        let length = (self.packet.len() - HEADER_SIZE) as u32;
-        self.packet[..HEADER_SIZE].copy_from_slice(&length.to_le_bytes());
-        let mut bytes = self.packet.as_slice();
+    fn initial(pipe: &OwnedHandle) -> io::Result<(Schedule, Option<CameraConfig>)> {
+        let mut init = [0; INIT_PACKET];
+        if read_available(pipe, &mut init, INIT_PACKET)? != INIT_PACKET
+            || init[..HEADER_SIZE] != ((INIT_PACKET - HEADER_SIZE) as u32).to_le_bytes()
+        {
+            return Err(invalid_packet("invalid worker configuration"));
+        }
+        let schedule = Schedule::decode(init[HEADER_SIZE])
+            .filter(|s| *s != Schedule::STOP)
+            .ok_or_else(|| invalid_packet("invalid initial sampling command"))?;
+        let stream_id =
+            u64::from_le_bytes(init[CONTROL_PACKET..CONTROL_PACKET + 8].try_into().unwrap());
+        let camera = (stream_id != 0).then(|| CameraConfig {
+            stream_id,
+            token: init[CONTROL_PACKET + 8..].try_into().unwrap(),
+        });
+        Ok((schedule, camera))
+    }
+
+    pub(crate) fn serve(mut self, game_pid: u32) -> io::Result<()> {
+        let (mut schedule, camera) = Self::initial(&self.pipe)?;
+        let pipe = &self.pipe;
+        let packet = &mut self.packet;
+        crate::worker::serve(
+            game_pid,
+            camera,
+            |message| Self::send(pipe, packet, message),
+            || {
+                schedule = Self::control(pipe, schedule)?;
+                Ok(schedule)
+            },
+        )
+    }
+
+    fn control(pipe: &OwnedHandle, mut schedule: Schedule) -> io::Result<Schedule> {
+        let mut bytes = [0; CONTROL_PACKET * 16];
+        let count = read_available(pipe, &mut bytes, CONTROL_PACKET)?;
+        for command in bytes[..count].chunks_exact(CONTROL_PACKET) {
+            if command[..HEADER_SIZE] != 1u32.to_le_bytes() {
+                return Err(invalid_packet("invalid command length"));
+            }
+            schedule = Schedule::decode(command[HEADER_SIZE])
+                .ok_or_else(|| invalid_packet("invalid sampling command"))?;
+            if schedule == Schedule::STOP {
+                break;
+            }
+        }
+        Ok(schedule)
+    }
+
+    fn send(pipe: &OwnedHandle, packet: &mut Vec<u8>, message: &Message) -> io::Result<()> {
+        packet.clear();
+        packet.resize(HEADER_SIZE, 0);
+        serde_json::to_writer(CappedPacket(packet), message)?;
+        let length = (packet.len() - HEADER_SIZE) as u32;
+        packet[..HEADER_SIZE].copy_from_slice(&length.to_le_bytes());
+        let mut bytes = packet.as_slice();
         while !bytes.is_empty() {
             let mut written = 0;
             if unsafe {
                 WriteFile(
-                    self.pipe.as_raw_handle(),
+                    pipe.as_raw_handle(),
                     bytes.as_ptr(),
                     bytes.len() as u32,
                     &mut written,
@@ -402,10 +557,10 @@ fn create_pipe(token: &str) -> io::Result<OwnedHandle> {
     owned(unsafe {
         CreateNamedPipeW(
             name.as_ptr(),
-            PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
             PIPE_TYPE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1,
-            0,
+            4096,
             MAX_PACKET as u32,
             0,
             &security.attributes(),
@@ -682,24 +837,51 @@ mod tests {
     use super::*;
     use crate::protocol::Phase;
 
-    #[test]
-    fn local_pipe_drains_queued_records_after_the_writer_closes() -> io::Result<()> {
+    fn connected(camera: Option<CameraConfig>) -> io::Result<(Session, OwnedHandle, OwnedHandle)> {
         let token = random_token()?;
         let pid = unsafe { GetCurrentProcessId() };
         let server = create_pipe(&token)?;
         let ready = create_ready_event(&token)?;
         let process =
             owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) })?;
-        let mut session = Session::from_worker(server, ready, process)?;
+        let session = Session::from_worker(server, ready, process, camera)?;
         let signal = open_ready_event(&token)?;
         let pipe = open_pipe(&token)?;
         authenticate_server(&pipe, pid)?;
-        let mut writer = Writer {
-            pipe,
-            packet: Vec::new(),
+        Ok((session, signal, pipe))
+    }
+
+    #[test]
+    fn local_pipe_drains_queued_records_after_the_writer_closes() -> io::Result<()> {
+        let camera = CameraConfig {
+            token: [41; 16],
+            stream_id: 7,
         };
-        assert!(session.next()?.is_none());
+        let (mut session, signal, pipe) = connected(Some(camera))?;
+        let mut packet = Vec::new();
+        let mut send = |message: &Message| Writer::send(&pipe, &mut packet, message);
+        let initial = Schedule {
+            hz: 50,
+            recording: true,
+        };
+        let fast = Schedule {
+            hz: 100,
+            recording: false,
+        };
+        assert!(session.next(initial)?.is_none());
         assert!(wait(&signal, 0)?);
+        assert_eq!(Writer::initial(&pipe)?, (initial, Some(camera)));
+        assert!(
+            session
+                .next(Schedule {
+                    hz: 1,
+                    recording: true
+                })?
+                .is_none()
+        );
+        assert!(session.next(fast)?.is_none());
+        assert_eq!(Writer::control(&pipe, initial)?, fast);
+        assert_eq!(Writer::control(&pipe, fast)?, fast);
         let phases = [
             Phase::Preparing,
             Phase::Starting,
@@ -710,9 +892,9 @@ mod tests {
             Phase::Waiting,
             Phase::Settling,
         ];
-        writer.send(&Message::Waiting)?;
+        send(&Message::Waiting)?;
         for phase in phases {
-            writer.send(&Message::State(phase))?;
+            send(&Message::State(phase))?;
         }
         let frame = crate::record::Frame {
             round_marker: 7,
@@ -723,22 +905,164 @@ mod tests {
             operators: Default::default(),
             board: None,
         };
-        writer.send(&Message::Frame(frame.clone()))?;
-        writer.send(&Message::InvalidFrame)?;
-        writer.send(&Message::Stopped)?;
-        drop(writer);
+        send(&Message::Frame(frame.clone()))?;
+        send(&Message::InvalidFrame)?;
+        assert!(matches!(
+            session.next(Schedule::STOP)?,
+            Some(Message::Waiting)
+        ));
+        assert_eq!(Writer::control(&pipe, fast)?, Schedule::STOP);
+        send(&Message::Stopped)?;
+        drop(pipe);
 
-        assert!(matches!(session.next()?, Some(Message::Waiting)));
         for phase in phases {
-            assert!(matches!(session.next()?, Some(Message::State(state)) if state == phase));
+            assert!(
+                matches!(session.next(Schedule::STOP)?, Some(Message::State(state)) if state == phase)
+            );
         }
-        assert!(matches!(session.next()?, Some(Message::Frame(received)) if received == frame));
-        assert!(matches!(session.next()?, Some(Message::InvalidFrame)));
-        assert!(matches!(session.next()?, Some(Message::Stopped)));
+        assert!(
+            matches!(session.next(Schedule::STOP)?, Some(Message::Frame(received)) if received == frame)
+        );
+        assert!(matches!(
+            session.next(Schedule::STOP)?,
+            Some(Message::InvalidFrame)
+        ));
+        assert!(matches!(
+            session.next(Schedule::STOP)?,
+            Some(Message::Stopped)
+        ));
         assert_eq!(
-            session.next().err().unwrap().kind(),
+            session.next(Schedule::STOP).err().unwrap().kind(),
             io::ErrorKind::BrokenPipe
         );
+        Ok(())
+    }
+
+    #[test]
+    fn recording_switches_follow_the_sample_boundary_through_backpressure() -> io::Result<()> {
+        use crate::{Stream, record::Recorder, sampling::Sampler};
+        use std::{fs, sync::mpsc};
+
+        for elevated in [false, true] {
+            for recording in [false, true] {
+                let mut schedule = Schedule { hz: 100, recording };
+                let mut channel = if elevated {
+                    Some(connected(None)?)
+                } else {
+                    None
+                };
+                let mut packet = Vec::new();
+                if let Some((session, _, pipe)) = &mut channel {
+                    assert!(session.next(schedule)?.is_none());
+                    schedule = Writer::initial(pipe)?.0;
+                }
+                // Hold the producer after #9 and #10 so changing the switch and draining
+                // the previous samples cannot race the next poll, even on a slow host.
+                let (full, blocked) = mpsc::channel();
+                let (resume, gate) = mpsc::channel();
+                let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
+                let mut index = 0;
+                let sampler = Sampler::spawn(schedule, move || {
+                    index += 1;
+                    if index > 11 {
+                        return Ok(None);
+                    }
+                    let Message::Frame(mut frame) =
+                        crate::tests::local_frame(1, false, false, false)
+                    else {
+                        unreachable!()
+                    };
+                    frame.frame = index;
+                    frame.game_seconds = f64::from(index) / 100.;
+                    if index == 9 {
+                        full.send(()).unwrap();
+                    }
+                    let pause = index == 9 || index == 10;
+                    let gate = gate.clone();
+                    Ok(Some(std::iter::once(Message::Frame(frame)).chain(
+                        std::iter::from_fn(move || {
+                            if pause {
+                                gate.lock()
+                                    .unwrap()
+                                    .recv_timeout(Duration::from_secs(3))
+                                    .unwrap();
+                            }
+                            None
+                        }),
+                    )))
+                })?;
+                let dir = std::env::temp_dir().join(random_token()?);
+                let mut recorder = Recorder::new(dir.clone())?;
+                let mut stream = Stream::new(1);
+                let mut live = Vec::new();
+                let mut drain = |count,
+                                 schedule,
+                                 channel: &mut Option<(Session, OwnedHandle, OwnedHandle)>|
+                 -> io::Result<()> {
+                    for _ in 0..count {
+                        let mut message = sampler.receive()?;
+                        if let Some((session, _, pipe)) = channel {
+                            Writer::send(pipe, &mut packet, &message)?;
+                            message = session.next(schedule)?.unwrap();
+                        }
+                        let _ = stream.dispatch(
+                            [Ok(message)],
+                            |_| Ok(()),
+                            |item| recorder.apply(item, Some(&mut live)),
+                        )?;
+                    }
+                    Ok(())
+                };
+                drain(1, schedule, &mut channel)?; // initial mode, leaving all eight slots for frames
+                blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+                for boundary in [9, 10] {
+                    if boundary == 10 {
+                        // Consume the new mode and #10 before switching back. The
+                        // producer cannot begin #11 until we release its second gate.
+                        drain(2, schedule, &mut channel)?;
+                    }
+                    let prior = schedule;
+                    schedule.recording = !schedule.recording;
+                    if let Some((session, _, pipe)) = &mut channel {
+                        assert!(session.next(schedule)?.is_none());
+                        assert_eq!(Writer::control(pipe, prior)?, schedule);
+                    }
+                    sampler.configure(schedule);
+                    if boundary == 9 {
+                        drain(9, schedule, &mut channel)?;
+                    }
+                    resume.send(()).unwrap();
+                }
+                drain(3, schedule, &mut channel)?; // mode, #11 and Stopped
+                recorder.flush()?;
+                drop(recorder);
+                let path = fs::read_dir(&dir)?.next().unwrap()?.path();
+                let archived = fs::read_to_string(path)?;
+                fs::remove_dir_all(dir)?;
+                let sequences = |lines: &str| {
+                    lines
+                        .lines()
+                        .map(|line| {
+                            let value: serde_json::Value = serde_json::from_str(line).unwrap();
+                            assert_eq!(value["frame"], value["sequence"]);
+                            value["frame"].as_u64().unwrap()
+                        })
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    sequences(std::str::from_utf8(&live).unwrap()),
+                    (1..=11).collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    sequences(&archived),
+                    if recording {
+                        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 11]
+                    } else {
+                        vec![10]
+                    }
+                );
+            }
+        }
         Ok(())
     }
 
