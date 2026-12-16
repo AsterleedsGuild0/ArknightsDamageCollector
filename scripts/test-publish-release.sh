@@ -6,8 +6,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
 export GH_REPO=example/collector GITHUB_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-printf 'windows' > ArknightsDamageCollector-aaaaaaaaaaaa-windows-x64.zip
-printf 'linux' > ArknightsDamageCollector-aaaaaaaaaaaa-linux-x64-proton.tar.gz
+archive_prefix="ArknightsDamageCollector-aaaaaaaaaaaa"
 
 # Use a file for state shared across the publisher's command substitutions.
 gh() {
@@ -24,6 +23,11 @@ gh() {
       echo "$GITHUB_SHA" ;;
     "repos/$GH_REPO/releases")
       [[ $* == *'draft=true'* && $* == *"prerelease=$expected_pre"* ]] || return 1
+      if [[ $MACOS_SIGNED == true ]]; then
+        [[ $* != *'body='* ]] || return 1
+      else
+        [[ $* == *'body='* && $* == *'xattr -dr com.apple.quarantine'* ]] || return 1
+      fi
       echo 42 ;;
     "https://uploads.github.com/$draft/assets?name="*)
       echo "${2##*=}" >> uploads ;;
@@ -40,30 +44,46 @@ gh() {
   esac
 }
 
-export KIND GITHUB_REF_NAME GITHUB_REF
-for KIND in release prerelease; do
-  expected_pre=false
-  GITHUB_REF_NAME=v1.2.3
-  if [[ $KIND == prerelease ]]; then
-    expected_pre=true
-    GITHUB_REF_NAME=pre1.2.3
-  fi
-  GITHUB_REF="refs/tags/$GITHUB_REF_NAME"
-  for scenario in unchanged moved deleted; do
-    : > uploads
-    : > requests
-    set +e
-    # shellcheck source=scripts/publish-release.sh
-    (source "$publisher") > result.log 2>&1
-    status=$?
-    set -e
-    if [[ $(wc -l < uploads) != 3 ]] ||
-      [[ $scenario == unchanged && ($status != 0 || $(<requests) != publish) ]] ||
-      [[ $scenario != unchanged && ($status == 0 || $(<requests) != delete) ]]; then
-      echo "$KIND: $scenario failed (status $status, requests: $(<requests))" >&2
-      cat result.log >&2
-      exit 1
+export KIND GITHUB_REF_NAME GITHUB_REF MACOS_SIGNED
+for MACOS_SIGNED in false true; do
+  for KIND in release prerelease; do
+    expected_pre=false
+    GITHUB_REF_NAME=v1.2.3
+    if [[ $KIND == prerelease ]]; then
+      expected_pre=true
+      GITHUB_REF_NAME=pre1.2.3
     fi
-    echo "$KIND: $scenario passed"
+    GITHUB_REF="refs/tags/$GITHUB_REF_NAME"
+    for scenario in unchanged moved deleted; do
+      rm -rf signed-macos SHA256SUMS.txt
+      printf 'windows' > "$archive_prefix-windows-x64.zip"
+      printf 'linux' > "$archive_prefix-linux-x64-proton.tar.gz"
+      printf 'macos-adhoc' > "$archive_prefix-macos-arm64.dmg"
+      if [[ $MACOS_SIGNED == true ]]; then
+        mkdir -p signed-macos
+        printf 'macos-notarized' > "signed-macos/$archive_prefix-macos-arm64.dmg"
+      fi
+      : > uploads
+      : > requests
+      set +e
+      # shellcheck source=scripts/publish-release.sh
+      (source "$publisher") > result.log 2>&1
+      status=$?
+      set -e
+      expected_mac='macos-adhoc'
+      if [[ $MACOS_SIGNED == true ]]; then
+        expected_mac='macos-notarized'
+      fi
+      if [[ $(wc -l < uploads | tr -d '[:space:]') != 4 ]] ||
+        [[ $(<"$archive_prefix-macos-arm64.dmg") != "$expected_mac" ]] ||
+        ! sha256sum -c SHA256SUMS.txt >/dev/null 2>&1 ||
+        [[ $scenario == unchanged && ($status != 0 || $(<requests) != publish) ]] ||
+        [[ $scenario != unchanged && ($status == 0 || $(<requests) != delete) ]]; then
+        echo "signed=$MACOS_SIGNED $KIND: $scenario failed (status $status, requests: $(<requests))" >&2
+        cat result.log >&2
+        exit 1
+      fi
+      echo "signed=$MACOS_SIGNED $KIND: $scenario passed"
+    done
   done
 done

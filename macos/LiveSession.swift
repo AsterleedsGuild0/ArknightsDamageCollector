@@ -7,6 +7,7 @@ import Darwin
 final class LiveSession {
     let history = DamageHistory()
     let resources: URL
+    let collector: URL?
     let captureDirectory: URL
     let names: LiveNames
     let publish: (LivePresentation) -> Void
@@ -34,10 +35,10 @@ final class LiveSession {
     private var lastPublished: LivePresentation?
     var onClosed: (() -> Void)?
 
-    init(resources: URL, captureDirectory: URL, names: LiveNames,
+    init(resources: URL, collector: URL? = nil, captureDirectory: URL, names: LiveNames,
          clock: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime },
          publish: @escaping (LivePresentation) -> Void) {
-        self.resources = resources; self.captureDirectory = captureDirectory
+        self.resources = resources; self.collector = collector; self.captureDirectory = captureDirectory
         self.names = names; self.clock = clock; self.publish = publish
     }
 
@@ -75,7 +76,7 @@ final class LiveSession {
         }
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                let runtime = try ExistingRuntime.validate(resources: self.resources)
+                let runtime = try ExistingRuntime.validate(resources: self.resources, collector: self.collector)
                 DispatchQueue.main.async {
                     guard !self.closing else { return }
                     self.preparing = false; self.runtime = runtime

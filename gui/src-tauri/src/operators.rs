@@ -77,9 +77,7 @@ pub struct Skipped {
 pub fn bundled() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        crate::launcher::overlay_path()
-            .ok()
-            .and_then(|bridge| bridge.parent().map(|dir| dir.join(FILE_NAME)))
+        crate::launcher::resources_dir().map(|dir| dir.join(FILE_NAME))
     }
     #[cfg(not(target_os = "macos"))]
     std::env::current_exe()

@@ -21,16 +21,16 @@ def identical(candidate, current):
     )
 
 
-def publish(staging):
-    candidate = staging / 'MacOSRuntime'
+def publish(staging, name='MacOSRuntime'):
+    candidate = staging / name
     current = staging.parent / candidate.name
     if os.path.lexists(current):
         if identical(candidate, current):
-            print('[package] MacOSRuntime unchanged; kept timestamps')
+            print(f'[package] {name} unchanged; kept timestamps')
             return
         # Move the entire old tree aside, including files no longer generated.
         # The caller owns this temporary directory and removes it on exit.
-        previous = staging / 'previous'
+        previous = staging / ('previous' if name == 'MacOSRuntime' else f'previous-{name}')
         current.rename(previous)
         try:
             candidate.rename(current)
@@ -39,8 +39,8 @@ def publish(staging):
             raise
     else:
         candidate.rename(current)
-    print('[package] MacOSRuntime published')
+    print(f'[package] {name} published')
 
 
 if __name__ == '__main__':
-    publish(Path(sys.argv[1]))
+    publish(Path(sys.argv[1]), sys.argv[2] if len(sys.argv) > 2 else 'MacOSRuntime')

@@ -14,24 +14,67 @@ use std::{
 
 pub fn overlay_path() -> Result<PathBuf, Error> {
     let executable = std::env::current_exe().map_err(Error::start)?;
-    let contents = executable.parent().and_then(Path::parent);
-    if let Some(contents) = contents {
-        let bridge = contents.join("Resources/MacOSRuntime/NativeBridge");
+    if let Some(macos_dir) = executable.parent() {
+        let bridge = macos_dir.join("NativeBridge");
         if bridge.is_file() {
             return Ok(bridge);
+        }
+        if let Some(contents) = macos_dir.parent() {
+            let legacy = contents.join("Resources/MacOSRuntime/NativeBridge");
+            if legacy.is_file() {
+                return Ok(legacy);
+            }
         }
     }
     #[cfg(debug_assertions)]
     {
         let bridge = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../macos/build/tauri/MacOSRuntime/NativeBridge");
+            .join("../../macos/build/tauri/MacOS/NativeBridge");
         if bridge.is_file() {
             return Ok(bridge);
         }
+        let legacy = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../macos/build/tauri/MacOSRuntime/NativeBridge");
+        if legacy.is_file() {
+            return Ok(legacy);
+        }
     }
     Err(Error::OverlayMissing {
-        path: "Contents/Resources/MacOSRuntime/NativeBridge".into(),
+        path: "Contents/MacOS/NativeBridge".into(),
     })
+}
+
+fn runtime_paths(bridge: &Path) -> (PathBuf, PathBuf) {
+    let parent = bridge.parent().expect("bridge has a parent");
+    if parent.file_name().and_then(|name| name.to_str()) == Some("MacOS")
+        && let Some(contents) = parent.parent()
+    {
+        let bundled = contents.join("Resources/MacOSRuntime");
+        let resources = if bundled.is_dir() {
+            bundled
+        } else {
+            let dev = contents.join("MacOSRuntime");
+            if dev.is_dir() {
+                dev
+            } else {
+                contents.join("Resources")
+            }
+        };
+        return (resources, parent.join("DamageCollector"));
+    }
+    let collector = {
+        let sibling = parent.join("DamageCollector");
+        if sibling.is_file() {
+            sibling
+        } else {
+            parent.join("Payload/DamageCollector")
+        }
+    };
+    (parent.to_path_buf(), collector)
+}
+
+pub fn resources_dir() -> Option<PathBuf> {
+    overlay_path().ok().map(|bridge| runtime_paths(&bridge).0)
 }
 
 pub struct Overlay {
@@ -61,9 +104,12 @@ impl Overlay {
                 path: bridge.display().to_string(),
             });
         }
-        let resources = bridge.parent().expect("bridge has a parent");
+        let (resources, collector) = runtime_paths(bridge);
         let mut command = Command::new(bridge);
-        command.arg("--resources").arg(resources);
+        command.arg("--resources").arg(&resources);
+        if collector != resources.join("Payload/DamageCollector") {
+            command.arg("--collector").arg(&collector);
+        }
         if let Some(path) = settings.output_dir() {
             command.arg("--output-dir").arg(path);
         }
@@ -78,7 +124,6 @@ impl Overlay {
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
-        let collector = resources.join("Payload/DamageCollector");
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -240,6 +285,44 @@ printf 'layout {"revision":1,"layout":{"meter":{"x":0.42}}}\n'"#,
         overlay.stop().unwrap();
         assert_eq!(layouts.lock().unwrap().len(), 1);
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn app_bundle_layout_keeps_helpers_in_macos_and_static_data_in_resources() {
+        let root = std::env::temp_dir().join(format!("adc-macos-bundle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let macos = root.join("Contents/MacOS");
+        let runtime = root.join("Contents/Resources/MacOSRuntime");
+        fs::create_dir_all(&macos).unwrap();
+        fs::create_dir_all(&runtime).unwrap();
+        let bridge = macos.join("NativeBridge");
+        fs::write(&bridge, "#!/bin/sh\ncat >/dev/null\n").unwrap();
+        let mut perms = fs::metadata(&bridge).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&bridge, perms).unwrap();
+        let collector = macos.join("DamageCollector");
+        fs::write(&collector, "").unwrap();
+
+        let (resolved_resources, resolved_collector) = runtime_paths(&bridge);
+        assert_eq!(resolved_resources, runtime);
+        assert_eq!(resolved_collector, collector);
+
+        let feed = Feed::default();
+        let (mut overlay, input) =
+            Overlay::start(9, &bridge, &Settings::default(), None, &feed, |_| {}).unwrap();
+        assert_eq!(overlay.collector(), collector);
+        assert_eq!(
+            overlay.args(),
+            &[
+                "--resources",
+                runtime.to_str().unwrap(),
+                "--collector",
+                collector.to_str().unwrap(),
+            ]
+        );
+        drop(input);
+        overlay.stop().unwrap();
+        let _ = fs::remove_dir_all(&root);
     }
 
     // Both fixtures run a single unconditional exit. Process startup on a busy

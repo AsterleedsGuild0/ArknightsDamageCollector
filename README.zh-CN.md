@@ -69,9 +69,17 @@ GUI 和覆盖层提供英文和简体中文界面。默认跟随系统语言：�
 
 ## GitHub Actions 软件包
 
-**Package** 工作流在 GitHub 托管机上构建并验证 Windows x64 ZIP 和 Linux x64/Proton `.tar.gz`。推送到 `main`、推送标签或手动运行后，可在对应的工作流运行页面下载软件包。拉取请求执行相同的构建验证，但不上传 artifact，也不发布版本。
+**Package** 工作流在 GitHub 托管机上从源码构建并验证 Windows x64 ZIP、Linux x64/Proton `.tar.gz` 和 macOS Apple Silicon（`arm64`）`.dmg`。推送到 `main`、推送标签或手动运行后，可在对应的工作流运行页面下载软件包。拉取请求执行相同的构建与测试验证，但不上传 artifact、不接触签名密钥，也不发布版本。
 
-只有推送完整匹配 `vX.Y.Z`（正式版）或 `preX.Y.Z`（预发行版）的标签才会发布版本。三个版本号分量均须为数字。例如，`v1.2.3` 和 `pre1.2.3` 会发布，`dev1.2.3`、`adc-pre1.2.3` 和 `v1.2.3-rc1` 则只上传 artifact。两个平台都验证通过后才会发布，发布附件包含两个压缩包及其校验文件 `SHA256SUMS.txt`。
+只有推送完整匹配 `vX.Y.Z`（正式版）或 `preX.Y.Z`（预发行版）的标签才会发布版本。三个版本号分量均须为数字。例如，`v1.2.3` 和 `pre1.2.3` 会发布，`dev1.2.3`、`adc-pre1.2.3` 和 `v1.2.3-rc1` 则只上传 artifact。三个平台全部验证通过后才会发布，发布附件包含三个安装包及其校验文件 `SHA256SUMS.txt`。
+
+如果在受保护的 `macos-release` GitHub Environment 中配置了 Apple Developer ID 证书和 App Store Connect API Key，标签发布会自动对 `.app` 和 `.dmg` 执行由内而外的 Hardened Runtime 签名、Apple 公证与票据盖章并通过 Gatekeeper 校验。未配置这些密钥时，标签发布仍会附上自签名的 macOS arm64 预览版 `.dmg`，并在发布说明中给出首次打开指引。
+
+在本地 Apple Silicon Mac 上也可直接运行以下命令从源码打包并挂载验证 DMG：
+
+```sh
+bash scripts/dist-macos.sh
+```
 
 ## JSONL v3（Windows 和 Linux/Proton）
 

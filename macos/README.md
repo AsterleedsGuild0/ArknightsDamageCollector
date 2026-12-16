@@ -52,9 +52,10 @@ The UI distinguishes waiting, live collection, a stationary game clock, delayed 
 
 ## Build and validation
 
-Building the shared frontend requires an Apple Silicon Mac, Xcode Command Line Tools, Rust 1.90+, and Bun 1.4+ (for the current upstream lockfile), plus the already verified client and collector:
+Building the shared frontend and macOS DMG from source requires an Apple Silicon Mac, Xcode Command Line Tools, Rust 1.90+, and Bun 1.4+ (for the current upstream lockfile); no pre-installed app copy is required to build:
 
 ```sh
+bash scripts/dist-macos.sh
 bash macos/build-tauri.sh
 cargo test --locked -p arknights-damage-overlay -p arknights-damage-gui
 cargo clippy --locked -p arknights-damage-overlay -p arknights-damage-gui --all-targets -- -D warnings
@@ -62,11 +63,13 @@ bash macos/bridge-tests/run.sh
 bash macos/overlay-tests/run.sh
 ```
 
-Output: `target/release/bundle/macos/Arknights Damage Collector.app`. The build checks dependencies with the existing lockfiles, builds the GUI, bridge and metrics reader, and validates the final package against its runtime manifest. It does not install over any existing app. Runtime resources default to `~/Applications/Arknights Damage Collector.app/Contents/Resources/MacOSRuntime`; set `DPS_EXISTING_RESOURCES` to another verified resources directory containing `existing-runtime.json` and `Payload/DamageCollector` when rebuilding. End users open the built `.app`; developer tools are not required at launch.
+`scripts/dist-macos.sh` builds a self-contained Apple Silicon DMG in `dist/` (`ArknightsDamageCollector-<sha12>-macos-arm64.dmg`) with `arknights-damage-gui`, `NativeBridge`, and `DamageCollector` in `Contents/MacOS/` and static runtime data, fresh MAA `operators.json`, `LICENSE`, `THIRD-PARTY-NOTICES.txt`, `THIRD-PARTY-LICENSES.txt`, and `MAA-OPERATORS-LICENSE.txt` in `Contents/Resources/`. Only `DamageCollector` receives `com.apple.security.cs.debugger` from `macos/entitlements/collector.plist`; `NativeBridge` and the outer `.app` carry no extra entitlements. After creating the DMG, `scripts/verify-macos-dmg.sh` mounts it read-only to verify Mach-O architecture, strict code signatures, entitlements, `0644`/`0755` permissions, licenses, and `--check-package`.
 
-For repeat Tauri builds, keep the same trusted checkout, `gui/node_modules`, `macos/build/tauri` and Cargo target directory. If you set `CARGO_TARGET_DIR`, the `.app` is under `release/bundle/macos/` in that directory. Type checking and linting still run with local caches. The bridge is reused only when its Swift inputs, compiler arguments, toolchain, SDK and signed bytes match. Identical frontend assets and unchanged runtime trees retain their timestamps.
+`bash macos/build-tauri.sh` builds `target/release/bundle/macos/Arknights Damage Collector.app` for local iteration without installing over any existing app. If you want to pin an existing local client launcher hash and run `--check-existing` during local builds, set `DPS_EXISTING_RESOURCES` (or `ADC_CHECK_EXISTING=1`). End users open the built `.app`; developer tools are not required at launch.
 
-A cache hit does not replace verification. Both macOS build scripts still require the existing verified runtime and rebuild the reader. Tauri checks the bridge signature and runs `--check-existing` before publishing the runtime and again in the signed app. Keep the trusted `existing-runtime.json` with its `Payload/DamageCollector`; no migration to a separate local manifest is required.
+For repeat Tauri builds, keep the same trusted checkout, `gui/node_modules`, `macos/build/tauri` and Cargo target directory. If you set `CARGO_TARGET_DIR`, the `.app` is under `release/bundle/macos/` in that directory. Type checking and linting still run with local caches. The bridge is reused only when its Swift inputs, compiler arguments, toolchain, SDK and signed bytes match. Identical frontend assets and unchanged runtime trees retain their timestamps. On a clean checkout, run `bash macos/prepare-tauri.sh --native-only` (or `bash scripts/dist-macos.sh` / `bash macos/build-tauri.sh`) before `cargo test --locked -p arknights-damage-gui`, because `tauri.macos.conf.json` expects `macos/build/tauri/MacOSRuntime/` to exist.
+
+A cache hit does not replace verification. Tauri checks helper signatures and runs `--check-package` before publishing the runtime and again inside the signed app (plus `--check-existing` when `DPS_EXISTING_RESOURCES` or `ADC_CHECK_EXISTING=1` is set).
 
 Use `time bash macos/build-tauri.sh` for total elapsed time. The `[package]` Tauri build time includes native preparation, frontend build and Cargo (see Cargo's `Finished` line). Do not add these times twice. App bundling, signing and final checks are timed separately.
 

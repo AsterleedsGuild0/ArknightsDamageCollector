@@ -52,9 +52,10 @@ Apple Silicon 使用共用的 Vue/Vuetify/Tauri 前端。原生 AppKit 浮窗包
 
 ## 编译与验证
 
-编译共用前端需要 Apple Silicon Mac、Xcode Command Line Tools、Rust 1.90+、Bun 1.4+（用于读取当前远程锁文件），以及已验证的现有副本和采集器：
+从源码编译共用前端和 macOS DMG 需要 Apple Silicon Mac、Xcode Command Line Tools、Rust 1.90+、Bun 1.4+（用于读取当前远程锁文件），不再依赖本机预装的旧版应用：
 
 ```sh
+bash scripts/dist-macos.sh
 bash macos/build-tauri.sh
 cargo test --locked -p arknights-damage-overlay -p arknights-damage-gui
 cargo clippy --locked -p arknights-damage-overlay -p arknights-damage-gui --all-targets -- -D warnings
@@ -62,11 +63,13 @@ bash macos/bridge-tests/run.sh
 bash macos/overlay-tests/run.sh
 ```
 
-输出为 `target/release/bundle/macos/Arknights Damage Collector.app`。脚本使用原锁文件校验依赖，构建 GUI、桥接程序和统计采集器，再依据运行清单验证最终应用包；不会覆盖安装已有应用。运行资源默认取自 `~/Applications/Arknights Damage Collector.app/Contents/Resources/MacOSRuntime`。重新编译时可用 `DPS_EXISTING_RESOURCES` 指定其他已验证资源目录，其中应包含 `existing-runtime.json` 和 `Payload/DamageCollector`。普通用户打开构建好的 `.app` 即可，启动时不需要开发工具。
+`scripts/dist-macos.sh` 会在 `dist/` 生成自包含的 Apple Silicon DMG（`ArknightsDamageCollector-<sha12>-macos-arm64.dmg`）：`arknights-damage-gui`、`NativeBridge`、`DamageCollector` 均位于 `Contents/MacOS/`，静态运行数据、最新 MAA `operators.json` 以及 `LICENSE`、`THIRD-PARTY-NOTICES.txt`、`THIRD-PARTY-LICENSES.txt`、`MAA-OPERATORS-LICENSE.txt` 均位于 `Contents/Resources/`。仅 `DamageCollector` 持有 `macos/entitlements/collector.plist` 中的 `com.apple.security.cs.debugger`，`NativeBridge` 和外层 `.app` 不带多余权限。打包完成后，`scripts/verify-macos-dmg.sh` 会以只读方式挂载 DMG，核验架构、严格签名、权限位（`0644`/`0755`）、开源协议与 `--check-package`。
 
-重复构建 Tauri 应用时，保留同一可信检出目录、`gui/node_modules`、`macos/build/tauri` 和 Cargo 构建目录。若设置了 `CARGO_TARGET_DIR`，`.app` 会生成在该目录的 `release/bundle/macos/` 下。类型检查和 ESLint 每次都会运行并复用本地缓存。只有 Swift 源码、编译参数、工具链、SDK 和已签名的桥接程序内容都匹配时，才会复用桥接程序。内容相同的前端产物和未变的运行资源目录会保留原时间戳。
+`bash macos/build-tauri.sh` 用于本地开发迭代，输出 `target/release/bundle/macos/Arknights Damage Collector.app`，不会覆盖安装已有应用。如需在本地构建时绑定既有客户端启动器哈希并执行 `--check-existing`，可设置 `DPS_EXISTING_RESOURCES`（或 `ADC_CHECK_EXISTING=1`）。普通用户打开构建好的 `.app` 即可，启动时不需要开发工具。
 
-命中缓存也不会跳过验证。两个 macOS 构建脚本仍需已验证的运行资源，并且每次都重新编译采集器。Tauri 在更新运行资源目录前和应用签名后，都会验证桥接程序签名并执行 `--check-existing`。请保留同一套可信的 `existing-runtime.json` 和 `Payload/DamageCollector`，无需另行迁移清单。
+重复构建 Tauri 应用时，保留同一可信检出目录、`gui/node_modules`、`macos/build/tauri` 和 Cargo 构建目录。若设置了 `CARGO_TARGET_DIR`，`.app` 会生成在该目录的 `release/bundle/macos/` 下。类型检查和 ESLint 每次都会运行并复用本地缓存。只有 Swift 源码、编译参数、工具链、SDK 和已签名的桥接程序内容都匹配时，才会复用桥接程序。内容相同的前端产物和未变的运行资源目录会保留原时间戳。在全新检出目录执行 `cargo test --locked -p arknights-damage-gui` 前，请先运行 `bash macos/prepare-tauri.sh --native-only`（或 `bash scripts/dist-macos.sh` / `bash macos/build-tauri.sh`），因为 `tauri.macos.conf.json` 要求 `macos/build/tauri/MacOSRuntime/` 目录存在。
+
+命中缓存也不会跳过验证。Tauri 在更新运行资源目录前和应用签名后，都会验证组件签名并执行 `--check-package`（设置了 `DPS_EXISTING_RESOURCES` 或 `ADC_CHECK_EXISTING=1` 时还会额外执行 `--check-existing`）。
 
 用 `time bash macos/build-tauri.sh` 查看总耗时。`[package]` 日志中的 Tauri 构建耗时已包含原生资源准备、前端构建和 Cargo 编译（见 Cargo 的 `Finished` 行），不要重复相加。应用打包、签名和最终校验单独计时。
 
