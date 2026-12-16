@@ -9,7 +9,51 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
+from app_version import normalize_app_version, normalize_release_tag
 from publish_runtime import publish
+
+
+class AppVersionNormalization(unittest.TestCase):
+    def test_strips_leading_zeros_and_preserves_all_zero_components(self):
+        self.assertEqual(normalize_release_tag('v01.2.3'), '1.2.3')
+        self.assertEqual(normalize_release_tag('pre1.02.003'), '1.2.3')
+        self.assertEqual(normalize_release_tag('v00.000.0'), '0.0.0')
+        self.assertEqual(normalize_release_tag('v1.2.3'), '1.2.3')
+        self.assertEqual(normalize_release_tag('pre1.2.3'), '1.2.3')
+
+    def test_rejects_u64_overflow_without_injecting_invalid_semver(self):
+        self.assertIsNone(normalize_release_tag('v18446744073709551616.0.0'))
+        self.assertIsNone(normalize_app_version('18446744073709551616.0.0'))
+        self.assertEqual(
+            normalize_release_tag('v18446744073709551615.0.0'),
+            '18446744073709551615.0.0',
+        )
+
+    def test_ignores_non_release_tags_and_rejects_non_numeric_versions(self):
+        for tag in ('dev1.2.3', 'adc-pre1.2.3', 'v1.2.3-rc1', 'v1.2'):
+            self.assertIsNone(normalize_release_tag(tag))
+        with self.assertRaises(ValueError):
+            normalize_app_version('1.2.3-rc1')
+
+    def test_cli_returns_normalized_version_or_empty_on_overflow(self):
+        script = Path(__file__).resolve().with_name('app_version.py')
+        cases = [
+            (['--tag', 'v01.2.3'], '1.2.3'),
+            (['--tag', 'pre1.02.003'], '1.2.3'),
+            (['--tag', 'v18446744073709551616.0.0'], ''),
+            (['--tag', 'v1.2.3'], '1.2.3'),
+            (['--tag', 'pre1.2.3'], '1.2.3'),
+            (['01.02.000'], '1.2.0'),
+            (['18446744073709551616.0.0'], ''),
+        ]
+        for args, expected in cases:
+            proc = subprocess.run(
+                [sys.executable, '-B', str(script), *args],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.stdout.strip(), expected, args)
 
 
 class PackageRuntimeFromSource(unittest.TestCase):

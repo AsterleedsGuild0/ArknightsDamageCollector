@@ -54,8 +54,11 @@ done
 
 [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || fail "builds on macOS arm64 (Apple Silicon) only"
 
-if [[ -n $app_version && ! $app_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  fail "--app-version must be X.Y.Z numeric (got: $app_version)"
+normalized_app_version=""
+if [[ -n $app_version ]]; then
+  if [[ ! $app_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    fail "--app-version must be X.Y.Z numeric (got: $app_version)"
+  fi
 fi
 
 if ! command -v cargo >/dev/null 2>&1 && [[ -x "$HOME/.cargo/bin/cargo" ]]; then
@@ -149,9 +152,14 @@ fi
 
 config_args=()
 if [[ -n $app_version ]]; then
-  version_cfg="$stage/tauri-version.json"
-  printf '{"version":"%s"}\n' "$app_version" > "$version_cfg"
-  config_args=(--config "$version_cfg")
+  normalized_app_version=$(/usr/bin/python3 -B "$root/macos/app_version.py" "$app_version")
+  if [[ -n $normalized_app_version ]]; then
+    version_cfg="$stage/tauri-version.json"
+    printf '{"version":"%s"}\n' "$normalized_app_version" > "$version_cfg"
+    config_args=(--config "$version_cfg")
+  else
+    echo "dist-macos.sh: warning: version '$app_version' exceeds SemVer u64 range; keeping default tauri.conf.json version" >&2
+  fi
 fi
 
 echo "Building macOS GUI and native runtime from source"

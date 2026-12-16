@@ -44,7 +44,7 @@ gh() {
   esac
 }
 
-export KIND GITHUB_REF_NAME GITHUB_REF MACOS_SIGNED
+export KIND GITHUB_REF_NAME GITHUB_REF MACOS_SIGNED MACOS_EXPECTED_SHA256
 for MACOS_SIGNED in false true; do
   for KIND in release prerelease; do
     expected_pre=false
@@ -59,9 +59,11 @@ for MACOS_SIGNED in false true; do
       printf 'windows' > "$archive_prefix-windows-x64.zip"
       printf 'linux' > "$archive_prefix-linux-x64-proton.tar.gz"
       printf 'macos-adhoc' > "$archive_prefix-macos-arm64.dmg"
+      MACOS_EXPECTED_SHA256=""
       if [[ $MACOS_SIGNED == true ]]; then
         mkdir -p signed-macos
         printf 'macos-notarized' > "signed-macos/$archive_prefix-macos-arm64.dmg"
+        MACOS_EXPECTED_SHA256=$(sha256sum "signed-macos/$archive_prefix-macos-arm64.dmg" | awk '{print $1}')
       fi
       : > uploads
       : > requests
@@ -86,4 +88,38 @@ for MACOS_SIGNED in false true; do
       echo "signed=$MACOS_SIGNED $KIND: $scenario passed"
     done
   done
+done
+
+# Reject signed releases when the verified DMG digest is missing or mismatched.
+MACOS_SIGNED=true
+KIND=release
+expected_pre=false
+GITHUB_REF_NAME=v1.2.3
+GITHUB_REF="refs/tags/$GITHUB_REF_NAME"
+scenario=unchanged
+for bad_case in missing mismatch; do
+  rm -rf signed-macos SHA256SUMS.txt
+  mkdir -p signed-macos
+  printf 'windows' > "$archive_prefix-windows-x64.zip"
+  printf 'linux' > "$archive_prefix-linux-x64-proton.tar.gz"
+  printf 'macos-adhoc' > "$archive_prefix-macos-arm64.dmg"
+  printf 'macos-notarized' > "signed-macos/$archive_prefix-macos-arm64.dmg"
+  if [[ $bad_case == missing ]]; then
+    MACOS_EXPECTED_SHA256=""
+  else
+    MACOS_EXPECTED_SHA256="0000000000000000000000000000000000000000000000000000000000000000"
+  fi
+  : > uploads
+  : > requests
+  set +e
+  # shellcheck source=scripts/publish-release.sh
+  (source "$publisher") > result.log 2>&1
+  status=$?
+  set -e
+  if [[ $status == 0 || -s uploads || -s requests ]]; then
+    echo "signed digest $bad_case unexpectedly passed (status $status)" >&2
+    cat result.log >&2
+    exit 1
+  fi
+  echo "signed digest $bad_case rejected as expected"
 done

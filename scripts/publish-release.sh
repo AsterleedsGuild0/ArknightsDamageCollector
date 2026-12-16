@@ -4,7 +4,18 @@ set -euo pipefail
 
 prefix="ArknightsDamageCollector-${GITHUB_SHA:0:12}"
 if [[ ${MACOS_SIGNED:-false} == true ]]; then
-  mv -f "signed-macos/$prefix-macos-arm64.dmg" "$prefix-macos-arm64.dmg"
+  signed_dmg="signed-macos/$prefix-macos-arm64.dmg"
+  expected_sha="${MACOS_EXPECTED_SHA256:-}"
+  if [[ ! $expected_sha =~ ^[0-9a-f]{64}$ ]]; then
+    echo "::error::Missing or invalid MACOS_EXPECTED_SHA256 for signed macOS DMG." >&2
+    exit 1
+  fi
+  actual_sha=$(sha256sum "$signed_dmg" | awk '{print $1}')
+  if [[ $actual_sha != "$expected_sha" ]]; then
+    echo "::error::Verified macOS DMG SHA-256 mismatch (expected $expected_sha, got $actual_sha)." >&2
+    exit 1
+  fi
+  mv -f "$signed_dmg" "$prefix-macos-arm64.dmg"
 fi
 assets=(
   "$prefix-windows-x64.zip"

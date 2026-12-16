@@ -75,8 +75,11 @@ jobs:
         shell: bash
         run: |
           args=(--output-dir dist)
-          if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME =~ ^(v|pre)([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
-            args+=(--app-version "${BASH_REMATCH[2]}")
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            app_version=$(/usr/bin/python3 -B macos/app_version.py --tag "$GITHUB_REF_NAME")
+            if [[ -n $app_version ]]; then
+              args+=(--app-version "$app_version")
+            fi
           fi
           bash scripts/dist-macos.sh "${args[@]}"
       - name: Run macOS unit and packaging tests
@@ -128,6 +131,7 @@ jobs:
       contents: read
     outputs:
       signed: ${{ steps.check.outputs.configured }}
+      dmg_sha256: ${{ steps.sign.outputs.dmg_sha256 }}
     steps:
       - id: check
         name: Check Apple Developer ID signing secrets
@@ -180,7 +184,8 @@ jobs:
           merge-multiple: true
           skip-decompress: true
           path: unsigned
-      - name: Sign, notarize, and verify macOS DMG
+      - id: sign
+        name: Sign, notarize, and statically verify macOS DMG
         if: steps.check.outputs.configured == 'true'
         shell: bash
         env:
@@ -193,6 +198,8 @@ jobs:
         run: |
           dmg="ArknightsDamageCollector-${GITHUB_SHA:0:12}-macos-arm64.dmg"
           bash scripts/sign-macos-dmg.sh "unsigned/$dmg" "signed/$dmg"
+          dmg_sha256=$(/usr/bin/shasum -a 256 "signed/$dmg" | awk '{print $1}')
+          echo "dmg_sha256=$dmg_sha256" >> "$GITHUB_OUTPUT"
       - name: Upload notarized macOS DMG
         if: steps.check.outputs.configured == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -201,9 +208,50 @@ jobs:
           path: signed/ArknightsDamageCollector-*-macos-arm64.dmg
           if-no-files-found: error
 
+  verify-macos-release:
+    needs: [sign-macos]
+    if: needs.sign-macos.outputs.signed == 'true'
+    runs-on: macos-15
+    permissions:
+      contents: read
+    outputs:
+      verified_sha256: ${{ steps.verify.outputs.dmg_sha256 }}
+    steps:
+      - name: Checkout DMG verifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/verify-macos-dmg.sh
+          sparse-checkout-cone-mode: false
+      - name: Download notarized macOS DMG
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-signed
+          path: signed
+      - id: verify
+        name: Verify notarized macOS DMG without signing credentials
+        shell: bash
+        env:
+          EXPECTED_SHA256: ${{ needs.sign-macos.outputs.dmg_sha256 }}
+        run: |
+          dmg="ArknightsDamageCollector-${GITHUB_SHA:0:12}-macos-arm64.dmg"
+          actual_sha256=$(/usr/bin/shasum -a 256 "signed/$dmg" | awk '{print $1}')
+          if [[ -z $EXPECTED_SHA256 || $actual_sha256 != "$EXPECTED_SHA256" ]]; then
+            echo "::error::Signed DMG SHA-256 mismatch (expected ${EXPECTED_SHA256:-<empty>}, got $actual_sha256)."
+            exit 1
+          fi
+          bash scripts/verify-macos-dmg.sh --expect-notarized "signed/$dmg"
+          echo "dmg_sha256=$actual_sha256" >> "$GITHUB_OUTPUT"
+
   release:
-    needs: [package, version, sign-macos]
-    if: needs.version.outputs.kind != ''
+    needs: [package, version, sign-macos, verify-macos-release]
+    if: >-
+      always() &&
+      needs.version.result == 'success' &&
+      needs.version.outputs.kind != '' &&
+      needs.package.result == 'success' &&
+      needs.sign-macos.result == 'success' &&
+      (needs.sign-macos.outputs.signed != 'true' || needs.verify-macos-release.result == 'success')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -231,4 +279,5 @@ jobs:
           GH_REPO: ${{ github.repository }}
           KIND: ${{ needs.version.outputs.kind }}
           MACOS_SIGNED: ${{ needs.sign-macos.outputs.signed }}
+          MACOS_EXPECTED_SHA256: ${{ needs.verify-macos-release.outputs.verified_sha256 }}
         run: bash scripts/publish-release.sh

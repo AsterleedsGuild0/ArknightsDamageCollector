@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Re-signs a verified macOS arm64 DMG with a Developer ID Application certificate, notarizes both
 # the .app and the rebuilt .dmg via Apple notarytool (App Store Connect API Key), staples both
-# tickets for offline Gatekeeper verification, and runs scripts/verify-macos-dmg.sh --expect-notarized.
+# tickets for offline Gatekeeper verification, and runs static-only notarization checks (never
+# executing bundled binaries in a credentialed environment; run verify-macos-dmg.sh without
+# --static-only in a separate credential-free job).
 #
 # Usage: scripts/sign-macos-dmg.sh <input-dmg> <output-dmg>
 #
@@ -20,7 +22,7 @@ fail() {
 }
 
 if [[ $# -ne 2 ]]; then
-  sed -n '2,14s/^# \{0,1\}//p' "$0" >&2
+  sed -n '2,15s/^# \{0,1\}//p' "$0" >&2
   exit 2
 fi
 
@@ -43,8 +45,8 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 entitlements="$root/macos/entitlements/collector.plist"
 [[ -f $entitlements ]] || fail "missing entitlements file: $entitlements"
 
-# Verify the input DMG before touching any signing credentials.
-bash "$root/scripts/verify-macos-dmg.sh" "$input_dmg"
+# Statically verify the input DMG before touching any signing credentials (no bundled binaries executed).
+bash "$root/scripts/verify-macos-dmg.sh" --static-only "$input_dmg"
 
 work=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/adc-macos-sign.XXXXXX")
 mount_dir="$work/mount"
@@ -186,7 +188,9 @@ staged_dmg="$work/signed.dmg"
 submit_notary "$staged_dmg" dmg
 /usr/bin/xcrun stapler staple "$staged_dmg"
 
-bash "$root/scripts/verify-macos-dmg.sh" --expect-notarized "$staged_dmg"
+# Run static-only notarization verification while signing credentials exist; full runtime
+# verification (`NativeBridge --check-package`) runs in a separate credential-free job.
+bash "$root/scripts/verify-macos-dmg.sh" --static-only --expect-notarized "$staged_dmg"
 
 mkdir -p "$(dirname "$output_dmg")"
 /bin/mv -f "$staged_dmg" "$output_dmg"

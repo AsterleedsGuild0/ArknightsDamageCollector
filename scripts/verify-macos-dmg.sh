@@ -2,7 +2,7 @@
 # Mounts a packaged macOS arm64 DMG read-only and verifies bundle layout, Mach-O architecture,
 # least-privilege entitlements, file permissions, licenses, operator table, and package runtime.
 #
-# Usage: scripts/verify-macos-dmg.sh [--expect-notarized] <path-to-dmg>
+# Usage: scripts/verify-macos-dmg.sh [--static-only] [--expect-notarized] <path-to-dmg>
 set -euo pipefail
 
 fail() {
@@ -10,10 +10,15 @@ fail() {
   exit 1
 }
 
+static_only=0
 expect_notarized=0
 dmg=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
+  --static-only)
+    static_only=1
+    shift
+    ;;
   --expect-notarized)
     expect_notarized=1
     shift
@@ -195,8 +200,32 @@ if not named:
 print(f'Verified operators.json: {len(named)} operators')
 PY
 
-# Verify package runtime manifest, collector SHA-256, and overlay-defaults schema.
-"$bridge_bin" --resources "$runtime" --collector "$collector_bin" --check-package
+# Static verification of existing-runtime.json, collector SHA-256, and overlay-defaults.json
+# without executing any bundled binary.
+/usr/bin/python3 - "$runtime/existing-runtime.json" "$collector_bin" "$runtime/overlay-defaults.json" <<'PY'
+import hashlib, json, pathlib, sys
+
+manifest_path, collector_path, defaults_path = map(pathlib.Path, sys.argv[1:4])
+manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+if manifest.get('clientIdentifier') != 'local.arknights.damageprobe.catalyst.20261207':
+    raise SystemExit(f"unexpected clientIdentifier: {manifest.get('clientIdentifier')!r}")
+if manifest.get('clientVersion') != '2.8.01':
+    raise SystemExit(f"unexpected clientVersion: {manifest.get('clientVersion')!r}")
+metadata = manifest.get('metadataSHA256')
+if metadata and metadata != 'bb5be8ee6fe7ad3621b17cc5ef990da3c3551c13e7a83af2af6c5125c1dea486':
+    raise SystemExit(f'unexpected metadataSHA256: {metadata!r}')
+actual_collector = hashlib.sha256(collector_path.read_bytes()).hexdigest()
+if manifest.get('collectorSHA256') != actual_collector:
+    raise SystemExit('existing-runtime.json collectorSHA256 does not match DamageCollector')
+defaults = json.loads(defaults_path.read_text(encoding='utf-8'))
+if not isinstance(defaults, dict) or not isinstance(defaults.get('defaults'), dict) or not isinstance(defaults.get('ranges'), dict):
+    raise SystemExit('overlay-defaults.json missing defaults/ranges objects')
+PY
+
+# Execute bundled NativeBridge --check-package only when not in --static-only (credentialed) mode.
+if [[ $static_only -eq 0 ]]; then
+  "$bridge_bin" --resources "$runtime" --collector "$collector_bin" --check-package
+fi
 
 if [[ $expect_notarized -eq 1 ]]; then
   for target in "$collector_bin" "$bridge_bin" "$gui_bin" "$app"; do

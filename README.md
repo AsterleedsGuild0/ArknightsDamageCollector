@@ -75,7 +75,7 @@ The **Package** workflow builds and verifies the Windows x64 ZIP, Linux x64/Prot
 
 Only pushes of tags matching `vX.Y.Z` (release) or `preX.Y.Z` (pre-release) in full publish packages. Each version component must be numeric. For example, `v1.2.3` and `pre1.2.3` publish, but `dev1.2.3`, `adc-pre1.2.3` and `v1.2.3-rc1` only produce artifacts. All three platforms must pass verification before publication. Releases include `SHA256SUMS.txt` for all three archives.
 
-When Apple Developer ID and App Store Connect API Key secrets are configured in the protected `macos-release` GitHub environment, tag releases automatically re-sign inside-out with Hardened Runtime, notarize and staple both the `.app` and `.dmg`, and verify Gatekeeper assessment. Without those secrets, tag releases still publish the ad-hoc signed macOS arm64 preview DMG with first-launch Gatekeeper instructions in the release notes.
+When Apple Developer ID and App Store Connect API Key secrets are configured in the protected `macos-release` GitHub environment, tag releases automatically re-sign inside-out with Hardened Runtime, notarize and staple both the `.app` and `.dmg` (running only static checks in the credentialed job), re-verify the notarized DMG with `NativeBridge --check-package` in a separate credential-free job, and verify its SHA-256 digest before publication. Without those secrets, tag releases still publish the ad-hoc signed macOS arm64 preview DMG with first-launch Gatekeeper instructions in the release notes.
 
 To build and verify the macOS DMG locally on Apple Silicon:
 

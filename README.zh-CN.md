@@ -73,7 +73,7 @@ GUI 和覆盖层提供英文和简体中文界面。默认跟随系统语言：�
 
 只有推送完整匹配 `vX.Y.Z`（正式版）或 `preX.Y.Z`（预发行版）的标签才会发布版本。三个版本号分量均须为数字。例如，`v1.2.3` 和 `pre1.2.3` 会发布，`dev1.2.3`、`adc-pre1.2.3` 和 `v1.2.3-rc1` 则只上传 artifact。三个平台全部验证通过后才会发布，发布附件包含三个安装包及其校验文件 `SHA256SUMS.txt`。
 
-如果在受保护的 `macos-release` GitHub Environment 中配置了 Apple Developer ID 证书和 App Store Connect API Key，标签发布会自动对 `.app` 和 `.dmg` 执行由内而外的 Hardened Runtime 签名、Apple 公证与票据盖章并通过 Gatekeeper 校验。未配置这些密钥时，标签发布仍会附上自签名的 macOS arm64 预览版 `.dmg`，并在发布说明中给出首次打开指引。
+如果在受保护的 `macos-release` GitHub Environment 中配置了 Apple Developer ID 证书和 App Store Connect API Key，标签发布会自动对 `.app` 和 `.dmg` 执行由内而外的 Hardened Runtime 签名、Apple 公证与票据盖章（带凭据任务仅执行静态检查，不运行包内程序），随后在独立无凭据任务中完整复验并执行 `NativeBridge --check-package`，发布前再按 SHA-256 摘要核对通过复验的最终 DMG。未配置这些密钥时，标签发布仍会附上自签名的 macOS arm64 预览版 `.dmg`，并在发布说明中给出首次打开指引。
 
 在本地 Apple Silicon Mac 上也可直接运行以下命令从源码打包并挂载验证 DMG：
 
