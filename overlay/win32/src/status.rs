@@ -370,7 +370,13 @@ mod tests {
     #[test]
     fn preparation_ahead_of_queued_rows_keeps_the_spike_only_in_history() {
         for extra_settlement in [false, true] {
-            for (early, split) in [(false, false), (true, false), (true, true)] {
+            for (early, next_early, split) in [
+                (false, false, false),
+                (true, false, false),
+                (true, false, true),
+                (true, true, false),
+                (true, true, true),
+            ] {
                 let now = Instant::now();
                 let mut board = Board::new(None);
                 let mut status = Output::default();
@@ -383,6 +389,10 @@ mod tests {
                     transitions.push_str(&wire(event(6, 0, Phase::Settling)));
                 }
                 transitions.push_str(&wire(event(preparing, 0, Phase::Preparing)));
+                let next = event(preparing + 1, 2, Phase::Capturing);
+                if next_early {
+                    transitions.push_str(&wire(next));
+                }
 
                 for (sequence, seconds, damage) in [(1, 0., 0.), (2, 1., 100.)] {
                     observe(
@@ -409,11 +419,20 @@ mod tests {
                     }
                     observe(&mut board, state, seconds, damage, now);
                     publish(&mut board, &status);
-                    if (split || state.sequence == 5) && board.finish_observations() {
+                    if (split || !next_early && state.sequence == 5) && board.finish_observations()
+                    {
                         publish(&mut board, &status);
                     }
                     if early {
-                        assert_eq!(board.live_phase(true), "waitingBattle");
+                        let next_marker_applied = next_early && (split || state.sequence > 3);
+                        assert_eq!(
+                            board.live_phase(true),
+                            if next_marker_applied {
+                                "waitingDamage"
+                            } else {
+                                "waitingBattle"
+                            }
+                        );
                         assert!(board.placement().is_none());
                         assert!(board.recent_dps().is_none() && board.recent_hps().is_none());
                     }
@@ -422,14 +441,14 @@ mod tests {
                     feed(&mut status, &mut board, transitions.as_bytes(), now);
                     publish(&mut board, &status);
                 }
-                observe(
-                    &mut board,
-                    event(preparing + 1, 2, Phase::Capturing),
-                    0.,
-                    7.,
-                    now,
-                );
+                if !next_early {
+                    feed(&mut status, &mut board, wire(next).as_bytes(), now);
+                }
+                observe(&mut board, next, 0., 7., now);
                 publish(&mut board, &status);
+                if board.finish_observations() {
+                    publish(&mut board, &status);
+                }
                 drop(publish);
 
                 let first = frames.iter().filter(|s| s["round"] == 1);
@@ -456,7 +475,12 @@ mod tests {
                         );
                     }
                 }
-                assert_eq!(frames.last().unwrap()["round"], 2);
+                let current = frames.last().unwrap();
+                assert_eq!(current["round"], 2);
+                assert_eq!(current["phase"], "live");
+                assert_eq!(current["total"], 7.);
+                assert!(current["recentDps"].is_null() && current["recentHps"].is_null());
+                assert_eq!(current["board"]["units"][0]["col"], next.sequence);
             }
         }
     }

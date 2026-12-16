@@ -672,8 +672,15 @@ impl Board {
                 return;
             }
         }
-        // A nonlocal phase or disconnect fences the display even if stdout is backlogged.
-        self.advance_events(event.position());
+        // A marker-zero phase fences the display immediately, but proves nothing about
+        // stdout progress. Keep the settlement barrier for the next local marker.
+        // A disconnect or a different stream still closes the old event queue.
+        if event.round_marker != 0
+            || event.sequence == u64::MAX
+            || pending.is_some_and(|p| p.event.stream_id != event.stream_id)
+        {
+            self.advance_events(event.position());
+        }
         self.apply_event(event, now);
     }
 
