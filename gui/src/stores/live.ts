@@ -319,7 +319,7 @@ export const useLiveStore = defineStore('live', () => {
     const lastPoint = trend.value.at(-1);
     if (
       lastPoint &&
-      (prev.phase !== 'live' ||
+      ((!next.archiveOnly && prev.phase !== 'live') ||
         next.rateSegment !== plottedSegment ||
         seconds - lastPoint.seconds > 3)
     ) {
@@ -440,7 +440,21 @@ export const useLiveStore = defineStore('live', () => {
         lastRevision = value.revision;
         const previous = snapshot.value;
         if (value.archiveOnly) {
-          saveRound(value);
+          // A queued measurement follows its rate-free waiting frame. Update the
+          // same round's trend and rollback checkpoint without changing the display.
+          if (
+            value.phase === 'live' &&
+            value.groupState === 'active' &&
+            previous.phase === 'waitingBattle' &&
+            previous.groupState === 'lastObserved' &&
+            previous.sessionId === value.sessionId &&
+            previous.round === value.round &&
+            previous.gameSeconds === value.gameSeconds
+          ) {
+            recordTrend(previous, value);
+          } else {
+            saveRound(value);
+          }
           return;
         }
         snapshot.value = value;

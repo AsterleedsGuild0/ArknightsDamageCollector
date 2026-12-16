@@ -260,28 +260,27 @@ mod tests {
         output.read(&mut bytes, len, board, now).unwrap();
     }
 
+    fn publisher(frames: &mut Vec<serde_json::Value>) -> impl FnMut(&mut Board, &Output) {
+        let mut live = crate::capture::LiveOutput::default();
+        move |board, status| {
+            let phase = live_phase(board, true, false, status.notice(board), None);
+            live.emit(board, None, phase, str::to_owned, |line| {
+                frames.push(serde_json::from_str(line.strip_prefix("live ").unwrap()).unwrap());
+            });
+        }
+    }
+
     #[test]
     fn settlement_pipe_order_preserves_the_last_live_peak_without_restoring_tiles() {
-        use crate::capture::{Input, LiveOutput, fixture::frame};
+        use crate::capture::{Input, fixture::frame};
 
         for settling_first in [false, true] {
             let now = Instant::now();
             let mut board = Board::new(None);
             let mut input = Input::default();
             let mut status = Output::default();
-            let mut live = LiveOutput::default();
             let mut frames = Vec::new();
-            let mut publish = |board: &mut Board, status: &Output| {
-                let phase = live_phase(board, true, false, status.notice(board), None);
-                live.emit(board, None, phase, str::to_owned, |line| {
-                    frames.push(
-                        serde_json::from_str::<serde_json::Value>(
-                            line.strip_prefix("live ").unwrap(),
-                        )
-                        .unwrap(),
-                    );
-                });
-            };
+            let mut publish = publisher(&mut frames);
 
             let settling = event(4, 1, Phase::Settling);
             for (state, seconds, damage) in [
@@ -327,6 +326,7 @@ mod tests {
                 }
             }
             input.finish().unwrap();
+            drop(publish);
 
             let first = frames.iter().filter(|s| s["round"] == 1);
             let spike = first
@@ -364,6 +364,100 @@ mod tests {
             assert_eq!(next["round"], 2);
             assert_eq!(next["total"], 7.);
             assert!(next["recentDps"].is_null() && next["recentHps"].is_null());
+        }
+    }
+
+    #[test]
+    fn preparation_ahead_of_queued_rows_keeps_the_spike_only_in_history() {
+        for extra_settlement in [false, true] {
+            for (early, split) in [(false, false), (true, false), (true, true)] {
+                let now = Instant::now();
+                let mut board = Board::new(None);
+                let mut status = Output::default();
+                let mut frames = Vec::new();
+                let mut publish = publisher(&mut frames);
+                let settle = event(4, 1, Phase::Settling);
+                let preparing = 6 + u64::from(extra_settlement);
+                let mut transitions = String::new();
+                if extra_settlement {
+                    transitions.push_str(&wire(event(6, 0, Phase::Settling)));
+                }
+                transitions.push_str(&wire(event(preparing, 0, Phase::Preparing)));
+
+                for (sequence, seconds, damage) in [(1, 0., 0.), (2, 1., 100.)] {
+                    observe(
+                        &mut board,
+                        event(sequence, 1, Phase::Capturing),
+                        seconds,
+                        damage,
+                        now,
+                    );
+                    publish(&mut board, &status);
+                }
+                for (state, seconds, damage) in [
+                    (event(3, 1, Phase::Capturing), 1.02, 1020.),
+                    (settle, 1.04, 1020.),
+                    (event(5, 1, Phase::Settling), 1.06, 1050.),
+                ] {
+                    if early && state.sequence == 3 {
+                        let batch = wire(settle) + &transitions;
+                        feed(&mut status, &mut board, batch.as_bytes(), now);
+                        assert!(board.placement().is_none() && board.recent_dps().is_none());
+                    }
+                    if !early && state.sequence == 4 {
+                        feed(&mut status, &mut board, wire(settle).as_bytes(), now);
+                    }
+                    observe(&mut board, state, seconds, damage, now);
+                    publish(&mut board, &status);
+                    if (split || state.sequence == 5) && board.finish_observations() {
+                        publish(&mut board, &status);
+                    }
+                    if early {
+                        assert_eq!(board.live_phase(true), "waitingBattle");
+                        assert!(board.placement().is_none());
+                        assert!(board.recent_dps().is_none() && board.recent_hps().is_none());
+                    }
+                }
+                if !early {
+                    feed(&mut status, &mut board, transitions.as_bytes(), now);
+                    publish(&mut board, &status);
+                }
+                observe(
+                    &mut board,
+                    event(preparing + 1, 2, Phase::Capturing),
+                    0.,
+                    7.,
+                    now,
+                );
+                publish(&mut board, &status);
+                drop(publish);
+
+                let first = frames.iter().filter(|s| s["round"] == 1);
+                let spike = first.clone().find(|s| s["recentDps"] == 1000.).unwrap();
+                assert_eq!(spike["recentHps"], 250.);
+                assert_eq!(spike["rows"][0]["recentDps"], 1000.);
+                assert_eq!(spike["rows"][0]["recentHps"], 250.);
+                assert_eq!(spike["archiveOnly"], early);
+                assert_eq!(spike["board"].is_null(), early);
+                let end = first.clone().next_back().unwrap();
+                assert_eq!(end["total"], 1050.);
+                assert_eq!(end["groupState"], "ended");
+                if early {
+                    for s in first.filter(|s| s["archiveOnly"] == false).skip(2) {
+                        assert_eq!(s["phase"], "waitingBattle");
+                        assert!(
+                            s["board"].is_null()
+                                && s["recentDps"].is_null()
+                                && s["recentHps"].is_null()
+                        );
+                        assert!(
+                            s["rows"][0]["recentDps"].is_null()
+                                && s["rows"][0]["recentHps"].is_null()
+                        );
+                    }
+                }
+                assert_eq!(frames.last().unwrap()["round"], 2);
+            }
         }
     }
 

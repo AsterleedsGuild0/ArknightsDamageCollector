@@ -1062,6 +1062,14 @@ impl LiveOutput {
         operator_name: impl Fn(&str) -> String,
         mut publish: impl FnMut(String),
     ) {
+        // A marker-zero status can fence the display before stdout delivers the last
+        // capturing rows. Only a new observation, never a status replay, can add a peak.
+        let backfill = paused.is_none()
+            && phase == "waitingBattle"
+            && board.unpublished
+            && !board.ended
+            && !board.delayed
+            && board.last_record < board.fresh_from;
         let archives = if paused.is_some() {
             board.take_paused()
         } else {
@@ -1074,6 +1082,9 @@ impl LiveOutput {
         }
         if let Some(line) = self.next(paused.unwrap_or(board), phase, detail, &operator_name) {
             publish(line);
+            if backfill && let Some(line) = self.historical_observation(board) {
+                publish(line);
+            }
         }
         if paused.is_some()
             && let Some(line) = self.paused_observation(board, operator_name)
@@ -1097,6 +1108,28 @@ impl LiveOutput {
         payload.revision += 1;
         let line = Self::encode(&payload)?;
         self.last = Some(payload);
+        Some(line)
+    }
+
+    /// Pair the visible, rate-free totals with a measurement for history only. The
+    /// launcher's current snapshot and our display deduplication stay on the former.
+    fn historical_observation(&mut self, board: &Board) -> Option<String> {
+        let at = board.samples.len().checked_sub(1)?;
+        let rate = |key, healing| rate_for(&board.samples, at, key, healing);
+        let last = self.last.as_mut()?;
+        let mut payload = last.clone();
+        payload.archive_only = true;
+        payload.phase = "live";
+        payload.group_state = Some("active");
+        payload.revision += 1;
+        payload.recent_dps = rate(None, false);
+        payload.recent_hps = rate(None, true);
+        for row in &mut payload.rows {
+            row.recent_dps = rate(Some(&row.id), false);
+            row.recent_hps = rate(Some(&row.id), true);
+        }
+        let line = Self::encode(&payload)?;
+        last.revision = payload.revision;
         Some(line)
     }
 

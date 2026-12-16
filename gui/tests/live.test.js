@@ -1368,19 +1368,35 @@ async function liveReplay() {
   return { live, tick };
 }
 
-test('history keeps the last live spike through settlement, correction and a group change', async () => {
-  const { live, tick } = await liveReplay();
-  tick(1, 0, 0, null);
-  tick(1, 1, 100, 100);
-  tick(1, 1.02, 1020, 1000);
-  const settled = { phase: 'waitingBattle', groupState: 'ended' };
-  tick(1, 1.04, 1020, null, settled);
-  tick(1, 1.06, 1050, null, settled);
-  tick(2, 0, 0, null);
-  const [record] = live.history;
-  expect(record.snapshot).toMatchObject({ total: 1050, totalHealing: 262.5, board: null });
-  expect([record.peakDps, record.peakHps]).toEqual([1000, 250]);
-  expect(record.operatorPeaks.a).toEqual({ dps: 1000, hps: 250 });
+test('a queued spike updates history without reviving current rates after preparation', async () => {
+  for (const queued of [false, true]) {
+    const { live, tick } = await liveReplay();
+    tick(1, 0, 0, null);
+    tick(1, 1, 100, 100);
+    if (queued) {
+      tick(1, 1.02, 1020, null, { phase: 'waitingBattle', groupState: 'lastObserved' });
+      tick(1, 1.02, 1020, 1000, { archiveOnly: true });
+      expect(live.snapshot).toMatchObject({
+        phase: 'waitingBattle',
+        board: null,
+        recentDps: null,
+        recentHps: null,
+      });
+      expect(live.snapshot.rows[0]).toMatchObject({ recentDps: null, recentHps: null });
+      expect(live.history).toHaveLength(0);
+    } else {
+      tick(1, 1.02, 1020, 1000);
+    }
+    const settled = { phase: 'waitingBattle', groupState: 'ended' };
+    tick(1, 1.04, 1020, null, settled);
+    tick(1, 1.06, 1050, null, settled);
+    tick(2, 0, 0, null);
+    const [record] = live.history;
+    expect(record.snapshot).toMatchObject({ total: 1050, totalHealing: 262.5, board: null });
+    expect([record.peakDps, record.peakHps]).toEqual([1000, 250]);
+    expect(record.operatorPeaks.a).toEqual({ dps: 1000, hps: 250 });
+    expect(record.trend.map((point) => point.seconds)).toEqual([0, 1, 1.02]);
+  }
 });
 
 test('50 Hz trends cover ordinary and extended boss waves before rolling at five minutes', async () => {
