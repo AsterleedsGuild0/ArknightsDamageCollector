@@ -13,10 +13,12 @@ BUILD="$MACOS_ROOT/build/tauri"
 mkdir -p "$BUILD"
 STAGING="$(/usr/bin/mktemp -d "$BUILD/.runtime.XXXXXX")"
 cleanup() {
-    # Keep the last verified tree recoverable if publication was interrupted externally.
-    if [[ (-d "$STAGING/previous" && ! -e "$BUILD/MacOSRuntime") ||
+    # Retain staging whenever publication did not finish cleanly (commit or full rollback),
+    # or if any backup exists while its target tree is missing.
+    if [[ -e "$STAGING/.publish-incomplete" ||
+          (-d "$STAGING/previous" && ! -e "$BUILD/MacOSRuntime") ||
           (-d "$STAGING/previous-MacOS" && ! -e "$BUILD/MacOS") ]]; then
-        echo "Previous runtime retained at $STAGING" >&2
+        echo "Previous runtime backup retained at $STAGING" >&2
     else
         /bin/rm -rf "$STAGING"
     fi

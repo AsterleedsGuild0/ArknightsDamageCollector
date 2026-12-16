@@ -1,16 +1,19 @@
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import plistlib
+import signal
 import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest import mock
 
 from app_version import normalize_app_version, normalize_release_tag
-from publish_runtime import publish
+from publish_runtime import INCOMPLETE_MARKER, publish
 
 
 class AppVersionNormalization(unittest.TestCase):
@@ -168,6 +171,147 @@ class PackageRuntimeFromSource(unittest.TestCase):
 
             self.assertEqual(manifest.read_text(encoding='utf-8'), '{"collectorSHA256":"v1"}\n')
             self.assertEqual(runtime.stat().st_mtime, 100)
+
+    def _setup_two_generations(self, root: Path):
+        runtime = root / 'MacOSRuntime'
+        macos = root / 'MacOS'
+        runtime.mkdir()
+        macos.mkdir()
+        (runtime / 'existing-runtime.json').write_text('{"collectorSHA256":"genA"}\n', encoding='utf-8')
+        (macos / 'DamageCollector').write_bytes(b'collector-genA')
+        (macos / 'DamageCollector').chmod(0o755)
+
+        staging = root / '.runtime.stage'
+        cand_runtime = staging / 'MacOSRuntime'
+        cand_macos = staging / 'MacOS'
+        cand_runtime.mkdir(parents=True)
+        cand_macos.mkdir(parents=True)
+        (cand_runtime / 'existing-runtime.json').write_text('{"collectorSHA256":"genB"}\n', encoding='utf-8')
+        (cand_macos / 'DamageCollector').write_bytes(b'collector-genB')
+        (cand_macos / 'DamageCollector').chmod(0o755)
+        return runtime, macos, staging
+
+    def _run_prepare_cleanup(self, build_dir: Path, staging_dir: Path) -> subprocess.CompletedProcess:
+        prepare = Path(__file__).resolve().with_name('prepare-tauri.sh').read_text(encoding='utf-8')
+        start = prepare.index('cleanup() {')
+        end = prepare.index('\ntrap cleanup EXIT', start)
+        cleanup_fn = prepare[start:end]
+        script = f'set -euo pipefail\nBUILD="$1"\nSTAGING="$2"\n{cleanup_fn}\ncleanup\n'
+        return subprocess.run(
+            ['/bin/bash', '-c', script, '_', str(build_dir), str(staging_dir)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    def test_interrupt_before_moving_second_tree_rolls_back_to_same_generation(self):
+        with TemporaryDirectory(prefix='adc-pub-int3-') as tmp:
+            root = Path(tmp)
+            runtime, macos, staging = self._setup_two_generations(root)
+            real_rename = Path.rename
+            calls = {'n': 0}
+
+            def interrupting_rename(self_path, target):
+                calls['n'] += 1
+                if calls['n'] == 3:
+                    raise KeyboardInterrupt('simulated Ctrl+C before 3rd rename')
+                return real_rename(self_path, target)
+
+            with mock.patch.object(Path, 'rename', interrupting_rename):
+                with self.assertRaises(KeyboardInterrupt):
+                    publish(staging, 'MacOSRuntime', 'MacOS')
+
+            self.assertFalse((staging / INCOMPLETE_MARKER).exists())
+            self._run_prepare_cleanup(root, staging)
+            self.assertFalse(staging.exists())
+            self.assertEqual((runtime / 'existing-runtime.json').read_text(encoding='utf-8'),
+                             '{"collectorSHA256":"genA"}\n')
+            self.assertEqual((macos / 'DamageCollector').read_bytes(), b'collector-genA')
+
+    def test_interrupt_after_moving_second_tree_backup_rolls_back_to_same_generation(self):
+        with TemporaryDirectory(prefix='adc-pub-int4-') as tmp:
+            root = Path(tmp)
+            runtime, macos, staging = self._setup_two_generations(root)
+            real_rename = Path.rename
+            calls = {'n': 0}
+
+            def interrupting_rename(self_path, target):
+                calls['n'] += 1
+                if calls['n'] == 4:
+                    raise KeyboardInterrupt('simulated Ctrl+C before 4th rename')
+                return real_rename(self_path, target)
+
+            with mock.patch.object(Path, 'rename', interrupting_rename):
+                with self.assertRaises(KeyboardInterrupt):
+                    publish(staging, 'MacOSRuntime', 'MacOS')
+
+            self.assertFalse((staging / INCOMPLETE_MARKER).exists())
+            self._run_prepare_cleanup(root, staging)
+            self.assertFalse(staging.exists())
+            self.assertEqual((runtime / 'existing-runtime.json').read_text(encoding='utf-8'),
+                             '{"collectorSHA256":"genA"}\n')
+            self.assertEqual((macos / 'DamageCollector').read_bytes(), b'collector-genA')
+
+    def test_failed_rollback_retains_backup_and_blocks_exit_cleanup(self):
+        with TemporaryDirectory(prefix='adc-pub-rberr-') as tmp:
+            root = Path(tmp)
+            runtime, macos, staging = self._setup_two_generations(root)
+            real_rename = Path.rename
+            calls = {'n': 0}
+
+            def failing_rename(self_path, target):
+                calls['n'] += 1
+                # Fail on 3rd rename (moving old MacOS) AND on 4th rename (first rollback rename).
+                if calls['n'] in (3, 4):
+                    raise OSError(f'injected rename failure #{calls["n"]}')
+                return real_rename(self_path, target)
+
+            stderr = io.StringIO()
+            with mock.patch.object(Path, 'rename', failing_rename), mock.patch.object(sys, 'stderr', stderr):
+                with self.assertRaises(OSError):
+                    publish(staging, 'MacOSRuntime', 'MacOS')
+
+            self.assertIn('Rollback incomplete; backups retained at', stderr.getvalue())
+            self.assertTrue((staging / INCOMPLETE_MARKER).exists())
+            self.assertTrue((staging / 'previous/existing-runtime.json').is_file())
+            self.assertEqual(
+                (staging / 'previous/existing-runtime.json').read_text(encoding='utf-8'),
+                '{"collectorSHA256":"genA"}\n',
+            )
+            # Both live directories still exist (B manifest + A helper), yet EXIT cleanup MUST keep staging.
+            self.assertTrue(runtime.is_dir() and macos.is_dir())
+            cleanup_res = self._run_prepare_cleanup(root, staging)
+            self.assertIn('Previous runtime backup retained at', cleanup_res.stderr)
+            self.assertTrue(staging.exists())
+            self.assertEqual(
+                (staging / 'previous/existing-runtime.json').read_text(encoding='utf-8'),
+                '{"collectorSHA256":"genA"}\n',
+            )
+
+    def test_deferred_sigint_during_publish_commits_same_generation_then_raises(self):
+        with TemporaryDirectory(prefix='adc-pub-sigint-') as tmp:
+            root = Path(tmp)
+            runtime, macos, staging = self._setup_two_generations(root)
+            real_rename = Path.rename
+            calls = {'n': 0}
+
+            def signaling_rename(self_path, target):
+                calls['n'] += 1
+                result = real_rename(self_path, target)
+                if calls['n'] == 2:
+                    os.kill(os.getpid(), signal.SIGINT)
+                return result
+
+            with mock.patch.object(Path, 'rename', signaling_rename):
+                with self.assertRaises(KeyboardInterrupt):
+                    publish(staging, 'MacOSRuntime', 'MacOS')
+
+            self.assertFalse((staging / INCOMPLETE_MARKER).exists())
+            self._run_prepare_cleanup(root, staging)
+            self.assertFalse(staging.exists())
+            self.assertEqual((runtime / 'existing-runtime.json').read_text(encoding='utf-8'),
+                             '{"collectorSHA256":"genB"}\n')
+            self.assertEqual((macos / 'DamageCollector').read_bytes(), b'collector-genB')
 
 
 if __name__ == '__main__':
