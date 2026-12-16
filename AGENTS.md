@@ -120,7 +120,7 @@ Hard invariants:
   - The elevated worker never writes files.
   - Keep two-way authentication: the pipe client PID must equal the launched child, and the pipe server PID must equal the parent with the same native image path.
   - Also keep the 32-hex random token, the protected DACL, `PIPE_REJECT_REMOTE_CLIENTS`, the 10 s handshake, and `u32` little-endian length framing with a payload of 1 B to 64 KiB.
-- **Recording**: `recordCaptures` defaults off for the overlay. The standalone CLI archives by default. The parent buffers whole JSONL records (32 MiB maximum) and creates `<epoch_nanos>-<pid>.jsonl` with `create_new` only on the first nonempty flush. Flush at settlement, group change, mode or game exit, normal stop, recording off or the buffer limit. The elevated reader never writes files.
+- **Recording**: `recordCaptures` defaults off for the overlay. The standalone CLI archives by default. The statistics worker sends `Message::Recording` before its first sample and at setting changes, in the same FIFO as observations. Apply the marker without consuming a sequence number. The parent buffers whole JSONL records (32 MiB maximum) and creates `<epoch_nanos>-<pid>.jsonl` with `create_new` only on the first nonempty flush. Flush at settlement, group change, mode or game exit, normal stop, recording off or the buffer limit. The elevated reader never writes files.
 - **Single instance**: enforced by the `Local\ArknightsDamageCollector` named mutex.
 
 ## Important Files

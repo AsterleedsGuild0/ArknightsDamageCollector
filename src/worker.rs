@@ -6,12 +6,13 @@ use crate::{
     battle::Snapshot,
     protocol::Phase,
     record::Frame,
-    sampling::{self, CameraConfig, Sampler},
+    sampling::{self, CameraConfig, Sampler, Schedule},
     windows::{self, Game, Target},
 };
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Message {
+    Recording(bool),
     Frame(Frame),
     State(Phase),
     Waiting,
@@ -38,11 +39,11 @@ pub(crate) fn serve(
     game_pid: u32,
     camera: Option<CameraConfig>,
     mut send: impl FnMut(&Message) -> io::Result<()>,
-    mut rate: impl FnMut() -> io::Result<u32>,
+    mut control: impl FnMut() -> io::Result<Schedule>,
 ) -> io::Result<()> {
     let sampler = loop {
-        let hz = rate()?;
-        if hz == 0 {
+        let schedule = control()?;
+        if schedule == Schedule::STOP {
             return send(&Message::Stopped);
         }
         match windows::discover() {
@@ -51,17 +52,17 @@ pub(crate) fn serve(
             Err(error) => return send(&Message::failure("discover_process", error)),
         }
         match Game::attach(game_pid) {
-            Ok(Some(game)) => match Sampler::start(game_pid, game, hz, camera) {
+            Ok(Some(game)) => match Sampler::start(game_pid, game, schedule, camera) {
                 Ok(sampler) => break sampler,
                 Err(error) => return send(&Message::failure("start_sampler", error)),
             },
             Ok(None) => send(&Message::Waiting)?,
             Err(failure) => return send(&Message::failure(failure.stage, failure.error)),
         }
-        thread::park_timeout(crate::protocol::interval(hz));
+        thread::park_timeout(crate::protocol::interval(schedule.hz));
     };
     loop {
-        sampler.set_rate(rate()?);
+        sampler.configure(control()?);
         match sampler.next() {
             Ok(Some(message)) => {
                 send(&message)?;

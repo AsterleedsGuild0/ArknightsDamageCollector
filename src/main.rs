@@ -11,8 +11,8 @@ mod windows;
 mod worker;
 
 use protocol::{Event, Phase};
-use record::{Observation, Recorder, RoundHistory};
-use sampling::{CameraConfig, Sampler};
+use record::{Publication, Recorder, RoundHistory};
+use sampling::{CameraConfig, Sampler, Schedule};
 use std::{
     env,
     ffi::OsString,
@@ -212,9 +212,12 @@ fn collect(
     .map_err(io::Error::other)?;
 
     let overlay = env::var_os(protocol::OVERLAY_ENV).is_some_and(|value| value == "1");
-    let mut recorder = Recorder::new(output, !overlay || record_captures)
-        .map_err(|error| stage("prepare_capture", error))?;
-    let result = poll(&stopped, &mut recorder, overlay, allow_uac, sample_hz);
+    let mut recorder = Recorder::new(output).map_err(|error| stage("prepare_capture", error))?;
+    let schedule = Schedule {
+        hz: sample_hz,
+        recording: !overlay || record_captures,
+    };
+    let result = poll(&stopped, &mut recorder, overlay, allow_uac, schedule);
     // A lost control pipe or a worker failure must not discard the previous live rows.
     recorder
         .flush()
@@ -227,7 +230,7 @@ fn poll(
     recorder: &mut Recorder,
     overlay: bool,
     allow_uac: bool,
-    mut sample_hz: u32,
+    mut schedule: Schedule,
 ) -> io::Result<()> {
     let camera = if overlay {
         let token = env::var(camera_link::ENV).map_err(io::Error::other)?;
@@ -249,7 +252,7 @@ fn poll(
             let mut commands = [0; 64];
             let n = uac::read_available(&input, &mut commands, 1)
                 .map_err(|error| stage("overlay_control", error))?;
-            stopping = controls(&commands[..n], &mut sample_hz, recorder)?.is_break();
+            stopping = controls(&commands[..n], &mut schedule)?.is_break();
         }
         // Once attached the producer owns discovery. Drain its ordered observations
         // before retiring the stream, even when Stop arrives during a long write.
@@ -266,7 +269,7 @@ fn poll(
             target,
             recorder,
             &mut reporter,
-            if stopping { 0 } else { sample_hz },
+            if stopping { Schedule::STOP } else { schedule },
         )?;
         let phase = monitor
             .active
@@ -286,7 +289,7 @@ fn poll(
         let interval = match monitor.active.as_ref().map(|s| &s.source) {
             Some(Source::Local(_)) => sampling::CONTROL_POLL,
             Some(Source::Elevated(_)) if stopping => Duration::from_millis(5),
-            Some(_) => protocol::interval(sample_hz).min(sampling::CONTROL_POLL),
+            Some(_) => protocol::interval(schedule.hz).min(sampling::CONTROL_POLL),
             None => DISCOVERY_INTERVAL,
         };
         thread::park_timeout(interval.saturating_sub(started.elapsed()));
@@ -294,14 +297,14 @@ fn poll(
     Ok(())
 }
 
-fn controls(commands: &[u8], hz: &mut u32, recorder: &mut Recorder) -> io::Result<ControlFlow<()>> {
+fn controls(commands: &[u8], schedule: &mut Schedule) -> io::Result<ControlFlow<()>> {
     for &command in commands {
         match command {
             protocol::STOP => return Ok(ControlFlow::Break(())),
-            protocol::RECORD_OFF | protocol::RECORD_ON => recorder
-                .set_recording(command == protocol::RECORD_ON)
-                .map_err(|error| stage("write_capture", error))?,
-            rate if (1..=protocol::MAX_HZ).contains(&u32::from(rate)) => *hz = rate.into(),
+            protocol::RECORD_OFF | protocol::RECORD_ON => {
+                schedule.recording = command == protocol::RECORD_ON
+            }
+            rate if (1..=protocol::MAX_HZ).contains(&u32::from(rate)) => schedule.hz = rate.into(),
             _ => return Err(invalid_argument("invalid overlay control command")),
         }
     }
@@ -432,12 +435,17 @@ impl Stream {
         &mut self,
         messages: impl IntoIterator<Item = io::Result<Message>>,
         mut emit: impl FnMut(Event) -> io::Result<()>,
-        mut append: impl FnMut(u64, u64, &Observation) -> io::Result<()>,
+        mut append: impl FnMut(Publication<'_>) -> io::Result<()>,
     ) -> io::Result<ControlFlow<()>> {
         for message in messages {
             let message = message?;
             let stopped = matches!(message, Message::Stopped);
             let (phase, frame) = match message {
+                Message::Recording(enabled) => {
+                    append(Publication::Recording(enabled))
+                        .map_err(|error| stage("write_capture", error))?;
+                    continue;
+                }
                 Message::Waiting | Message::Stopped => (Phase::Loading, None),
                 Message::InvalidFrame => (Phase::Rechecking, None),
                 Message::State(phase) => (phase, None),
@@ -492,7 +500,7 @@ impl Stream {
                 self.last = Some(key);
             }
             if let Some(observation) = observation {
-                append(self.id, self.sequence, observation)
+                append(Publication::Snapshot(self.id, self.sequence, observation))
                     .map_err(|error| stage("write_capture", error))?;
             }
             if stopped {
@@ -543,7 +551,7 @@ impl Monitor {
         target: Target,
         recorder: &mut Recorder,
         reporter: &mut Reporter,
-        sample_hz: u32,
+        schedule: Schedule,
     ) -> io::Result<()> {
         let pid = match target {
             Target::Idle => {
@@ -585,7 +593,7 @@ impl Monitor {
                         stream_id: session.stream.id,
                     });
                     Source::Local(
-                        Sampler::start(pid, game, sample_hz, camera)
+                        Sampler::start(pid, game, schedule, camera)
                             .map_err(|e| stage("start_sampler", e))?,
                     )
                 }
@@ -629,13 +637,8 @@ impl Monitor {
             };
         }
         let mut stdout = reporter.overlay.then(io::stdout);
-        let mut append = |stream, seq, obs: &Observation| {
-            recorder.publish(
-                stream,
-                seq,
-                obs,
-                stdout.as_mut().map(|out| out as &mut dyn Write),
-            )
+        let mut append = |item: Publication<'_>| {
+            recorder.apply(item, stdout.as_mut().map(|out| out as &mut dyn Write))
         };
         let mut emit = |event| reporter.event(event);
         let result = match &mut session.source {
@@ -643,7 +646,7 @@ impl Monitor {
                 .stream
                 .dispatch([Ok(Message::Waiting)], emit, append)?,
             Source::Local(sampler) => {
-                sampler.set_rate(sample_hz);
+                sampler.configure(schedule);
                 let mut outcome = ControlFlow::Continue(());
                 for _ in 0..sampling::BATCH {
                     let message = match sampler.next() {
@@ -666,7 +669,7 @@ impl Monitor {
             }
             Source::Elevated(pipe) => {
                 let messages = std::iter::from_fn(|| {
-                    pipe.next(sample_hz)
+                    pipe.next(schedule)
                         .map_err(|error| stage("uac_channel", error))
                         .transpose()
                 })
@@ -692,7 +695,7 @@ impl Monitor {
 mod tests {
     use super::*;
 
-    fn local_frame(marker: u64, empty: bool, ended: bool, estimated: bool) -> Message {
+    pub(super) fn local_frame(marker: u64, empty: bool, ended: bool, estimated: bool) -> Message {
         let mut operators = std::collections::BTreeMap::new();
         if !empty {
             operators.insert(
@@ -726,7 +729,7 @@ mod tests {
             events.push((event.stream_id, event.sequence, event.phase));
             Ok(())
         };
-        let _ = stream.dispatch([Ok(Message::Waiting)], &mut emit, |_, _, _| unreachable!())?;
+        let _ = stream.dispatch([Ok(Message::Waiting)], &mut emit, |_| unreachable!())?;
         stream.connect_worker(&mut last_id);
         let mut rows = Vec::new();
         let _ = stream.dispatch(
@@ -735,7 +738,10 @@ mod tests {
                 Ok(local_frame(1, false, false, false)),
             ],
             emit,
-            |id, seq, _| {
+            |item| {
+                let Publication::Snapshot(id, seq, _) = item else {
+                    unreachable!()
+                };
                 rows.push((id, seq));
                 Ok(())
             },
@@ -780,7 +786,10 @@ mod tests {
                 events.push((e.sequence, e.round_marker, e.phase, e.estimated));
                 Ok(())
             },
-            |stream, seq, obs| {
+            |item| {
+                let Publication::Snapshot(stream, seq, obs) = item else {
+                    unreachable!()
+                };
                 assert_eq!(stream, 15);
                 rows.push((
                     seq,
@@ -837,7 +846,10 @@ mod tests {
                 }
                 Ok(())
             },
-            |_, sequence, obs| {
+            |item| {
+                let Publication::Snapshot(_, sequence, obs) = item else {
+                    unreachable!()
+                };
                 if obs.frame.ended {
                     rows.push((sequence, obs.frame.estimated));
                 }
@@ -867,7 +879,7 @@ mod tests {
                 phases.push(e.phase);
                 Ok(())
             },
-            |_, _, _| panic!("status-only message wrote a capture"),
+            |_| panic!("status-only message wrote a capture"),
         );
         assert_eq!(phases, [Phase::Paused, Phase::Restarting]);
         assert_eq!(
@@ -906,7 +918,7 @@ mod tests {
         let _ = Stream::new(1).dispatch(
             [Ok(Message::State(Phase::Settling))],
             |event| write_event(&mut line, false, event),
-            |_, _, _| unreachable!(),
+            |_| unreachable!(),
         )?;
         assert_eq!(line, b"Waiting for settlement.\n");
         Ok(())
@@ -933,8 +945,10 @@ mod tests {
             assert!(parse(&["--sample-hz", rate]).is_err());
         }
         assert!(parse(&["--sample-hz", "25", "--sample-hz", "50"]).is_err());
-        let mut recorder = Recorder::new(PathBuf::new(), false).unwrap();
-        let mut hz = 50;
+        let mut schedule = Schedule {
+            hz: 50,
+            recording: false,
+        };
         assert!(
             controls(
                 &[
@@ -945,14 +959,19 @@ mod tests {
                     protocol::STOP,
                     42
                 ],
-                &mut hz,
-                &mut recorder
+                &mut schedule,
             )
             .unwrap()
             .is_break()
         );
-        assert_eq!(hz, 100);
-        assert!(controls(&[101], &mut hz, &mut recorder).is_err());
+        assert_eq!(
+            schedule,
+            Schedule {
+                hz: 100,
+                recording: false
+            }
+        );
+        assert!(controls(&[101], &mut schedule).is_err());
     }
 
     #[test]

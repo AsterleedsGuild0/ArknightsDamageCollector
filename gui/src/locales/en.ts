@@ -46,6 +46,7 @@ const en = {
     trendEmpty: 'No trend data for this selection yet.',
     trendOperators: 'Top operators',
     peak: 'Peak',
+    sampledPeak: 'Chart sample peak',
     peakDps: 'Peak 5 s DPS',
     peakHps: 'Peak 5 s HPS',
     incidentalDamage: 'Damage',
@@ -119,6 +120,9 @@ const en = {
       streamOversized: 'A live data message exceeded the size limit.',
       streamInvalid: 'The live data message was invalid.',
       streamRead: 'Could not read the live data stream.',
+      stopFailed:
+        'Collection stopped with an error. The pending recording batch may not have been saved in full.',
+      stopForced: 'Collection was forcibly stopped. Any pending recording batch may be incomplete.',
       invalidDefaults: 'Invalid overlay defaults.',
       appBusy: 'Another statistics app is running. Close it and try again.',
       appLockAccess: 'Cannot access the statistics app lock.',
@@ -198,7 +202,7 @@ const en = {
       'Limits how often the overlay redraws. A higher limit can use more CPU but does not create new samples.',
     recordCaptures: 'Save battle history to disk',
     recordHint:
-      'Keep changed snapshots in memory and write them to local JSONL in batches: at round end, when you leave the mode or game, stop collection or turn recording off, or when the buffer reaches 32 MiB.',
+      'Applies to new samples, not queued ones. Changed snapshots are written to local JSONL at round end, when you leave the mode or game, stop collection or turn recording off, or when the buffer reaches 32 MiB.',
     captureChangesApply: 'Save to apply these settings without restarting.',
     estimateHint:
       'Collection pauses while you spectate. If you join mid-battle, switch back or miss samples, the overlay marks totals as estimated when they may include another player’s counters.',
@@ -336,6 +340,8 @@ const en = {
     gameEnvironment: 'Cannot start the overlay: the game process has no {variable}.',
     startOverlay: 'Cannot start the overlay: {detail}',
     stopOverlay: 'Cannot stop the overlay: {detail}',
+    stopFailed: '@:live.diagnostics.stopFailed · {detail}',
+    stopForced: '@:live.diagnostics.stopForced',
     stopTimedOut: 'The overlay or the collector did not exit.',
     overlayStatus: 'Cannot read the overlay status: {detail}',
     overlayLanguage: 'Cannot switch the overlay language: {detail}',

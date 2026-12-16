@@ -261,6 +261,158 @@ mod tests {
     }
 
     #[test]
+    fn settlement_pipe_order_preserves_the_last_live_peak_without_restoring_tiles() {
+        use crate::capture::{Input, LiveOutput, fixture::frame};
+
+        for settling_first in [false, true] {
+            let now = Instant::now();
+            let mut board = Board::new(None);
+            let mut input = Input::default();
+            let mut status = Output::default();
+            let mut live = LiveOutput::default();
+            let mut frames = Vec::new();
+            let mut publish = |board: &mut Board, status: &Output| {
+                let phase = live_phase(board, true, false, status.notice(board), None);
+                live.emit(board, None, phase, str::to_owned, |line| {
+                    frames.push(
+                        serde_json::from_str::<serde_json::Value>(
+                            line.strip_prefix("live ").unwrap(),
+                        )
+                        .unwrap(),
+                    );
+                });
+            };
+
+            let settling = event(4, 1, Phase::Settling);
+            for (state, seconds, damage) in [
+                (event(1, 1, Phase::Capturing), 0., 0.),
+                (event(2, 1, Phase::Capturing), 1., 100.),
+                (event(3, 1, Phase::Capturing), 1.02, 1020.),
+                (settling, 1.04, 1020.),
+                (event(5, 1, Phase::Settling), 1.06, 1050.),
+                (event(6, 2, Phase::Capturing), 0., 7.),
+            ] {
+                let mut queued = None;
+                input
+                    .feed(
+                        format!("{}\n", frame(state, seconds, damage)).as_bytes(),
+                        |row| {
+                            queued = Some(row);
+                        },
+                    )
+                    .unwrap();
+                if matches!(state.sequence, 1 | 6) {
+                    feed(&mut status, &mut board, wire(state).as_bytes(), now);
+                }
+                if state.sequence == if settling_first { 3 } else { 4 } {
+                    // Stdout already queued this row; only stderr's consumption time differs.
+                    assert!(board.keyed_placement().is_some());
+                    feed(&mut status, &mut board, wire(settling).as_bytes(), now);
+                    assert!(board.keyed_placement().is_none());
+                    if !settling_first {
+                        assert_eq!(board.live_phase(true), "waitingBattle");
+                    }
+                }
+                board.observe(queued.unwrap(), now);
+                publish(&mut board, &status);
+                if board.finish_observations() {
+                    publish(&mut board, &status);
+                }
+                if settling_first && state.sequence == 3 {
+                    assert_eq!(board.live_phase(true), "waitingBattle");
+                    assert!(board.keyed_placement().is_none());
+                }
+                if matches!(state.sequence, 4 | 5) {
+                    assert!(board.keyed_placement().is_none());
+                }
+            }
+            input.finish().unwrap();
+
+            let first = frames.iter().filter(|s| s["round"] == 1);
+            let spike = first
+                .clone()
+                .find(|s| s["phase"] == "live" && s["gameSeconds"] == 1.02)
+                .unwrap();
+            assert_eq!(spike["groupState"], "active");
+            assert_eq!(spike["rows"][0]["recentDps"], 1000.);
+            assert_eq!(spike["rows"][0]["recentHps"], 250.);
+            assert_eq!(spike["board"].is_null(), settling_first);
+            let peak = |field: &str| {
+                first
+                    .clone()
+                    .filter_map(|s| s[field].as_f64())
+                    .max_by(f64::total_cmp)
+            };
+            assert_eq!(
+                (peak("recentDps"), peak("recentHps")),
+                (Some(1000.), Some(250.))
+            );
+
+            let ended: Vec<_> = first.filter(|s| s["groupState"] == "ended").collect();
+            assert_eq!(ended.len(), 2);
+            assert_eq!(ended[0]["total"], 1020.);
+            assert_eq!(ended[1]["total"], 1050.);
+            assert_eq!(ended[1]["totalHealing"], 262.5);
+            for s in ended {
+                assert_eq!(s["phase"], "ended");
+                assert!(
+                    s["board"].is_null() && s["recentDps"].is_null() && s["recentHps"].is_null()
+                );
+                assert!(s["rows"][0]["recentDps"].is_null() && s["rows"][0]["recentHps"].is_null());
+            }
+            let next = frames.last().unwrap();
+            assert_eq!(next["round"], 2);
+            assert_eq!(next["total"], 7.);
+            assert!(next["recentDps"].is_null() && next["recentHps"].is_null());
+        }
+    }
+
+    #[test]
+    fn another_local_marker_cannot_overtake_the_row_before_settlement() {
+        let now = Instant::now();
+        let mut board = Board::new(None);
+        let next = event(6, 2, Phase::Starting);
+        observe(&mut board, event(1, 1, Phase::Capturing), 0., 0., now);
+        observe(&mut board, event(2, 1, Phase::Capturing), 1., 100., now);
+        board.follow(event(4, 1, Phase::Settling), now);
+        board.follow(next, now);
+
+        observe(&mut board, event(3, 1, Phase::Capturing), 1.02, 1020., now);
+        assert_eq!(board.live_phase(true), "live");
+        assert_eq!(board.recent_dps(), Some(1000.));
+        assert!(board.keyed_placement().is_none());
+        board.finish_observations();
+        assert_eq!(board.latest_event(), Some(next));
+        assert!(board.is_empty());
+        observe(&mut board, event(4, 1, Phase::Settling), 1.04, 1020., now);
+        observe(&mut board, event(5, 1, Phase::Settling), 1.06, 1050., now);
+        assert!(board.is_empty() && board.keyed_placement().is_none());
+        assert_eq!(board.take_prior().last().unwrap().total_damage(), 1050.);
+    }
+
+    #[test]
+    fn a_nonlocal_phase_fences_unread_rows_even_while_settlement_is_pending() {
+        for (phase, expected) in [
+            (Phase::Spectating, "spectating"),
+            (Phase::Paused, "battlePaused"),
+            (Phase::Uncertain, "uncertain"),
+            (Phase::Rechecking, "syncing"),
+        ] {
+            let now = Instant::now();
+            let mut board = Board::new(None);
+            observe(&mut board, event(1, 1, Phase::Capturing), 0., 0., now);
+            observe(&mut board, event(2, 1, Phase::Capturing), 1., 100., now);
+            board.follow(event(4, 1, Phase::Settling), now);
+            board.follow(event(5, 0, phase), now);
+            observe(&mut board, event(3, 1, Phase::Capturing), 1.02, 1020., now);
+            assert_eq!(board.live_phase(true), expected);
+            assert_eq!(board.total_damage(), 1020.);
+            assert!(board.recent_dps().is_none() && board.recent_hps().is_none());
+            assert!(board.keyed_placement().is_none());
+        }
+    }
+
+    #[test]
     fn every_completed_transition_in_a_batch_reaches_the_board_and_partial_lines_wait() {
         let now = Instant::now();
         let mut output = Output::default();

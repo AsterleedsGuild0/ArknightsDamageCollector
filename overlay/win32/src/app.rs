@@ -352,7 +352,9 @@ impl App {
         let status_due = now >= self.next_status;
         let board_due = self.board.next_deadline().is_some_and(|due| now >= due);
         if status_due || board_due || entry.is_some() || self.collector.input_drained() {
+            let had_tiles = self.board.placement().is_some();
             let changed = self.collector.poll(&mut self.board, now);
+            self.hide_lost_tiles(had_tiles);
             publish |= changed;
             self.rebuild |= changed;
         }
@@ -362,7 +364,9 @@ impl App {
         while let Some(result) = entry {
             match result {
                 Ok(entry) => {
+                    let had_tiles = self.board.placement().is_some();
                     self.board.observe(entry, now);
+                    self.hide_lost_tiles(had_tiles);
                     self.rebuild |= self.paused.is_none();
                     // The launcher's per-observation history must not be limited by refreshHz.
                     self.emit_live();
@@ -380,6 +384,10 @@ impl App {
                 break;
             }
             entry = self.collector.next_entry();
+        }
+        if self.board.finish_observations() {
+            self.rebuild = true;
+            publish = true;
         }
         let delayed = self.board.check_freshness(now, self.problem.is_some());
         let expired = self.board.expire(now);
@@ -412,6 +420,18 @@ impl App {
             self.next_status = next_tick(self.next_status, period, finished);
         }
         backlog
+    }
+
+    /// A phase barrier must unmap old heads even at 1 Hz, without repainting the other widgets.
+    fn hide_lost_tiles(&mut self, had_tiles: bool) {
+        if had_tiles
+            && self.board.placement().is_none()
+            && let Some(game) = &mut self.game
+        {
+            for (_, window) in &mut game.heads {
+                window.hide();
+            }
+        }
     }
 
     fn stop(&mut self, reason: Option<&str>) {

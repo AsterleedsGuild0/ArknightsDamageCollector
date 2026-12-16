@@ -68,6 +68,7 @@ export type CommandError =
         | 'dataDir'
         | 'startOverlay'
         | 'stopOverlay'
+        | 'stopFailed'
         | 'overlayStatus'
         | 'overlayLanguage'
         | 'overlayConfig'
@@ -93,6 +94,7 @@ export type CommandError =
         | 'alreadyRunning'
         | 'gameNotRunning'
         | 'multipleGames'
+        | 'stopForced'
         | 'stopTimedOut'
         | 'noOperators'
         | 'operatorsTooLarge';

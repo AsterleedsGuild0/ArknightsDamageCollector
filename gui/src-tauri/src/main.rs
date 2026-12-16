@@ -47,19 +47,30 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Session {
     // Called with lifecycle held, after dropping stdin and releasing the status mutex.
-    // A timed-out macOS bridge can still have a descendant holding a pipe open.
-    fn finish(&self, overlay: Overlay) -> Result<(), Error> {
-        #[cfg(target_os = "macos")]
-        {
-            let mut overlay = overlay;
-            if let Err(error) = overlay.stop() {
-                *lock(&self.overlay) = Some(overlay);
-                return Err(error);
-            }
-            Ok(())
+    fn finish_with(
+        &self,
+        mut overlay: Overlay,
+        finish: fn(&mut Overlay) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let result = finish(&mut overlay);
+        // Keep ownership only if cleanup itself failed. A failed archive after the child
+        // exited must not leave the GUI running or make the user retry Stop before Start.
+        if matches!(result, Err(Error::StopOverlay { .. } | Error::StopTimedOut)) {
+            *lock(&self.overlay) = Some(overlay);
         }
+        result
+    }
+
+    fn finish(&self, overlay: Overlay) -> Result<(), Error> {
+        self.finish_with(overlay, Overlay::stop)
+    }
+
+    fn cleanup(&self, overlay: Overlay) -> Result<(), Error> {
+        #[cfg(target_os = "macos")]
+        let cleanup = Overlay::stop;
         #[cfg(not(target_os = "macos"))]
-        overlay.stop()
+        let cleanup = Overlay::cleanup;
+        self.finish_with(overlay, cleanup)
     }
 
     fn initial_write_failed(&self, overlay: Overlay, error: io::Error) -> Result<(), Error> {
@@ -73,7 +84,7 @@ impl Session {
             result?;
         }
         #[cfg(not(target_os = "macos"))]
-        self.finish(overlay)?;
+        self.cleanup(overlay)?;
         Err(Error::start(error))
     }
 
@@ -226,7 +237,7 @@ async fn start_overlay(
     lifecycle.take();
     // It has exited; end anything it left, such as a collector still holding its lock.
     if let Some(previous) = previous {
-        session.finish(previous)?;
+        session.cleanup(previous)?;
     }
     // The first usable name table; the GUI shows the damaged ones it passed over.
     let names = operators::current(&operators_path(&app)?, operators::bundled().as_deref())
@@ -269,8 +280,10 @@ async fn start_overlay(
 #[tauri::command]
 async fn stop_overlay(session: State<'_, Session>) -> Result<(), Error> {
     let mut lifecycle = lock(&session.lifecycle);
-    lifecycle.take();
+    // Retire it from status polling before EOF: a fast final flush belongs to this Stop,
+    // not to the spontaneous-exit report.
     let overlay = lock(&session.overlay).take();
+    lifecycle.take();
     match overlay {
         Some(overlay) => session.finish(overlay),
         None => Ok(()),
@@ -479,8 +492,8 @@ fn main() {
         if let RunEvent::Exit = event {
             let session = app.state::<Session>();
             let mut lifecycle = lock(&session.lifecycle);
-            lifecycle.take();
             let overlay = lock(&session.overlay).take();
+            lifecycle.take();
             if let Some(overlay) = overlay
                 && let Err(error) = session.finish(overlay)
             {

@@ -42,6 +42,12 @@ pub enum Error {
     StopOverlay {
         detail: String,
     },
+    #[cfg(not(target_os = "macos"))]
+    StopFailed {
+        detail: String,
+    },
+    #[cfg(not(target_os = "macos"))]
+    StopForced,
     StopTimedOut,
     OverlayStatus {
         detail: String,

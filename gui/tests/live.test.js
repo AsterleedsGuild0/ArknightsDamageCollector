@@ -1368,6 +1368,21 @@ async function liveReplay() {
   return { live, tick };
 }
 
+test('history keeps the last live spike through settlement, correction and a group change', async () => {
+  const { live, tick } = await liveReplay();
+  tick(1, 0, 0, null);
+  tick(1, 1, 100, 100);
+  tick(1, 1.02, 1020, 1000);
+  const settled = { phase: 'waitingBattle', groupState: 'ended' };
+  tick(1, 1.04, 1020, null, settled);
+  tick(1, 1.06, 1050, null, settled);
+  tick(2, 0, 0, null);
+  const [record] = live.history;
+  expect(record.snapshot).toMatchObject({ total: 1050, totalHealing: 262.5, board: null });
+  expect([record.peakDps, record.peakHps]).toEqual([1000, 250]);
+  expect(record.operatorPeaks.a).toEqual({ dps: 1000, hps: 250 });
+});
+
 test('50 Hz trends cover ordinary and extended boss waves before rolling at five minutes', async () => {
   const { live, tick } = await liveReplay();
   for (const [round, duration] of [[1, 90], [2, 225], [3, 301]]) {

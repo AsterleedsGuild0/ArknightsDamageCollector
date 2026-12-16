@@ -126,6 +126,11 @@ struct Entry<'a> {
 
 const ARCHIVE_LIMIT: usize = 32 * 1024 * 1024;
 
+pub(crate) enum Publication<'a> {
+    Recording(bool),
+    Snapshot(u64, u64, &'a Observation),
+}
+
 pub(crate) struct Recorder {
     id: String,
     path: PathBuf,
@@ -137,7 +142,7 @@ pub(crate) struct Recorder {
 }
 
 impl Recorder {
-    pub fn new(directory: PathBuf, recording: bool) -> io::Result<Self> {
+    pub fn new(directory: PathBuf) -> io::Result<Self> {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?
@@ -149,13 +154,22 @@ impl Recorder {
             path,
             file: None,
             line: Vec::new(),
-            recording,
+            recording: false,
             pending: Vec::new(),
             group: None,
         })
     }
 
-    pub fn set_recording(&mut self, enabled: bool) -> io::Result<()> {
+    pub fn apply(&mut self, item: Publication<'_>, live: Option<&mut dyn Write>) -> io::Result<()> {
+        match item {
+            Publication::Recording(enabled) => self.set_recording(enabled),
+            Publication::Snapshot(stream, seq, observation) => {
+                self.publish(stream, seq, observation, live)
+            }
+        }
+    }
+
+    fn set_recording(&mut self, enabled: bool) -> io::Result<()> {
         if !enabled {
             self.flush()?;
             self.pending = Vec::new();
@@ -165,7 +179,7 @@ impl Recorder {
     }
 
     /// Serialize once. The overlay receives the line immediately even when no archive exists.
-    pub fn publish(
+    fn publish(
         &mut self,
         stream_id: u64,
         sequence: u64,
@@ -379,6 +393,47 @@ mod tests {
     }
 
     #[test]
+    fn stop_reports_a_failed_first_write_after_three_live_observations() -> io::Result<()> {
+        for fail in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "adc-stop-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let output = dir.join("captures");
+            fs::create_dir_all(&output)?;
+            let mut recorder = Recorder::new(output.clone())?;
+            let mut live = Vec::new();
+            let mut stream = crate::Stream::new(1);
+            let messages = std::iter::once(crate::Message::Recording(true))
+                .chain([0., 100., 1020.].map(|amount| crate::Message::Frame(frame(1, amount))));
+            let _ = stream.dispatch(
+                messages.map(Ok),
+                |_| Ok(()),
+                |item| recorder.apply(item, Some(&mut live)),
+            )?;
+            assert_eq!(std::str::from_utf8(&live).unwrap().lines().count(), 3);
+            assert!(!recorder.path.exists());
+            if fail {
+                fs::rename(&output, dir.join("original"))?;
+                fs::write(&output, b"not a directory")?;
+                assert!(recorder.flush().is_err());
+                assert!(!recorder.path.exists());
+                assert_eq!(fs::read(&output)?, b"not a directory");
+            } else {
+                recorder.flush()?;
+                assert_eq!(fs::read(&recorder.path)?, live);
+            }
+            drop(recorder);
+            fs::remove_dir_all(dir)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn live_delivery_needs_no_file_and_settlement_flushes_the_enabled_history() -> io::Result<()> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -388,7 +443,7 @@ mod tests {
             "arknights-damage-test-{}-{now}",
             std::process::id()
         ));
-        let mut recorder = Recorder::new(dir.clone(), false)?;
+        let mut recorder = Recorder::new(dir.clone())?;
         assert!(!dir.exists());
         let mut first = frame(2, 123.75);
         first.board.as_mut().unwrap().camera = Some(crate::protocol::CameraPose {

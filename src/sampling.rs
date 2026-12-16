@@ -13,7 +13,7 @@ use std::{
     ptr::null,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU8, Ordering},
         mpsc::{self, Receiver, TryRecvError},
     },
     thread::{self, JoinHandle},
@@ -167,14 +167,53 @@ impl<T> Drop for CameraReader<T> {
     }
 }
 
+/// One atomic control word both locally and over the authenticated worker pipe.
+/// Rates occupy the low seven bits (1..=100); 0xff remains the stop command.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Schedule {
+    pub hz: u32,
+    pub recording: bool,
+}
+
+impl Schedule {
+    pub const STOP: Self = Self {
+        hz: 0,
+        recording: false,
+    };
+
+    pub fn encode(self) -> u8 {
+        if self.hz == 0 {
+            protocol::STOP
+        } else {
+            self.hz as u8 | (u8::from(self.recording) << 7)
+        }
+    }
+
+    pub fn decode(command: u8) -> Option<Self> {
+        if command == protocol::STOP {
+            return Some(Self::STOP);
+        }
+        let hz = u32::from(command & 0x7f);
+        (1..=protocol::MAX_HZ).contains(&hz).then_some(Self {
+            hz,
+            recording: command & 0x80 != 0,
+        })
+    }
+}
+
 pub(crate) struct Sampler {
     receiver: Option<Receiver<io::Result<Message>>>,
-    hz: Arc<AtomicU32>,
+    control: Arc<AtomicU8>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Sampler {
-    pub fn start(pid: u32, game: Game, hz: u32, camera: Option<CameraConfig>) -> io::Result<Self> {
+    pub fn start(
+        pid: u32,
+        game: Game,
+        schedule: Schedule,
+        camera: Option<CameraConfig>,
+    ) -> io::Result<Self> {
         let game = Arc::new(game);
         let camera = if let Some(config) = camera {
             let reader = Arc::clone(&game);
@@ -196,7 +235,7 @@ impl Sampler {
             None
         };
         let mut decoder = Decoder::default();
-        Self::spawn(hz, move || {
+        Self::spawn(schedule, move || {
             match windows::discover() {
                 Ok(Target::Game(current)) if current == pid => {}
                 Ok(_) => return Ok(None),
@@ -213,13 +252,13 @@ impl Sampler {
         })
     }
 
-    fn spawn<I: Iterator<Item = Message>>(
-        hz: u32,
+    pub(super) fn spawn<I: Iterator<Item = Message>>(
+        schedule: Schedule,
         mut sample: impl FnMut() -> io::Result<Option<I>> + Send + 'static,
     ) -> io::Result<Self> {
         let (tx, rx) = mpsc::sync_channel(BATCH);
-        let rate = Arc::new(AtomicU32::new(hz));
-        let setting = Arc::clone(&rate);
+        let control = Arc::new(AtomicU8::new(schedule.encode()));
+        let setting = Arc::clone(&control);
         let consumer = thread::current();
         let thread = thread::Builder::new()
             .name("battle-stats".into())
@@ -230,12 +269,22 @@ impl Sampler {
                     sent
                 };
                 let mut clock = Clock::new();
+                let mut recording = None;
                 loop {
-                    let hz = setting.load(Ordering::Acquire);
-                    if hz == 0 {
+                    let schedule = Schedule::decode(setting.load(Ordering::Acquire)).unwrap();
+                    if schedule == Schedule::STOP {
                         break;
                     }
-                    if !clock.due(hz) {
+                    // The marker follows every result of the preceding sample, even if
+                    // a bounded send or a pipe write stalled. Recheck after sending it.
+                    if recording != Some(schedule.recording) {
+                        if !send(Ok(Message::Recording(schedule.recording))) {
+                            return;
+                        }
+                        recording = Some(schedule.recording);
+                        continue;
+                    }
+                    if !clock.due(schedule.hz) {
                         continue;
                     }
                     match sample() {
@@ -257,16 +306,25 @@ impl Sampler {
             })?;
         Ok(Self {
             receiver: Some(rx),
-            hz: rate,
+            control,
             thread: Some(thread),
         })
     }
 
-    /// A zero rate is internal cancellation, never an accepted user frequency.
-    pub fn set_rate(&self, hz: u32) {
-        if self.hz.swap(hz, Ordering::AcqRel) != hz {
+    pub fn configure(&self, schedule: Schedule) {
+        let command = schedule.encode();
+        if self.control.swap(command, Ordering::AcqRel) != command {
             self.thread.as_ref().unwrap().thread().unpark();
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn receive(&self) -> io::Result<Message> {
+        self.receiver
+            .as_ref()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
     }
 
     pub fn next(&self) -> io::Result<Option<Message>> {
@@ -282,7 +340,7 @@ impl Sampler {
 
 impl Drop for Sampler {
     fn drop(&mut self) {
-        self.set_rate(0);
+        self.configure(Schedule::STOP);
         // Free a producer blocked on a full queue before waiting for its camera and game handle.
         drop(self.receiver.take());
         let _ = self.thread.take().unwrap().join();
@@ -324,7 +382,14 @@ mod tests {
                 Message::Waiting
             }
         }));
-        let sampler = Sampler::spawn(50, move || Ok(batch.take()))?;
+        let sampler = Sampler::spawn(
+            Schedule {
+                hz: 50,
+                recording: false,
+            },
+            move || Ok(batch.take()),
+        )?;
+        assert!(matches!(sampler.receive()?, Message::Recording(false)));
         blocked.recv_timeout(TIMEOUT).unwrap();
 
         let (token, view) = Link::create(60)?;
@@ -346,20 +411,15 @@ mod tests {
         drop(camera);
         assert_eq!(view.latest(key()), None);
 
-        sampler.set_rate(0);
-        let recv = || {
-            sampler
-                .receiver
-                .as_ref()
-                .unwrap()
-                .recv_timeout(TIMEOUT)
-                .unwrap()
-        };
+        sampler.configure(Schedule::STOP);
         for _ in 0..BATCH {
-            assert!(matches!(recv()?, Message::Waiting));
+            assert!(matches!(sampler.receive()?, Message::Waiting));
         }
-        assert!(matches!(recv()?, Message::State(Phase::Settling)));
-        assert!(matches!(recv()?, Message::Stopped));
+        assert!(matches!(
+            sampler.receive()?,
+            Message::State(Phase::Settling)
+        ));
+        assert!(matches!(sampler.receive()?, Message::Stopped));
         Ok(())
     }
 
@@ -401,7 +461,14 @@ mod tests {
             }
             Message::Waiting
         }));
-        let sampler = Sampler::spawn(50, move || Ok(batch.take()))?;
+        let sampler = Sampler::spawn(
+            Schedule {
+                hz: 50,
+                recording: false,
+            },
+            move || Ok(batch.take()),
+        )?;
+        assert!(matches!(sampler.receive()?, Message::Recording(false)));
         full.recv_timeout(TIMEOUT).unwrap();
         thread::spawn(move || {
             drop(sampler);

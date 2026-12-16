@@ -120,7 +120,7 @@ scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版
   - 提权的采集子进程从不写文件。
   - 保留双向身份验证：管道客户端的 PID 必须等于主进程启动的子进程；管道服务端的 PID 必须等于主进程，且原生映像路径与子进程相同。
   - 同时保留 32 位十六进制随机令牌、受保护的 DACL、`PIPE_REJECT_REMOTE_CLIENTS`、10 s 握手超时，以及 `u32` 小端长度前缀分帧（载荷 1 B 至 64 KiB）。
-- **写盘**：覆盖层的 `recordCaptures` 默认关闭，独立命令行默认归档。父进程缓存完整的 JSONL 记录（最多 32 MiB），第一次写出非空批次时才用 `create_new` 创建 `<epoch_nanos>-<pid>.jsonl`。结算、切换分组、退出模式或游戏、正常停止、关闭记录或达到缓存上限时写盘。提权子进程绝不写文件。
+- **写盘**：覆盖层的 `recordCaptures` 默认关闭，独立命令行默认归档。统计线程在首次采样前和记录开关变更时，将 `Message::Recording` 和观测结果放进同一有序队列。处理开关不消耗采样序号。父进程缓存完整的 JSONL 记录（最多 32 MiB），第一次写出非空批次时才用 `create_new` 创建 `<epoch_nanos>-<pid>.jsonl`。结算、切换分组、退出模式或游戏、正常停止、关闭记录或达到缓存上限时写盘。提权子进程绝不写文件。
 - **单实例**：通过命名互斥体 `Local\ArknightsDamageCollector` 保证只运行一个实例。
 
 ## 重要文件

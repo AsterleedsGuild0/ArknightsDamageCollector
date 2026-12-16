@@ -154,7 +154,8 @@ pub(crate) struct CameraTarget {
     scope: CameraScope,
     // Statistics and camera checks can finish out of order. Keep both clocks monotonic
     // without replacing the target or invalidating the pose on each forward tick.
-    floor: Mutex<(u32, i64)>,
+    // Taking the floor permanently revokes this target, including in-flight reads.
+    floor: Mutex<Option<(u32, i64)>>,
 }
 
 impl CameraTarget {
@@ -178,7 +179,11 @@ impl CameraTarget {
         let battle = reader
             .battle(root)?
             .ok_or_else(|| invalid("camera battle unavailable"))?;
-        let (frame, time) = *self.floor.lock().unwrap();
+        let (frame, time) = self
+            .floor
+            .lock()
+            .unwrap()
+            .ok_or_else(|| invalid("camera target revoked"))?;
         require(
             battle.identity == scope.identity
                 && battle.statics == scope.statics
@@ -211,7 +216,10 @@ impl CameraTarget {
         check_view()?;
         // A forward tick is normal, including during this read. A rewind is not.
         let (frame, time) = reader.checked_clock(&battle)?;
-        let mut floor = self.floor.lock().unwrap();
+        let mut guard = self.floor.lock().unwrap();
+        let floor = guard
+            .as_mut()
+            .ok_or_else(|| invalid("camera target revoked"))?;
         require(
             frame >= floor.0 && time >= floor.1,
             "camera clock regressed",
@@ -256,6 +264,8 @@ pub(crate) struct Decoder {
     round: u64,
     interrupted: bool,
     camera_target: Option<Arc<CameraTarget>>,
+    // While no target is active, retain the last verified (round, frame, time).
+    detached_clock: Option<(u64, u32, i64)>,
 }
 
 impl Decoder {
@@ -283,11 +293,44 @@ impl Decoder {
         image: Image,
         inline_camera: bool,
     ) -> io::Result<Snapshot> {
-        let result = self.read(memory, image, inline_camera);
+        let mut verified = None;
+        let result = self.read(memory, image, inline_camera, &mut verified);
+        self.update_target(verified);
         if result.is_err() {
             self.interrupted = true;
         }
         result
+    }
+
+    fn update_target(&mut self, verified: Option<(CameraScope, u32, i64)>) {
+        if let (Some(target), Some((scope, frame, time))) = (&self.camera_target, &verified)
+            && target.scope == *scope
+        {
+            let mut guard = target.floor.lock().unwrap();
+            let floor = guard.as_mut().expect("active camera target");
+            *floor = (floor.0.max(*frame), floor.1.max(*time));
+            return;
+        }
+
+        if let Some(target) = self.camera_target.take() {
+            let (frame, time) = target
+                .floor
+                .lock()
+                .unwrap()
+                .take()
+                .expect("active camera target");
+            self.detached_clock = Some((target.scope.round, frame, time));
+        }
+        if let Some((scope, frame, time)) = verified {
+            let floor = match self.detached_clock.take() {
+                Some((round, f, t)) if round == scope.round => (f.max(frame), t.max(time)),
+                _ => (frame, time),
+            };
+            self.camera_target = Some(Arc::new(CameraTarget {
+                scope,
+                floor: Mutex::new(Some(floor)),
+            }));
+        }
     }
 
     /// A later SETTLE may have no engagement ID. Forget a superseded group as soon
@@ -325,9 +368,8 @@ impl Decoder {
         memory: &impl Memory,
         image: Image,
         inline_camera: bool,
+        verified: &mut Option<(CameraScope, u32, i64)>,
     ) -> io::Result<Snapshot> {
-        // Every exit revokes the previous target unless this sample proves the board again.
-        let previous_target = self.camera_target.take();
         let reader = Reader(memory);
         let Some(battle) = reader.battle(image.battle_root()?)? else {
             self.tracking = None;
@@ -518,18 +560,7 @@ impl Decoder {
                                         .map(|u| (u.key.as_str(), u.col, u.row, u.height)),
                                 ),
                             };
-                            self.camera_target = Some(match previous_target {
-                                Some(target) if target.scope == scope => {
-                                    let mut floor = target.floor.lock().unwrap();
-                                    *floor = (frame.max(floor.0), time.max(floor.1));
-                                    drop(floor);
-                                    target
-                                }
-                                _ => Arc::new(CameraTarget {
-                                    scope,
-                                    floor: Mutex::new((frame, time)),
-                                }),
-                            });
+                            *verified = Some((scope, frame, time));
                         }
                         board
                     },
@@ -2267,7 +2298,7 @@ mod tests {
         assert_eq!((pose.position[0], pose.vertical_fov), (12.5, 55.0));
         assert!(Arc::ptr_eq(&stats_target(&mut decoder, &scene), &target));
 
-        // Same engagement, but a genuinely different placement gets its own key and floor.
+        // Same engagement, but a genuinely different placement gets its own key.
         scene.u64(LOCAL + ROOT_TILE, 0x66_100);
         scene.u64(0x66_100, 0x67_000);
         scene.u64(0x66_100 + TILE_DATA, 0x57_100);
@@ -2306,6 +2337,99 @@ mod tests {
         }
         scene.clock(101, 5 * SECOND);
         assert!(target.read(&scene, IMAGE).unwrap().is_some());
+    }
+
+    // Interleave a statistics sample after the camera has passed its first clock check.
+    struct DuringPose<'a, F> {
+        scene: &'a Scene,
+        action: Cell<Option<F>>,
+    }
+
+    impl<F: FnOnce()> Memory for DuringPose<'_, F> {
+        fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
+            self.scene.read(address, bytes)?;
+            if address == VIEW + CAMERA_POSE
+                && let Some(action) = self.action.take()
+            {
+                action();
+            }
+            Ok(())
+        }
+    }
+
+    fn assert_camera_floor_survives(interrupt: impl Fn(&mut Decoder, &mut Scene)) {
+        let mut ahead = Scene::new();
+        ahead.camera(VIEW);
+        ahead.clock(200, 9 * SECOND);
+
+        // Independent recoveries: neither a later clock nor a new group can be inferred
+        // from the other case's statistics.
+        for (frame, time) in [(99, 5 * SECOND), (100, 4 * SECOND)] {
+            let mut scene = Scene::new();
+            scene.camera(VIEW);
+            scene.clock(90, 3 * SECOND);
+            let mut decoder = Decoder::default();
+            let original = stats_target(&mut decoder, &scene);
+            scene.clock(100, 5 * SECOND);
+            assert!(original.read(&scene, IMAGE).unwrap().is_some());
+            scene.clock(95, 4 * SECOND);
+            assert!(original.read(&scene, IMAGE).is_err());
+
+            // An in-flight read of 200/9 must neither publish nor raise the recovered floor.
+            let pending = DuringPose {
+                scene: &ahead,
+                action: Cell::new(Some(|| {
+                    interrupt(&mut decoder, &mut scene);
+                    assert!(decoder.camera_target().is_none());
+                    scene.clock(frame, time);
+                    stats_target(&mut decoder, &scene);
+                })),
+            };
+            assert!(original.read(&pending, IMAGE).is_err());
+            let recovered = decoder.camera_target().unwrap();
+            assert!(!Arc::ptr_eq(&original, &recovered));
+            assert_eq!(original.round_marker(), recovered.round_marker());
+            assert_eq!(original.board_key(), recovered.board_key());
+            assert!(recovered.read(&scene, IMAGE).is_err());
+
+            scene.clock(101, 5 * SECOND);
+            assert!(original.read(&scene, IMAGE).is_err());
+            assert!(recovered.read(&scene, IMAGE).unwrap().is_some());
+
+            scene.u32(CENTER + 0x3c, 12);
+            scene.clock(10, SECOND);
+            let next = stats_target(&mut decoder, &scene);
+            assert_ne!(next.round_marker(), recovered.round_marker());
+            assert!(next.read(&scene, IMAGE).unwrap().is_some());
+            assert!(recovered.read(&scene, IMAGE).is_err());
+        }
+    }
+
+    #[test]
+    fn camera_floor_survives_a_tick_during_placement() {
+        assert_camera_floor_survives(|decoder, scene| {
+            let advancing = AdvanceDuringPlacement {
+                scene,
+                placing: Cell::new(false),
+            };
+            let Snapshot::Live(frame) = decoder.sample_stats(&advancing, IMAGE).unwrap() else {
+                panic!("expected verified counters without placement");
+            };
+            assert_eq!((frame.frame, frame.game_seconds), (95, 4.0));
+            assert_eq!(frame.operators["char_example"].physical, 15.5);
+            assert!(frame.board.is_none());
+        });
+    }
+
+    #[test]
+    fn camera_floor_survives_invalid_statistics() {
+        assert_camera_floor_survives(|decoder, scene| {
+            scene.u32(VALUES + 4, f32::NAN.to_bits());
+            assert!(
+                matches!(decoder.sample_stats(scene, IMAGE), Err(error) if error.kind() == ErrorKind::InvalidData)
+            );
+            scene.u32(VALUES + 4, 15.5f32.to_bits());
+        });
     }
 
     #[test]
@@ -2479,7 +2603,8 @@ mod tests {
         let mut scene = Scene::new();
         let mut decoder = Decoder::default();
         let without = live(&mut decoder, &scene);
-        let target = stats_target(&mut decoder, &scene);
+        // Standalone inline snapshots and the dedicated camera reader are separate sessions.
+        let target = stats_target(&mut Decoder::default(), &scene);
         assert_eq!(target.read(&scene, IMAGE).unwrap(), None);
         scene.camera(VIEW);
         let mut still = live(&mut decoder, &scene);
@@ -2549,24 +2674,27 @@ mod tests {
         assert_eq!(live(&mut decoder, &scene).board.unwrap().units, []);
     }
 
+    struct AdvanceDuringPlacement<'a> {
+        scene: &'a Scene,
+        placing: Cell<bool>,
+    }
+
+    impl Memory for AdvanceDuringPlacement<'_> {
+        fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
+            self.scene.read(address, bytes)?;
+            if address == ITEMS + ARRAY_DATA {
+                self.placing.set(true);
+            }
+            if address == CLOCK_AT && self.placing.get() {
+                let advanced = word32(bytes) + 1;
+                bytes[..4].copy_from_slice(&advanced.to_le_bytes());
+            }
+            Ok(())
+        }
+    }
+
     #[test]
     fn a_clock_tick_during_the_board_read_keeps_the_damage_frame_without_a_board() {
-        struct Ticking<'a> {
-            scene: &'a Scene,
-            placing: Cell<bool>,
-        }
-        impl Memory for Ticking<'_> {
-            fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
-                self.scene.read(address, bytes)?;
-                if address == ITEMS + ARRAY_DATA {
-                    self.placing.set(true);
-                }
-                if address == CLOCK_AT && self.placing.get() {
-                    bytes[..4].copy_from_slice(&61u32.to_le_bytes());
-                }
-                Ok(())
-            }
-        }
         for advance in [false, true] {
             let mut scene = Scene::new();
             let mut decoder = Decoder::default();
@@ -2579,7 +2707,7 @@ mod tests {
                 let ticking = advance && number == 60;
                 let sample = if ticking {
                     decoder.sample_stats(
-                        &Ticking {
+                        &AdvanceDuringPlacement {
                             scene: &scene,
                             placing: Cell::new(false),
                         },
@@ -2674,7 +2802,10 @@ mod tests {
                         events.push((e.sequence, e.phase));
                         Ok(())
                     },
-                    |_, sequence, observation| {
+                    |item| {
+                        let crate::Publication::Snapshot(_, sequence, observation) = item else {
+                            unreachable!()
+                        };
                         let frame = &observation.frame;
                         rows.push((
                             sequence,

@@ -239,6 +239,14 @@ struct PriorRound {
     before: Position,
 }
 
+/// A local status transition waiting for the last earlier capturing row on stdout.
+#[derive(Clone)]
+struct PendingEvent {
+    through: Position,
+    event: Event,
+    received: Instant,
+}
+
 type Endpoint = (Entry, Option<f64>);
 
 #[derive(Clone)]
@@ -265,6 +273,7 @@ pub struct Board {
     delayed: bool,
     round: Option<(u64, u64)>,
     latest: Option<(Event, Instant)>,
+    pending_events: VecDeque<PendingEvent>,
     last_record: Position,
     archive_only: bool,
     unpublished: bool,
@@ -301,6 +310,7 @@ impl Board {
             delayed: false,
             round: None,
             latest: None,
+            pending_events: VecDeque::new(),
             last_record: (0, 0),
             archive_only: false,
             unpublished: false,
@@ -365,6 +375,8 @@ impl Board {
         {
             return;
         }
+        // This ordered row also proves that no earlier stdout row is left to deliver.
+        self.advance_events((entry.stream_id, entry.sequence - 1));
         if self.round.is_some_and(|current| round < current) {
             // Never roll back the visible board, its clock or its retention timer.
             if let Some(prior) = self.prior.iter().find(|r| r.id == round)
@@ -385,7 +397,7 @@ impl Board {
         } else {
             Phase::Capturing
         };
-        self.follow(
+        self.apply_event(
             Event {
                 stream_id: entry.stream_id,
                 sequence: entry.sequence,
@@ -459,6 +471,7 @@ impl Board {
             .board
             .filter(|board| {
                 phase == Phase::Capturing
+                    && self.pending_events.is_empty()
                     && board.valid()
                     && self.latest_event().is_some_and(|event| {
                         event.phase == Phase::Capturing && event.position() == position
@@ -624,12 +637,67 @@ impl Board {
         results
     }
 
-    /// Applies each wire event immediately. In particular, marker-zero PRELOAD/BEGIN is not
-    /// proof of another local round. A local event and its JSON record may arrive in either order.
+    /// Hide tiles as soon as stderr reports a transition. A local settlement changes the GUI
+    /// statistics only after preceding live observations have been delivered: the collector
+    /// sequences every changed capturing row and skips exact duplicates without taking a number.
     pub fn follow(&mut self, event: Event, now: Instant) {
         if event.sequence == 0 {
             return;
         }
+        let pending = self.pending_events.back();
+        if pending.is_some_and(|p| event.position() <= p.event.position()) {
+            return;
+        }
+        let previous = pending.map(|p| p.event).or_else(|| self.latest_event());
+        if event.round_marker != 0
+            && let Some(previous) = previous
+            && previous.stream_id == event.stream_id
+            && previous.sequence < event.sequence
+        {
+            let through = if previous.phase == Phase::Capturing
+                && previous.round_marker == event.round_marker
+                && event.phase == Phase::Settling
+            {
+                Some((event.stream_id, event.sequence - 1))
+            } else {
+                pending.map(|p| p.through)
+            };
+            if let Some(through) = through.filter(|&through| self.last_record < through) {
+                self.placement = None;
+                self.pending_events.push_back(PendingEvent {
+                    through,
+                    event,
+                    received: now,
+                });
+                return;
+            }
+        }
+        // A nonlocal phase or disconnect fences the display even if stdout is backlogged.
+        self.advance_events(event.position());
+        self.apply_event(event, now);
+    }
+
+    /// Called after publishing a batch, not before the last live row's GUI snapshot.
+    pub fn finish_observations(&mut self) -> bool {
+        self.advance_events(self.last_record)
+    }
+
+    fn advance_events(&mut self, through: Position) -> bool {
+        let mut advanced = false;
+        while self
+            .pending_events
+            .front()
+            .is_some_and(|p| p.through <= through)
+        {
+            let pending = self.pending_events.pop_front().unwrap();
+            self.apply_event(pending.event, pending.received);
+            advanced = true;
+        }
+        advanced
+    }
+
+    /// Marker-zero PRELOAD/BEGIN is not proof of another local round.
+    fn apply_event(&mut self, event: Event, now: Instant) {
         let position = event.position();
         let mut new_round = false;
         if let Some(round) = event.local_round() {

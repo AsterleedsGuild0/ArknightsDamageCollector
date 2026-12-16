@@ -1349,7 +1349,7 @@ async function copyBattleSummary() {
                   t(s.axis === 'right' ? 'live.rightAxis' : 'live.leftAxis')
                 }}</span>
                 <span class="text-medium-emphasis"
-                  >{{ t('live.peak') }} {{ formatRate(s.peak) }}</span
+                  >{{ t('live.sampledPeak') }} {{ formatRate(s.peak) }}</span
                 >
               </span>
             </template>
@@ -1894,7 +1894,7 @@ async function copyBattleSummary() {
                   <div v-if="expandedSparklines" class="inspector-block inspector-block--spark">
                     <div class="d-flex align-center justify-space-between ga-2 text-caption mb-1">
                       <span class="text-medium-emphasis"
-                        >{{ trendLabel }} · {{ t('live.peak') }}</span
+                        >{{ trendLabel }} · {{ t('live.sampledPeak') }}</span
                       >
                       <span class="d-flex align-center ga-2 tabular">
                         <span v-if="expandedSparklines.dps" class="spark-peak spark-peak--damage">
