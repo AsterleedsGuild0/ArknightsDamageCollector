@@ -5,6 +5,7 @@ use garrison::{Engagement, Local, View};
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, ErrorKind};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::record::{Board, Frame, OperatorDamage, UnitTile};
@@ -149,11 +150,11 @@ struct CameraScope {
 }
 
 /// A nonempty placement verified by statistics. Contains no pose and owns no memory handle.
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CameraTarget {
     scope: CameraScope,
-    first_frame: u32,
-    first_time: i64,
+    // Statistics and camera checks can finish out of order. Keep both clocks monotonic
+    // without replacing the target or invalidating the pose on each forward tick.
+    floor: Mutex<(u32, i64)>,
 }
 
 impl CameraTarget {
@@ -177,12 +178,13 @@ impl CameraTarget {
         let battle = reader
             .battle(root)?
             .ok_or_else(|| invalid("camera battle unavailable"))?;
+        let (frame, time) = *self.floor.lock().unwrap();
         require(
             battle.identity == scope.identity
                 && battle.statics == scope.statics
                 && battle.side == scope.side
-                && battle.frame() >= self.first_frame
-                && battle.time() >= self.first_time,
+                && battle.frame() >= frame
+                && battle.time() >= time,
             "camera battle changed",
         )?;
         let controller = battle.identity.controller;
@@ -208,7 +210,13 @@ impl CameraTarget {
         check_deployments()?;
         check_view()?;
         // A forward tick is normal, including during this read. A rewind is not.
-        reader.same_tick(&battle)?;
+        let (frame, time) = reader.checked_clock(&battle)?;
+        let mut floor = self.floor.lock().unwrap();
+        require(
+            frame >= floor.0 && time >= floor.1,
+            "camera clock regressed",
+        )?;
+        *floor = (frame, time);
         Ok(pose)
     }
 }
@@ -247,12 +255,12 @@ pub(crate) struct Decoder {
     tracking: Option<Tracking>,
     round: u64,
     interrupted: bool,
-    camera_target: Option<CameraTarget>,
+    camera_target: Option<Arc<CameraTarget>>,
 }
 
 impl Decoder {
-    pub(crate) fn camera_target(&self) -> Option<CameraTarget> {
-        self.camera_target
+    pub(crate) fn camera_target(&self) -> Option<Arc<CameraTarget>> {
+        self.camera_target.clone()
     }
 
     /// Standalone archival path: take the optional pose inside the frame's strict recheck.
@@ -489,7 +497,7 @@ impl Decoder {
                          map,
                          deployments,
                      }| {
-                        if !board.units.is_empty() {
+                        if !inline_camera && !board.units.is_empty() {
                             let scope = CameraScope {
                                 root: battle.root,
                                 identity: battle.identity,
@@ -510,15 +518,18 @@ impl Decoder {
                                         .map(|u| (u.key.as_str(), u.col, u.row, u.height)),
                                 ),
                             };
-                            self.camera_target = Some(
-                                previous_target
-                                    .filter(|target| target.scope == scope)
-                                    .unwrap_or(CameraTarget {
-                                        scope,
-                                        first_frame: frame,
-                                        first_time: time,
-                                    }),
-                            );
+                            self.camera_target = Some(match previous_target {
+                                Some(target) if target.scope == scope => {
+                                    let mut floor = target.floor.lock().unwrap();
+                                    *floor = (frame.max(floor.0), time.max(floor.1));
+                                    drop(floor);
+                                    target
+                                }
+                                _ => Arc::new(CameraTarget {
+                                    scope,
+                                    floor: Mutex::new((frame, time)),
+                                }),
+                            });
                         }
                         board
                     },
@@ -703,6 +714,10 @@ impl<M: Memory> Reader<'_, M> {
     /// Only a forward clock change can return `Ok(false)`; a rewind or a different
     /// controller, state or side is a discontinuity even during optional placement.
     fn same_tick(&self, battle: &Battle) -> io::Result<bool> {
+        Ok(self.checked_clock(battle)? == (battle.frame(), battle.time()))
+    }
+
+    fn checked_clock(&self, battle: &Battle) -> io::Result<(u32, i64)> {
         let Identity {
             controller,
             native,
@@ -725,16 +740,13 @@ impl<M: Memory> Reader<'_, M> {
             "battle changed while reading",
         )?;
         let tick = self.bytes::<12>(battle.statics, CLOCK)?;
-        if tick == battle.tick {
-            return Ok(true);
-        }
+        let frame = word32(&tick);
         let time = word64(&tick[4..]) as i64;
         require(
-            word32(&tick) >= battle.frame()
-                && (battle.time()..MAX_SECONDS * SECOND).contains(&time),
+            frame >= battle.frame() && (battle.time()..MAX_SECONDS * SECOND).contains(&time),
             "invalid battle clock progression",
         )?;
-        Ok(false)
+        Ok((frame, time))
     }
 
     /// The tiles this player's deployed operators stand on. Units of the other player, traps,
@@ -2219,7 +2231,7 @@ mod tests {
         assert_eq!(sample.operators.len(), 1);
     }
 
-    fn stats_target(decoder: &mut Decoder, scene: &impl Memory) -> CameraTarget {
+    fn stats_target(decoder: &mut Decoder, scene: &impl Memory) -> Arc<CameraTarget> {
         assert!(matches!(
             decoder.sample_stats(scene, IMAGE),
             Ok(Snapshot::Live(_))
@@ -2253,7 +2265,7 @@ mod tests {
         scene.u32(VIEW + CAMERA_POSE + 28, 55.0f32.to_bits());
         let pose = target.read(&scene, IMAGE).unwrap().unwrap();
         assert_eq!((pose.position[0], pose.vertical_fov), (12.5, 55.0));
-        assert!(stats_target(&mut decoder, &scene) == target);
+        assert!(Arc::ptr_eq(&stats_target(&mut decoder, &scene), &target));
 
         // Same engagement, but a genuinely different placement gets its own key and floor.
         scene.u64(LOCAL + ROOT_TILE, 0x66_100);
@@ -2267,6 +2279,33 @@ mod tests {
         assert_eq!(moved.round_marker(), target.round_marker());
         scene.clock(89, 4 * SECOND);
         assert!(moved.read(&scene, IMAGE).is_err());
+    }
+
+    #[test]
+    fn unchanged_formation_rejects_rewinds_since_either_readers_latest_tick() {
+        let mut scene = Scene::new();
+        scene.camera(VIEW);
+        let mut decoder = Decoder::default();
+        let target = stats_target(&mut decoder, &scene);
+        scene.clock(90, 4 * SECOND);
+        assert!(Arc::ptr_eq(&stats_target(&mut decoder, &scene), &target));
+        for (frame, time) in [(89, 4 * SECOND), (90, 4 * SECOND - 1)] {
+            scene.clock(frame, time);
+            assert!(target.read(&scene, IMAGE).is_err());
+        }
+
+        // Even with statistics blocked, a successful probe advances the floor.
+        scene.clock(100, 5 * SECOND);
+        assert!(target.read(&scene, IMAGE).unwrap().is_some());
+        // An already in-flight statistics tick must not lower it.
+        scene.clock(95, 4 * SECOND);
+        assert!(Arc::ptr_eq(&stats_target(&mut decoder, &scene), &target));
+        for (frame, time) in [(99, 5 * SECOND), (100, 5 * SECOND - 1)] {
+            scene.clock(frame, time);
+            assert!(target.read(&scene, IMAGE).is_err());
+        }
+        scene.clock(101, 5 * SECOND);
+        assert!(target.read(&scene, IMAGE).unwrap().is_some());
     }
 
     #[test]
@@ -2347,13 +2386,13 @@ mod tests {
         let target = stats_target(&mut decoder, &scene);
         scene.clock(100, 5 * SECOND);
         for (at, value, valid) in [
-            (CLOCK_AT, 101, true),
             (CLOCK_AT, 99, false), // newer than the statistics anchor, but a rewind during the read
             (AREA - 4, 2, false),
             (CARD + 0x30, 2, false),
             (MACHINE + 0x5c, 9, false),
             (CTRL + MAP_DATA, 0, false),
             (GRID + ARRAY_DATA, (1 << 16) | 4, false),
+            (CLOCK_AT, 101, true),
         ] {
             let race = AfterPose {
                 scene: &scene,
@@ -2368,6 +2407,8 @@ mod tests {
                 assert!(result.is_err(), "{at:x}");
             }
         }
+        assert!(target.read(&scene, IMAGE).is_err()); // final check already saw frame 101
+        scene.clock(101, 5 * SECOND);
         scene.u32(CARD + 0x30, 2);
         let restored = AfterPose {
             scene: &scene,
@@ -2385,7 +2426,7 @@ mod tests {
             seen: Cell::new(false),
         };
         // A statistics tick must not touch the camera at all, even if a read could switch view.
-        assert!(stats_target(&mut decoder, &race) == target);
+        assert!(Arc::ptr_eq(&stats_target(&mut decoder, &race), &target));
         assert!(!race.seen.get());
         assert!(target.read(&race, IMAGE).is_err());
     }
@@ -2438,7 +2479,7 @@ mod tests {
         let mut scene = Scene::new();
         let mut decoder = Decoder::default();
         let without = live(&mut decoder, &scene);
-        let target = decoder.camera_target().unwrap();
+        let target = stats_target(&mut decoder, &scene);
         assert_eq!(target.read(&scene, IMAGE).unwrap(), None);
         scene.camera(VIEW);
         let mut still = live(&mut decoder, &scene);
@@ -2500,7 +2541,7 @@ mod tests {
         let frame = live(&mut decoder, &moving);
         assert_eq!((frame.board, frame.operators.len()), (None, 1));
         assert!(!live(&mut decoder, &scene).estimated);
-        let target = decoder.camera_target().unwrap();
+        let target = stats_target(&mut decoder, &scene);
         scene.camera(VIEW);
         // Two cells naming the operator's tile leave its place unknown even before statistics poll.
         scene.put(GRID + ARRAY_DATA, &4u16.to_le_bytes());
@@ -2536,16 +2577,19 @@ mod tests {
                 scene.clock(number, i64::from(number) * SECOND / 24);
                 scene.u32(VALUES + 4, damage.to_bits());
                 let ticking = advance && number == 60;
-                let frame = if ticking {
-                    live(
-                        &mut decoder,
+                let sample = if ticking {
+                    decoder.sample_stats(
                         &Ticking {
                             scene: &scene,
                             placing: Cell::new(false),
                         },
+                        IMAGE,
                     )
                 } else {
-                    live(&mut decoder, &scene)
+                    decoder.sample_stats(&scene, IMAGE)
+                };
+                let Snapshot::Live(frame) = sample.unwrap() else {
+                    panic!("expected live statistics");
                 };
                 assert_eq!(frame.frame, number);
                 assert_eq!(frame.board.is_none(), ticking);
@@ -2598,8 +2642,8 @@ mod tests {
             }
             switch.scene.u32(VALUES + 4, 100f32.to_bits());
             let first = match placement {
-                Placement::Stable => decoder.sample(&switch, IMAGE),
-                Placement::Moved => decoder.sample(
+                Placement::Stable => decoder.sample_stats(&switch, IMAGE),
+                Placement::Moved => decoder.sample_stats(
                     &Moving {
                         scene: &switch,
                         reads: Cell::new(0),
@@ -2608,7 +2652,7 @@ mod tests {
                 ),
                 Placement::Unnamed => {
                     switch.scene.u64(CTRL + LEVEL_ID, 0);
-                    let first = decoder.sample(&switch, IMAGE);
+                    let first = decoder.sample_stats(&switch, IMAGE);
                     switch.scene.u64(CTRL + LEVEL_ID, 0x68_000);
                     first
                 }
@@ -2616,7 +2660,8 @@ mod tests {
             assert!(decoder.camera_target().is_none());
             switch.scene.clock(264, 11 * SECOND);
             switch.scene.u32(VALUES + 4, 300f32.to_bits());
-            let resumed = decoder.sample(&switch.scene, IMAGE);
+            let resumed = decoder.sample_stats(&switch.scene, IMAGE);
+            assert!(decoder.camera_target().is_some());
             let messages = crate::worker::classify(first)
                 .unwrap()
                 .chain(crate::worker::classify(resumed).unwrap());

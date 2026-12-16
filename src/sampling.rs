@@ -78,7 +78,7 @@ impl Clock {
 }
 
 struct Watch<T> {
-    target: Option<T>,
+    target: Option<Arc<T>>,
     revision: u64,
     closed: bool,
 }
@@ -89,10 +89,10 @@ struct CameraReader<T> {
     thread: Option<JoinHandle<()>>,
 }
 
-impl<T: Copy + Eq + Send + 'static> CameraReader<T> {
+impl<T: Send + Sync + 'static> CameraReader<T> {
     fn start(
         link: Link,
-        read: impl Fn(T) -> io::Result<(CameraKey, Option<CameraPose>)> + Send + 'static,
+        read: impl Fn(&T) -> io::Result<(CameraKey, Option<CameraPose>)> + Send + 'static,
     ) -> io::Result<Self> {
         let state = Arc::new(Mutex::new(Watch {
             target: None,
@@ -113,7 +113,7 @@ impl<T: Copy + Eq + Send + 'static> CameraReader<T> {
                         if state.closed {
                             return;
                         }
-                        (state.target, state.revision)
+                        (state.target.clone(), state.revision)
                     };
                     let Some(target) = target else {
                         thread::park();
@@ -126,7 +126,7 @@ impl<T: Copy + Eq + Send + 'static> CameraReader<T> {
                     if !clock.due(output.hz()) {
                         continue;
                     }
-                    let pose = read(target);
+                    let pose = read(&target);
                     // A switch away and back to an identical board also retires an in-flight read.
                     let state = watch.lock().unwrap();
                     if !state.closed && state.revision == revision {
@@ -146,9 +146,9 @@ impl<T: Copy + Eq + Send + 'static> CameraReader<T> {
         })
     }
 
-    fn follow(&self, target: Option<T>) {
+    fn follow(&self, target: Option<Arc<T>>) {
         let mut state = self.state.lock().unwrap();
-        if state.target != target {
+        if state.target.as_ref().map(Arc::as_ptr) != target.as_ref().map(Arc::as_ptr) {
             state.target = target;
             state.revision += 1;
             self.link.invalidate();
@@ -180,7 +180,7 @@ impl Sampler {
             let reader = Arc::clone(&game);
             Some(CameraReader::start(
                 Link::open(config.token)?,
-                move |target: crate::battle::CameraTarget| {
+                move |target: &crate::battle::CameraTarget| {
                     if !matches!(windows::discover()?, Target::Game(current) if current == pid) {
                         return Err(io::ErrorKind::NotConnected.into());
                     }
@@ -334,9 +334,9 @@ mod tests {
             // Hold the next read until the test has inspected the completed publication.
             report.send(()).unwrap();
             gate.recv_timeout(TIMEOUT).map_err(io::Error::other)?;
-            Ok((key, Some(pose(12.))))
+            Ok((*key, Some(pose(12.))))
         })?;
-        camera.follow(Some(key()));
+        camera.follow(Some(Arc::new(key())));
         seen.recv_timeout(TIMEOUT).unwrap();
         resume.send(()).unwrap();
         seen.recv_timeout(TIMEOUT).unwrap();
@@ -371,12 +371,13 @@ mod tests {
         let camera = CameraReader::start(Link::open(token)?, move |key| {
             started.send(()).unwrap();
             let x = gate.recv_timeout(TIMEOUT).map_err(io::Error::other)?;
-            Ok((key, Some(pose(x))))
+            Ok((*key, Some(pose(x))))
         })?;
-        camera.follow(Some(key()));
+        let target = Arc::new(key());
+        camera.follow(Some(Arc::clone(&target)));
         probes.recv_timeout(TIMEOUT).unwrap();
         camera.follow(None);
-        camera.follow(Some(key()));
+        camera.follow(Some(target));
         resume.send(1.).unwrap();
         probes.recv_timeout(TIMEOUT).unwrap();
         assert_eq!(view.latest(key()), None);
