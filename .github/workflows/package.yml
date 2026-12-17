@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, ubuntu-24.04]
+        os: [windows-2025, ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -34,7 +34,7 @@ jobs:
           test -z "$(git status --porcelain)"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ${{ matrix.os }}-${{ hashFiles('gui/bun.lock', 'scripts/dist-linux.sh') }}
+          key: ${{ matrix.os }}-${{ hashFiles('gui/bun.lock', 'scripts/dist-linux.sh', 'scripts/dist-macos.sh') }}
           cache-directories: |
             gui/node_modules
             ~/.cache/adc-toolchain
@@ -70,6 +70,29 @@ jobs:
           tar -czf "$package.tar.gz" "$package"
           sha256sum "$package.tar.gz"
 
+      - name: Build and verify macOS arm64 DMG
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          args=(--output-dir dist)
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            app_version=$(/usr/bin/python3 -B macos/app_version.py --tag "$GITHUB_REF_NAME")
+            if [[ -n $app_version ]]; then
+              args+=(--app-version "$app_version")
+            fi
+          fi
+          bash scripts/dist-macos.sh "${args[@]}"
+      - name: Run macOS unit and packaging tests
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          python3 -B -m unittest discover -s macos -p 'test_*.py'
+          bash macos/bridge-tests/run.sh
+          bash macos/overlay-tests/run.sh
+          bash macos/ui-tests/run.sh
+          cargo test --locked -p arknights-damage-gui
+          (cd gui && bun test tests/live.test.js tests/licenses.test.js)
+
       - name: Upload verified package
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -77,6 +100,7 @@ jobs:
           path: |
             dist/ArknightsDamageCollector-*-windows-x64.zip
             dist/ArknightsDamageCollector-*-linux-x64-proton.tar.gz
+            dist/ArknightsDamageCollector-*-macos-arm64.dmg
           archive: false
           if-no-files-found: error
 
@@ -98,9 +122,136 @@ jobs:
             echo 'kind=prerelease' >> "$GITHUB_OUTPUT"
           fi
 
-  release:
+  sign-macos:
     needs: [package, version]
     if: needs.version.outputs.kind != ''
+    runs-on: macos-15
+    environment: macos-release
+    permissions:
+      contents: read
+    outputs:
+      signed: ${{ steps.check.outputs.configured }}
+      dmg_sha256: ${{ steps.sign.outputs.dmg_sha256 }}
+    steps:
+      - id: check
+        name: Check Apple Developer ID signing secrets
+        shell: bash
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+        run: |
+          present=0
+          for var in \
+            APPLE_CERTIFICATE_P12_BASE64 \
+            APPLE_CERTIFICATE_PASSWORD \
+            APPLE_SIGNING_IDENTITY \
+            APPLE_API_KEY_ID \
+            APPLE_API_ISSUER_ID \
+            APPLE_API_KEY_P8_BASE64; do
+            val="${!var:-}"
+            if [[ -n ${val//[[:space:]]/} ]]; then
+              present=$((present + 1))
+            fi
+          done
+          if [[ $present -eq 6 ]]; then
+            echo 'configured=true' >> "$GITHUB_OUTPUT"
+          elif [[ $present -eq 0 ]]; then
+            echo '::notice::Apple signing secrets are not configured in macos-release; publishing ad-hoc signed macOS arm64 preview DMG.'
+            echo 'configured=false' >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Incomplete Apple signing secrets in macos-release ($present of 6 configured)."
+            exit 1
+          fi
+      - name: Checkout signing scripts
+        if: steps.check.outputs.configured == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/sign-macos-dmg.sh
+            scripts/verify-macos-dmg.sh
+            macos/entitlements/collector.plist
+          sparse-checkout-cone-mode: false
+      - name: Download verified macOS DMG
+        if: steps.check.outputs.configured == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ArknightsDamageCollector-*-macos-arm64.dmg
+          merge-multiple: true
+          skip-decompress: true
+          path: unsigned
+      - id: sign
+        name: Sign, notarize, and statically verify macOS DMG
+        if: steps.check.outputs.configured == 'true'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+        run: |
+          dmg="ArknightsDamageCollector-${GITHUB_SHA:0:12}-macos-arm64.dmg"
+          bash scripts/sign-macos-dmg.sh "unsigned/$dmg" "signed/$dmg"
+          dmg_sha256=$(/usr/bin/shasum -a 256 "signed/$dmg" | awk '{print $1}')
+          echo "dmg_sha256=$dmg_sha256" >> "$GITHUB_OUTPUT"
+      - name: Upload notarized macOS DMG
+        if: steps.check.outputs.configured == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-signed
+          path: signed/ArknightsDamageCollector-*-macos-arm64.dmg
+          if-no-files-found: error
+
+  verify-macos-release:
+    needs: [sign-macos]
+    if: needs.sign-macos.outputs.signed == 'true'
+    runs-on: macos-15
+    permissions:
+      contents: read
+    outputs:
+      verified_sha256: ${{ steps.verify.outputs.dmg_sha256 }}
+    steps:
+      - name: Checkout DMG verifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/verify-macos-dmg.sh
+          sparse-checkout-cone-mode: false
+      - name: Download notarized macOS DMG
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-signed
+          path: signed
+      - id: verify
+        name: Verify notarized macOS DMG without signing credentials
+        shell: bash
+        env:
+          EXPECTED_SHA256: ${{ needs.sign-macos.outputs.dmg_sha256 }}
+        run: |
+          dmg="ArknightsDamageCollector-${GITHUB_SHA:0:12}-macos-arm64.dmg"
+          actual_sha256=$(/usr/bin/shasum -a 256 "signed/$dmg" | awk '{print $1}')
+          if [[ -z $EXPECTED_SHA256 || $actual_sha256 != "$EXPECTED_SHA256" ]]; then
+            echo "::error::Signed DMG SHA-256 mismatch (expected ${EXPECTED_SHA256:-<empty>}, got $actual_sha256)."
+            exit 1
+          fi
+          bash scripts/verify-macos-dmg.sh --expect-notarized "signed/$dmg"
+          echo "dmg_sha256=$actual_sha256" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: [package, version, sign-macos, verify-macos-release]
+    if: >-
+      !cancelled() &&
+      needs.version.result == 'success' &&
+      needs.version.outputs.kind != '' &&
+      needs.package.result == 'success' &&
+      needs.sign-macos.result == 'success' &&
+      (needs.sign-macos.outputs.signed != 'true' || needs.verify-macos-release.result == 'success')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -115,10 +266,18 @@ jobs:
           pattern: ArknightsDamageCollector-*
           merge-multiple: true
           skip-decompress: true
-      - name: Publish both packages
+      - name: Download notarized macOS DMG
+        if: needs.sign-macos.outputs.signed == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-signed
+          path: signed-macos
+      - name: Publish all packages
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           KIND: ${{ needs.version.outputs.kind }}
+          MACOS_SIGNED: ${{ needs.sign-macos.outputs.signed }}
+          MACOS_EXPECTED_SHA256: ${{ needs.verify-macos-release.outputs.verified_sha256 }}
         run: bash scripts/publish-release.sh

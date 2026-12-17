@@ -10,8 +10,14 @@ do {
     }
     guard let directory = option("--resources") else { throw DPSFailure.message("Missing --resources") }
     let resources = URL(fileURLWithPath: directory, isDirectory: true)
+    let collector = option("--collector").map { URL(fileURLWithPath: $0) }
+    if arguments.contains("--check-package") {
+        _ = try ExistingRuntime.validatePackage(resources: resources, collector: collector)
+        _ = try OverlayConfiguration(data: Data(contentsOf: resources.appendingPathComponent("overlay-defaults.json")))
+        print("Package runtime verified without changes."); exit(0)
+    }
     if arguments.contains("--check-existing") {
-        _ = try ExistingRuntime.validate(resources: resources)
+        _ = try ExistingRuntime.validate(resources: resources, collector: collector)
         print("Existing runtime verified without changes."); exit(0)
     }
     if let path = option("--output-dir") { try checked(path.hasPrefix("/"), "Capture directory must be absolute") }
@@ -27,7 +33,7 @@ do {
     let overlay = try NativeOverlay(resources: resources, language: names.language, locateGame: {
         OverlayGameWindow.find(runtime: observedSession?.runtime)
     }, onLayout: writer.layout)
-    let session = LiveSession(resources: resources, captureDirectory: captures, names: names) { value in
+    let session = LiveSession(resources: resources, collector: collector, captureDirectory: captures, names: names) { value in
         writer.send(value); overlay.accept(value)
     }
     observedSession = session

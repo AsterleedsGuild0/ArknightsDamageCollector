@@ -45,7 +45,7 @@ def restore(previous, stamp, key, output):
 
 def build(output, arguments):
     staging = output.parents[1]
-    previous = staging.parent / 'MacOSRuntime/NativeBridge'
+    previous = staging.parent / output.parent.name / output.name
     stamp = staging.parent / 'bridge.sha256'
     key = build_key(arguments, toolchain())
     if restore(previous, stamp, key, output):
@@ -53,9 +53,11 @@ def build(output, arguments):
         return
 
     print('[package] Swift bridge cache miss; compiling', flush=True)
+    output.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(['/usr/bin/xcrun', 'swiftc', *arguments, '-o', output], check=True)
     start = time.monotonic()
-    subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', '--timestamp=none', output], check=True)
+    subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', '--timestamp=none', str(output)], check=True)
+    output.chmod(0o755)
     print(f'[package] Bridge signing: {time.monotonic() - start:.3f} s')
     # The caller publishes this stamp only after verifying the complete runtime.
     (staging / stamp.name).write_text(f'{key} {digest(output)}\n')

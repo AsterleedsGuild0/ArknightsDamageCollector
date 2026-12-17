@@ -4,6 +4,10 @@
   },
   "bundle": {
     "targets": ["app"],
+    "externalBin": [
+      "../../macos/build/tauri/MacOS/NativeBridge",
+      "../../macos/build/tauri/MacOS/DamageCollector"
+    ],
     "resources": {
       "../../macos/build/tauri/MacOSRuntime/": "MacOSRuntime/"
     },

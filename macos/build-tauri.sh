@@ -14,7 +14,7 @@ for tool in cargo bun; do
     fi
 done
 if [[ "$(uname -m)" != "arm64" || "$(uname -s)" != "Darwin" ]]; then
-    echo "The existing macOS runtime requires an Apple Silicon Mac." >&2
+    echo "The macOS build requires an Apple Silicon Mac." >&2
     exit 1
 fi
 /usr/bin/xcrun --find swiftc >/dev/null
@@ -38,20 +38,31 @@ TIMEFORMAT='[package] Frontend lint: %3R s'
 time bun run lint --cache --cache-strategy content --cache-location "$CHECK_CACHE/eslint"
 # Tauri runs the production preparation hook before Cargo. Cargo reports its own elapsed time.
 TIMEFORMAT='[package] Tauri build (includes preparation and Cargo): %3R s'
-time bun --bun run tauri build --ci --no-bundle -- --locked
+time bun --bun run tauri build --ci --no-bundle --no-sign -- --locked
 TIMEFORMAT='[package] Tauri app bundle: %3R s'
-time bun --bun run tauri bundle --ci --bundles app
-# Sign the new GUI bundle only; do not use --deep or re-sign the nested reader.
+time bun --bun run tauri bundle --ci --bundles app --no-sign
 APP="$cargo_output/release/bundle/macos/Arknights Damage Collector.app"
+# Verify Tauri externalBin placed both Mach-O helpers in Contents/MacOS and clean any stale files in Resources.
+test -f "$APP/Contents/MacOS/NativeBridge"
+test -f "$APP/Contents/MacOS/DamageCollector"
+/bin/rm -rf "$APP/Contents/Resources/MacOSRuntime/Payload" \
+  "$APP/Contents/Resources/MacOSRuntime/NativeBridge" \
+  "$APP/Contents/Resources/MacOSRuntime/DamageCollector"
+/bin/chmod 0755 "$APP/Contents/MacOS/NativeBridge" "$APP/Contents/MacOS/DamageCollector"
+/usr/bin/xattr -cr "$APP"
+# Sign the outer GUI bundle last; do not use --deep or re-sign nested helpers.
 TIMEFORMAT='[package] App signing: %3R s'
 time /usr/bin/codesign --force --sign - --timestamp=none "$APP"
 TIMEFORMAT='[package] Strict app signature verification: %3R s'
 time /usr/bin/codesign --verify --strict "$APP"
-# Check the final package, including the collector fingerprint, after bundling.
 RUNTIME="$APP/Contents/Resources/MacOSRuntime"
 TIMEFORMAT='[package] Bundled runtime verification: %3R s'
 time {
-    /usr/bin/codesign --verify --strict "$RUNTIME/NativeBridge"
-    "$RUNTIME/NativeBridge" --resources "$RUNTIME" --check-existing
+    /usr/bin/codesign --verify --strict "$APP/Contents/MacOS/DamageCollector"
+    /usr/bin/codesign --verify --strict "$APP/Contents/MacOS/NativeBridge"
+    "$APP/Contents/MacOS/NativeBridge" --resources "$RUNTIME" --collector "$APP/Contents/MacOS/DamageCollector" --check-package
+    if [[ -n "${DPS_EXISTING_RESOURCES:-}" || "${ADC_CHECK_EXISTING:-0}" == "1" ]]; then
+        "$APP/Contents/MacOS/NativeBridge" --resources "$RUNTIME" --collector "$APP/Contents/MacOS/DamageCollector" --check-existing
+    fi
 }
 echo "Built: $APP"
