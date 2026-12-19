@@ -214,8 +214,10 @@ impl Overlay {
             }
             thread::sleep(Duration::from_millis(25));
         };
-        let released = self.readers.drain();
-        if forced || !released {
+        if !self.readers.drain() {
+            return Err(Error::StopTimedOut);
+        }
+        if forced {
             self.feed.stop(self.generation, None);
             return Err(Error::StopTimedOut);
         }

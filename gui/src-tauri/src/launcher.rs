@@ -182,7 +182,9 @@ impl Overlay {
         self.child.wait().map_err(Error::stop)?;
         // The final layout and stderr diagnostic may still be in the pipes after exit. An
         // inherited descriptor left open by a descendant must not hold up Stop indefinitely.
-        self.readers.drain();
+        if !self.readers.drain() {
+            return Err(Error::StopTimedOut);
+        }
         status.ok_or_else(|| {
             self.feed.fail(self.generation, "stopForced", None);
             Error::StopForced
@@ -221,7 +223,7 @@ fn command(
             settings.output_dir().map(Into::into),
             operators.map(Into::into),
         ))
-        .arg("--live");
+        .args(["--live", "--initial-update"]);
     Ok(command)
 }
 
@@ -430,7 +432,7 @@ fn command(
     command
         .arg(proton::windows_path(overlay))
         .args(settings.overlay_args(output, operators))
-        .arg("--live")
+        .args(["--live", "--initial-update"])
         .env(proton::STARTER_VAR, std::process::id().to_string());
     Ok(command)
 }

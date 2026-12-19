@@ -274,6 +274,9 @@ pub struct Board {
     round: Option<(u64, u64)>,
     latest: Option<(Event, Instant)>,
     pending_events: VecDeque<PendingEvent>,
+    // Last row guaranteed by a transition out of Capturing, even if nonlocal
+    // phases intervene before the next marker.
+    captured_through: Position,
     last_record: Position,
     archive_only: bool,
     unpublished: bool,
@@ -311,6 +314,7 @@ impl Board {
             round: None,
             latest: None,
             pending_events: VecDeque::new(),
+            captured_through: (0, 0),
             last_record: (0, 0),
             archive_only: false,
             unpublished: false,
@@ -637,9 +641,8 @@ impl Board {
         results
     }
 
-    /// Hide tiles as soon as stderr reports a transition. A local settlement changes the GUI
-    /// statistics only after preceding live observations have been delivered: the collector
-    /// sequences every changed capturing row and skips exact duplicates without taking a number.
+    /// Only stdout can retire the rate window for an unread capturing row. During
+    /// capture each sequence has a row; other phases can consume numbers without one.
     pub fn follow(&mut self, event: Event, now: Instant) {
         if event.sequence == 0 {
             return;
@@ -648,37 +651,38 @@ impl Board {
         if pending.is_some_and(|p| event.position() <= p.event.position()) {
             return;
         }
-        let previous = pending.map(|p| p.event).or_else(|| self.latest_event());
-        if event.round_marker != 0
+        let previous = self
+            .latest_event()
+            .into_iter()
+            .chain(pending.map(|p| p.event))
+            .max_by_key(|e| e.position());
+        if event.sequence != u64::MAX
             && let Some(previous) = previous
             && previous.stream_id == event.stream_id
             && previous.sequence < event.sequence
+            && previous.phase == Phase::Capturing
         {
-            let through = if previous.phase == Phase::Capturing
-                && previous.round_marker == event.round_marker
-                && event.phase == Phase::Settling
-            {
-                Some((event.stream_id, event.sequence - 1))
-            } else {
-                pending.map(|p| p.through)
-            };
-            if let Some(through) = through.filter(|&through| self.last_record < through) {
-                self.placement = None;
-                self.pending_events.push_back(PendingEvent {
-                    through,
-                    event,
-                    received: now,
-                });
-                return;
-            }
+            self.captured_through = (event.stream_id, event.sequence - 1);
         }
-        // A marker-zero phase fences the display immediately, but proves nothing about
-        // stdout progress. Keep the settlement barrier for the next local marker.
-        // A disconnect or a different stream still closes the old event queue.
-        if event.round_marker != 0
-            || event.sequence == u64::MAX
-            || pending.is_some_and(|p| p.event.stream_id != event.stream_id)
+        if let Some(round) = event.local_round()
+            && self.captured_through.0 == event.stream_id
+            && self.last_record < self.captured_through
+            && (pending.is_some() || self.round != Some(round) || event.phase == Phase::Settling)
         {
+            self.placement = None;
+            if pending.is_none() && self.round != Some(round) {
+                // A direct rollover has no settlement to fence the old rates.
+                self.fresh_from = self.fresh_from.max(event.position());
+            }
+            self.pending_events.push_back(PendingEvent {
+                through: self.captured_through,
+                event,
+                received: now,
+            });
+            return;
+        }
+        // Neither a nonlocal phase nor stderr EOF proves stdout has drained.
+        if pending.is_some_and(|p| p.event.stream_id != event.stream_id) {
             self.advance_events(event.position());
         }
         self.apply_event(event, now);
@@ -1069,10 +1073,9 @@ impl LiveOutput {
         operator_name: impl Fn(&str) -> String,
         mut publish: impl FnMut(String),
     ) {
-        // A marker-zero status can fence the display before stdout delivers the last
-        // capturing rows. Only a new observation, never a status replay, can add a peak.
+        // The display may already be waiting for resumed damage. Sequence order,
+        // not the latest phase name, identifies a new pre-interruption measurement.
         let backfill = paused.is_none()
-            && phase == "waitingBattle"
             && board.unpublished
             && !board.ended
             && !board.delayed

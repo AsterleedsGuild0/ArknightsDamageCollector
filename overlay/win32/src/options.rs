@@ -28,7 +28,8 @@ pub const USAGE: &str = "Usage: arknights-damage-overlay [--collector <exe>] [--
     language if it is Simplified Chinese, else English).\n\
     --operators: operator names, a copy of MAA's battle_data.json. Without it, or if it cannot\n\
     be read, operators.json next to this program; without that, operators show their codenames.\n\
-    --live: emit `live <json>` snapshots on stdout for the GUI; closing stdin stops the overlay.\n\n\
+    --live: emit `live <json>` snapshots on stdout for the GUI; closing stdin stops the overlay.\n\
+    --initial-update: read the GUI's first `update` from stdin before starting the collector.\n\n\
     Standard input takes commands, one per line: `lang <en|zh-CN>` switches the language,\n\
     `config <json>` replaces the configuration, `pause` / `resume` freeze or resume the display,\n\
     `show-game` brings the game window forward, and `edit on` or `edit off` switches edit mode,\n\
@@ -41,7 +42,7 @@ pub struct Options {
     pub collector: Option<PathBuf>,
     pub output: Option<PathBuf>,
     pub allow_uac: bool,
-    /// `None` uses the defaults until the GUI sends a configuration.
+    /// Standalone configuration file.
     pub config: Option<PathBuf>,
     /// `None` follows the Windows display language.
     pub lang: Option<Lang>,
@@ -49,6 +50,7 @@ pub struct Options {
     pub operators: Option<PathBuf>,
     /// Emit `live <json>` presentation snapshots on stdout for the GUI.
     pub live: bool,
+    pub initial_update: bool,
 }
 
 /// Returns `Ok(None)` for `--help`.
@@ -61,6 +63,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
         lang: None,
         operators: None,
         live: false,
+        initial_update: false,
     };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -73,6 +76,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
             Some("--help" | "-h") => return Ok(None),
             Some("--allow-uac") => options.allow_uac = true,
             Some("--live") => options.live = true,
+            Some("--initial-update") => options.initial_update = true,
             Some("--collector") => options.collector = Some(value()?.into()),
             Some("--output-dir") => options.output = Some(value()?.into()),
             Some("--config") => options.config = Some(value()?.into()),
@@ -89,6 +93,20 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
         }
     }
     Ok(Some(options))
+}
+
+/// Read exactly one command. Leave any following commands buffered for the UI reader.
+pub fn initial_update(
+    mut input: impl std::io::BufRead,
+    base: &Config,
+) -> Result<(Config, u64), String> {
+    let mut line = String::new();
+    input.read_line(&mut line).map_err(|e| e.to_string())?;
+    let Some(Command::Update(update)) = command(&line).transpose()? else {
+        return Err("expected initial update".into());
+    };
+    let revision = update.revision;
+    Ok((update.apply(base, None), revision))
 }
 
 /// A command on standard input; the GUI sends them while the overlay runs.
@@ -154,6 +172,19 @@ mod tests {
         assert_eq!(command("show-game"), Some(Ok(Command::ShowGame)));
         let parsed = parse([OsString::from("--live")]).unwrap().unwrap();
         assert!(parsed.live);
+        assert!(!parsed.initial_update);
+    }
+
+    #[test]
+    fn gui_start_uses_saved_recording_and_rate_before_later_commands() {
+        let mut input = &b"update {\"revision\":7,\"config\":{\"recordCaptures\":true,\"sampleHz\":12}}\npause\n"[..];
+        let (config, revision) = initial_update(&mut input, &Config::default()).unwrap();
+        assert!(config.record_captures);
+        assert_eq!((config.sample_hz, revision), (12, 7));
+        assert_eq!(input, b"pause\n");
+        for invalid in ["", "pause\n", "update {\n"] {
+            assert!(initial_update(invalid.as_bytes(), &Config::default()).is_err());
+        }
     }
 
     #[test]

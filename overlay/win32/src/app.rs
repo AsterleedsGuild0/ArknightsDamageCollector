@@ -93,6 +93,12 @@ pub fn main() {
             .unwrap_or_else(|error| fail(&error)),
         None => Config::default(),
     };
+    let (config, layout_revision) = if options.initial_update {
+        options::initial_update(io::stdin().lock(), &config)
+            .unwrap_or_else(|error| fail(&text::invalid_config(error)))
+    } else {
+        (config, 0)
+    };
     // Unusable tables are reported on stderr and passed over: the names are optional, capturing
     // is not.
     let bundled = env::current_exe()
@@ -136,6 +142,7 @@ pub fn main() {
     let thread_id = message_thread();
     let (camera_token, camera_link) = Link::create(config.camera_hz)
         .unwrap_or_else(|error| fail(&text::cannot_create_camera_link(error)));
+    camera_link.set_enabled(config.widgets.heads.enabled);
     let collector = Collector::spawn(
         &collector_exe,
         &output,
@@ -160,7 +167,7 @@ pub fn main() {
         board: Board::new(keep(&config)),
         sample: Board::sample(),
         config,
-        layout_revision: 0,
+        layout_revision,
         edit: false,
         drag: None,
         painter,
@@ -469,6 +476,7 @@ impl App {
         if config.camera_hz != self.config.camera_hz {
             self.camera_link.set_hz(config.camera_hz);
         }
+        self.camera_link.set_enabled(config.widgets.heads.enabled);
         if config.refresh_hz != self.config.refresh_hz {
             self.next_frame = now;
         }

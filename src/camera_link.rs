@@ -36,7 +36,7 @@ use windows_sys::{
 };
 
 pub const ENV: &str = "ARKNIGHTS_DAMAGE_CAMERA_LINK";
-const SIGNATURE: u32 = u32::from_le_bytes(*b"ADC1");
+const SIGNATURE: u32 = u32::from_le_bytes(*b"ADC2");
 const HIDDEN: u32 = 0;
 const VERIFIED_WITHOUT_POSE: u32 = 1;
 const WITH_POSE: u32 = 2;
@@ -45,7 +45,10 @@ const WITH_POSE: u32 = 2;
 struct Page {
     signature: AtomicU32,
     hz: AtomicU32,
+    // Overlay-owned. Even epochs enable reads, odd epochs suspend them.
+    epoch: AtomicU64,
     sequence: AtomicU64,
+    sampled_epoch: AtomicU64,
     stamp_ms: AtomicU64,
     stream_id: AtomicU64,
     round_marker: AtomicU64,
@@ -199,10 +202,22 @@ impl Link {
         valid_hz(self.page().hz.load(Relaxed))
     }
 
-    pub fn publish(&self, key: CameraKey, pose: Option<CameraPose>) {
+    pub fn set_enabled(&self, enabled: bool) {
+        if self.enabled_epoch().is_some() != enabled {
+            self.page().epoch.fetch_add(1, Release);
+        }
+    }
+
+    pub fn enabled_epoch(&self) -> Option<u64> {
+        let epoch = self.page().epoch.load(Acquire);
+        (epoch & 1 == 0).then_some(epoch)
+    }
+
+    pub fn publish(&self, epoch: u64, key: CameraKey, pose: Option<CameraPose>) {
         let p = self.page();
         let stamp = tick();
         p.write(|| {
+            p.sampled_epoch.store(epoch, Relaxed);
             p.stamp_ms.store(stamp, Relaxed);
             p.stream_id.store(key.stream_id, Relaxed);
             p.round_marker.store(key.round_marker, Relaxed);
@@ -242,6 +257,7 @@ impl Link {
         let p = self.page();
         let seq = p.sequence.load(Acquire);
         if seq & 1 != 0
+            || self.enabled_epoch()? != p.sampled_epoch.load(Relaxed)
             || key.stream_id == 0
             || key.round_marker == 0
             || key.board == 0
@@ -394,9 +410,9 @@ mod tests {
     fn replaces_poses_without_reusing_another_stream_round_or_board() {
         let (reader, writer) = pair(1);
         assert_eq!(reader.latest(KEY), None);
-        writer.publish(KEY, Some(pose(1.0)));
+        writer.publish(0, KEY, Some(pose(1.0)));
         assert_eq!(reader.latest(KEY), Some(Some(pose(1.0))));
-        writer.publish(KEY, Some(pose(2.0)));
+        writer.publish(0, KEY, Some(pose(2.0)));
         assert_eq!(reader.latest(KEY), Some(Some(pose(2.0))));
         for key in [
             CameraKey {
@@ -411,7 +427,7 @@ mod tests {
         ] {
             assert_eq!(reader.latest(key), None);
         }
-        writer.publish(KEY, None);
+        writer.publish(0, KEY, None);
         assert_eq!(reader.latest(KEY), Some(None));
         writer.invalidate();
         assert_eq!(reader.latest(KEY), None);
@@ -421,7 +437,7 @@ mod tests {
     fn shares_the_rate_and_rejects_expired_or_future_observations() {
         let (reader, writer) = pair(MAX_HZ);
         assert_eq!(writer.hz(), MAX_HZ);
-        writer.publish(KEY, None);
+        writer.publish(0, KEY, None);
         let stamp = writer.page().stamp_ms.load(Relaxed);
         let read_at = |now| reader.latest_with_clock(KEY, || now);
         assert_eq!(read_at(stamp + 250), Some(None));
@@ -441,11 +457,11 @@ mod tests {
     #[test]
     fn rejects_changed_or_interrupted_writes_without_waiting() {
         let (reader, writer) = pair(1);
-        writer.publish(KEY, Some(pose(1.0)));
+        writer.publish(0, KEY, Some(pose(1.0)));
         let stamp = writer.page().stamp_ms.load(Relaxed);
         assert_eq!(
             reader.latest_with_clock(KEY, || {
-                writer.publish(KEY, Some(pose(2.0)));
+                writer.publish(0, KEY, Some(pose(2.0)));
                 stamp
             }),
             None
@@ -455,7 +471,7 @@ mod tests {
         let p = writer.page();
         let odd = p.sequence.fetch_add(1, Relaxed) + 1;
         p.pose[0].store(99.0f32.to_bits(), Relaxed);
-        reader.publish(KEY, None);
+        reader.publish(0, KEY, None);
         reader.invalidate();
         assert_eq!(p.sequence.load(Relaxed), odd);
         assert_eq!(reader.latest(KEY), None);
@@ -464,7 +480,7 @@ mod tests {
     #[test]
     fn malformed_data_never_enables_fixed_calibration() {
         let (reader, writer) = pair(1);
-        writer.publish(KEY, Some(pose(f32::NAN)));
+        writer.publish(0, KEY, Some(pose(f32::NAN)));
         assert_eq!(reader.latest(KEY), None);
         writer.page().state.store(77, Relaxed);
         assert_eq!(reader.latest(KEY), None);
@@ -479,7 +495,7 @@ mod tests {
             },
             CameraKey { board: 0, ..KEY },
         ] {
-            writer.publish(key, None);
+            writer.publish(0, key, None);
             assert_eq!(reader.latest(key), None);
         }
     }

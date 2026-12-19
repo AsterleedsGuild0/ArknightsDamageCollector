@@ -106,7 +106,7 @@ impl<T: Send + Sync + 'static> CameraReader<T> {
             .name("camera".into())
             .spawn(move || {
                 let mut clock = Clock::new();
-                let mut active = 0;
+                let mut active = None;
                 loop {
                     let (target, revision) = {
                         let state = watch.lock().unwrap();
@@ -119,8 +119,14 @@ impl<T: Send + Sync + 'static> CameraReader<T> {
                         thread::park();
                         continue;
                     };
-                    if revision != active {
-                        active = revision;
+                    let Some(epoch) = output.enabled_epoch() else {
+                        // The UI owns the switch in a different process. No target
+                        // discovery or game reads while labels are disabled.
+                        thread::park_timeout(Duration::from_millis(50));
+                        continue;
+                    };
+                    if active != Some((revision, epoch)) {
+                        active = Some((revision, epoch));
                         clock.deadline = Instant::now();
                     }
                     if !clock.due(output.hz()) {
@@ -131,7 +137,7 @@ impl<T: Send + Sync + 'static> CameraReader<T> {
                     let state = watch.lock().unwrap();
                     if !state.closed && state.revision == revision {
                         match pose {
-                            Ok((key, pose)) => output.publish(key, pose),
+                            Ok((key, pose)) => output.publish(epoch, key, pose),
                             Err(_) => output.invalidate(),
                         }
                     }
@@ -420,6 +426,41 @@ mod tests {
             Message::State(Phase::Settling)
         ));
         assert!(matches!(sampler.receive()?, Message::Stopped));
+        Ok(())
+    }
+
+    #[test]
+    fn labels_gate_reads_and_retire_poses_even_across_a_fast_toggle() -> io::Result<()> {
+        let (token, view) = Link::create(60)?;
+        view.set_enabled(false);
+        let (started, probes) = mpsc::channel();
+        let (resume, gate) = mpsc::channel();
+        let camera = CameraReader::start(Link::open(token)?, move |key| {
+            started.send(()).unwrap();
+            let x = gate.recv_timeout(TIMEOUT).map_err(io::Error::other)?;
+            Ok((*key, Some(pose(x))))
+        })?;
+        camera.follow(Some(Arc::new(key())));
+        assert!(matches!(
+            probes.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        view.set_enabled(true);
+        probes.recv_timeout(TIMEOUT).unwrap();
+        resume.send(1.).unwrap();
+        probes.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(view.latest(key()), Some(Some(pose(1.))));
+        view.set_enabled(false);
+        view.set_enabled(true);
+        assert_eq!(view.latest(key()), None);
+        resume.send(2.).unwrap();
+        probes.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(view.latest(key()), None);
+        resume.send(3.).unwrap();
+        probes.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(view.latest(key()), Some(Some(pose(3.))));
+        camera.follow(None);
+        resume.send(4.).unwrap();
         Ok(())
     }
 

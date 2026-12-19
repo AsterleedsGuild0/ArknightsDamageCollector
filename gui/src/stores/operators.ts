@@ -84,8 +84,10 @@ export const useOperatorsStore = defineStore('operators', () => {
         try {
           const saved = await saveOperators(await download(url));
           outcome.value = { kind: saved.changed ? 'updated' : 'upToDate', url };
-          // The new copy may replace a damaged one, or a bundled table the overlay used.
-          await load();
+          // The validated download is now the first usable table, even if unchanged.
+          table.value = saved.table;
+          skipped.value = [];
+          failure.value = null;
           return;
         } catch (cause) {
           failures.push({ url, cause });
