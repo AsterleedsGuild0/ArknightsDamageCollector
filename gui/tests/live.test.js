@@ -1425,6 +1425,34 @@ test('a queued spike updates history without reviving rates after an interruptio
   }
 });
 
+test('a queued spike stays with its original round across resume, empty starts and stderr EOF', async () => {
+  for (const path of ['resume', 'emptyStart', 'eof']) {
+    const { live, tick } = await liveReplay();
+    tick(1, 0, 0, null);
+    tick(1, 1, 100, 100);
+    const phase = path === 'eof' ? 'waitingBattle' : 'waitingDamage';
+    tick(1, 1.02, 1020, null, { phase, groupState: 'lastObserved' });
+    tick(1, 1.02, 1020, 1000, { archiveOnly: true });
+    expect(live.snapshot).toMatchObject({ phase, board: null, recentDps: null, recentHps: null });
+    if (path === 'resume') {
+      tick(1, 1.04, 1030, null, { rateSegment: 2 });
+      expect(live.trend.map((point) => point.seconds)).toEqual([1.04]);
+      tick(1, 1.06, 1050, null, { phase: 'ended', groupState: 'ended' });
+    } else {
+      tick(null, null, null, null, { phase, groupState: null });
+      if (path === 'eof')
+        tick(1, 1.06, 1050, null, { archiveOnly: true, phase, groupState: 'ended' });
+    }
+    tick(2, 0, 7, null);
+    expect(live.history).toHaveLength(1);
+    const [record] = live.history;
+    expect(record.snapshot.total).toBe(path === 'emptyStart' ? 1020 : 1050);
+    expect([record.peakDps, record.peakHps]).toEqual([1000, 250]);
+    expect(record.operatorPeaks.a).toEqual({ dps: 1000, hps: 250 });
+    expect([live.peakDps, live.peakHps]).toEqual([null, null]);
+  }
+});
+
 test('50 Hz trends cover ordinary and extended boss waves before rolling at five minutes', async () => {
   const { live, tick } = await liveReplay();
   for (const [round, duration] of [[1, 90], [2, 225], [3, 301]]) {

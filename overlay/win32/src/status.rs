@@ -553,6 +553,93 @@ mod tests {
     }
 
     #[test]
+    fn queued_peaks_survive_resume_rollover_and_status_eof() {
+        let resume = event(6, 1, Phase::Capturing);
+        let settle = event(5, 1, Phase::Settling);
+        let next = event(6, 2, Phase::Starting);
+        for (transitions, eof) in [
+            (vec![event(5, 0, Phase::Paused), resume], false),
+            (vec![event(5, 2, Phase::Starting)], false),
+            (vec![event(5, 0, Phase::Preparing), next], false),
+            (vec![settle, next], true),
+        ] {
+            for split in [false, true] {
+                let now = Instant::now();
+                let mut board = Board::new(None);
+                let mut status = Output::default();
+                let mut frames = Vec::new();
+                let mut publish = publisher(&mut frames);
+                feed(
+                    &mut status,
+                    &mut board,
+                    wire(event(1, 1, Phase::Starting)).as_bytes(),
+                    now,
+                );
+                for (seq, seconds, damage) in [(2, 0., 0.), (3, 1., 100.)] {
+                    let state = event(seq, 1, Phase::Capturing);
+                    if seq == 2 {
+                        feed(&mut status, &mut board, wire(state).as_bytes(), now);
+                    }
+                    observe(&mut board, state, seconds, damage, now);
+                    publish(&mut board, &status);
+                }
+                for &state in &transitions {
+                    feed(&mut status, &mut board, wire(state).as_bytes(), now);
+                }
+                if eof {
+                    status.finish(&mut board, now);
+                }
+                if split {
+                    publish(&mut board, &status);
+                }
+                observe(&mut board, event(4, 1, Phase::Capturing), 1.02, 1020., now);
+                publish(&mut board, &status);
+                assert!(board.placement().is_none() && board.recent_dps().is_none());
+                if split && board.finish_observations() {
+                    publish(&mut board, &status);
+                }
+
+                let resumed = transitions.contains(&resume);
+                if resumed {
+                    observe(&mut board, resume, 1.04, 1030., now);
+                    publish(&mut board, &status);
+                    assert!(board.recent_dps().is_none() && board.recent_hps().is_none());
+                    let end = event(7, 1, Phase::Settling);
+                    feed(&mut status, &mut board, wire(end).as_bytes(), now);
+                    observe(&mut board, end, 1.06, 1050., now);
+                    publish(&mut board, &status);
+                } else if eof {
+                    observe(&mut board, settle, 1.06, 1050., now);
+                    publish(&mut board, &status);
+                }
+                if board.finish_observations() {
+                    publish(&mut board, &status);
+                }
+                observe(&mut board, event(8, 2, Phase::Capturing), 0., 7., now);
+                publish(&mut board, &status);
+                drop(publish);
+
+                let mut old = frames.iter().filter(|s| s["round"] == 1);
+                let peak = old.clone().find(|s| s["recentDps"] == 1000.).unwrap();
+                assert_eq!(peak["archiveOnly"], true);
+                assert_eq!(peak["recentHps"], 250.);
+                assert_eq!(peak["rows"][0]["recentDps"], 1000.);
+                assert_eq!(peak["rows"][0]["recentHps"], 250.);
+                assert!(peak["board"].is_null());
+                let last = old.next_back().unwrap();
+                assert_eq!(last["total"], if resumed || eof { 1050. } else { 1020. });
+                let current = frames.last().unwrap();
+                assert_eq!(current["round"], 2);
+                assert_eq!(current["total"], 7.);
+                assert!(current["recentDps"].is_null() && current["recentHps"].is_null());
+                if eof {
+                    assert!(current["board"].is_null());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_nonlocal_phase_fences_unread_rows_even_while_settlement_is_pending() {
         for (phase, expected) in [
             (Phase::Spectating, "spectating"),
