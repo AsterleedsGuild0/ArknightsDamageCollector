@@ -1249,17 +1249,14 @@ pub fn curve(
             .split(|(_, value)| value.is_none())
             .filter(|part| part.len() >= 2)
         {
-            let points = segment
-                .iter()
-                .filter_map(|&(seconds, value)| {
-                    let x = ((seconds - start) / span * f64::from(plot_width - 1))
-                        .round()
-                        .clamp(0.0, f64::from(plot_width - 1)) as i32;
-                    let y = ((value? / ceiling).clamp(0.0, 1.0) * f64::from(plot_height - 1))
-                        .round() as i32;
-                    Some((plot.left + x, plot.bottom - 1 - y))
-                })
-                .collect();
+            let points = pixel_line(segment.iter().filter_map(|&(seconds, value)| {
+                let x = ((seconds - start) / span * f64::from(plot_width - 1))
+                    .round()
+                    .clamp(0.0, f64::from(plot_width - 1)) as i32;
+                let y = ((value? / ceiling).clamp(0.0, 1.0) * f64::from(plot_height - 1)).round()
+                    as i32;
+                Some((plot.left + x, plot.bottom - 1 - y))
+            }));
             picture.ops.push(Op::Line {
                 points,
                 color: entry.color,
@@ -1441,6 +1438,39 @@ pub fn curve(
         );
     }
     picture
+}
+
+/// Reduce one continuous stroke only. Keep the entry, extrema in time order,
+/// and exit of each pixel column so adjacent columns still connect correctly.
+fn pixel_line(points: impl Iterator<Item = (i32, i32)>) -> Vec<(i32, i32)> {
+    let mut points = points.enumerate().peekable();
+    let mut line = Vec::new();
+    while let Some((start, (x, y))) = points.next() {
+        line.push((x, y));
+        let mut low = (start, y);
+        let mut high = low;
+        let mut last = low;
+        while let Some((i, (_, y))) = points.next_if(|(_, (next, _))| *next == x) {
+            last = (i, y);
+            if y < low.1 {
+                low = last;
+            } else if y > high.1 {
+                high = last;
+            }
+        }
+        if high.0 < low.0 {
+            std::mem::swap(&mut low, &mut high);
+        }
+        for (i, y) in [low, high] {
+            if i != start && i != last.0 {
+                line.push((x, y));
+            }
+        }
+        if last.0 != start {
+            line.push((x, last.1));
+        }
+    }
+    line
 }
 
 fn counters(sample: &Sample, metric: Metric) -> &Totals {
@@ -2046,6 +2076,30 @@ mod tests {
                 rect.left >= 0 && rect.right <= 96 && rect.right >= rect.left,
             Op::Line { points, .. } => points.iter().all(|&(x, _)| (0..96).contains(&x)),
         }));
+    }
+
+    #[test]
+    fn dense_columns_keep_both_extrema_in_time_order_and_connect_at_the_endpoints() {
+        let points = [5, 8, 9, 3, 1, 6, 4]
+            .into_iter()
+            .map(|y| (0, y))
+            .chain([7, 2, 5, 8, 6].into_iter().map(|y| (1, y)))
+            .chain([(2, 4)]);
+        assert_eq!(
+            pixel_line(points),
+            [
+                (0, 5),
+                (0, 9),
+                (0, 1),
+                (0, 4),
+                (1, 7),
+                (1, 2),
+                (1, 8),
+                (1, 6),
+                (2, 4),
+            ]
+        );
+        assert_eq!(pixel_line((0..3000).map(|y| (0, y))), [(0, 0), (0, 2999)]);
     }
 
     #[test]

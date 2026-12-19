@@ -32,6 +32,25 @@ do {
     let decoded = try JSONDecoder().decode(LivePresentation.self, from: json)
     try expect(decoded.rateSegment == 0, "The GUI receives the initial continuity segment")
     try expect(decoded.total == 250 && decoded.recentDps == 150 && decoded.observedAt == 1002000, "The presentation survives the wire format")
+    do {
+        var arrival = 0.0
+        var display = LivePresentation()
+        let recovery = LiveSession(resources: directory, captureDirectory: directory, names: names,
+                                   clock: { arrival }, publish: { display = $0 })
+        recovery.connected = true
+        try recovery.accept(sample(30, 1, 100))
+        arrival = 3
+        try recovery.accept(sample(60, 2, 200))
+        try expect(display.recentDps == 100, "Three seconds alone do not break a rate window")
+        let segment = display.rateSegment
+        arrival = 6.2
+        try recovery.accept(sample(90, 3, 500))
+        try expect(display.total == 500 && display.recentDps == nil && display.rows.first?.recentDps == nil &&
+                   display.rateSegment != segment, "Late recovery breaks continuity even without a health poll")
+        arrival = 7.2
+        try recovery.accept(sample(120, 4, 550))
+        try expect(display.recentDps == 50, "Recovery starts a fresh baseline without losing counters")
+    }
     let beforeDuplicate = states.count
     try session.accept(sample(60, 2, 250))
     try expect(states.count == beforeDuplicate, "Identical ticks do not trigger duplicate dashboard and overlay rendering")

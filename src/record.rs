@@ -128,6 +128,7 @@ const ARCHIVE_LIMIT: usize = 32 * 1024 * 1024;
 
 pub(crate) enum Publication<'a> {
     Recording(bool),
+    Flush,
     Snapshot(u64, u64, &'a Observation),
 }
 
@@ -163,6 +164,7 @@ impl Recorder {
     pub fn apply(&mut self, item: Publication<'_>, live: Option<&mut dyn Write>) -> io::Result<()> {
         match item {
             Publication::Recording(enabled) => self.set_recording(enabled),
+            Publication::Flush => self.flush(),
             Publication::Snapshot(stream, seq, observation) => {
                 self.publish(stream, seq, observation, live)
             }
@@ -390,6 +392,59 @@ mod tests {
             history.observe(next.clone()).map(|item| &item.frame),
             Some(&next)
         );
+    }
+
+    #[test]
+    fn empty_group_and_intermediate_phase_flush_only_preceding_rows() -> io::Result<()> {
+        use crate::{Message, Phase, Stream};
+        let dir = std::env::temp_dir().join(format!(
+            "adc-boundary-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut recorder = Recorder::new(dir.clone())?;
+        let mut stream = Stream::new(1);
+        let mut live = Vec::new();
+        let mut empty = frame(2, 0.);
+        empty.operators.clear();
+        let _ = stream.dispatch(
+            [
+                Message::Recording(true),
+                Message::Frame(frame(1, 20.)),
+                Message::Frame(empty),
+            ]
+            .into_iter()
+            .map(Ok),
+            |_| Ok(()),
+            |item| recorder.apply(item, Some(&mut live)),
+        )?;
+        assert_eq!(fs::read(&recorder.path)?, live);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&live)?["round_marker"],
+            1
+        );
+        let _ = stream.dispatch(
+            [
+                Message::Frame(frame(2, 30.)),
+                Message::State(Phase::Preparing),
+                Message::Frame(frame(2, 40.)),
+            ]
+            .into_iter()
+            .map(Ok),
+            |_| Ok(()),
+            |item| recorder.apply(item, Some(&mut live)),
+        )?;
+        let archived = fs::read_to_string(&recorder.path)?;
+        assert_eq!(archived.lines().count(), 2);
+        assert_eq!(std::str::from_utf8(&live).unwrap().lines().count(), 3);
+        assert!(live.starts_with(archived.as_bytes()));
+        recorder.flush()?;
+        assert_eq!(fs::read(&recorder.path)?, live);
+        drop(recorder);
+        fs::remove_dir_all(dir)
     }
 
     #[test]

@@ -4,6 +4,7 @@ use crate::settings::OverlayConfig;
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::process::{Child, ChildStdin};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -263,7 +264,24 @@ pub struct Readers {
     output: JoinHandle<()>,
     diagnostics: Option<JoinHandle<bool>>,
     last_line: Arc<Mutex<Option<String>>>,
-    exited_at: Option<Instant>,
+    read_progress: Arc<AtomicUsize>,
+    exited_at: Option<(Instant, usize)>,
+}
+
+struct OutputPipe {
+    pipe: std::process::ChildStdout,
+    progress: Arc<AtomicUsize>,
+}
+
+impl Read for OutputPipe {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // Odd only during a raw pipe read, never while processing buffered
+        // messages or saving a layout. A new read changes the ticket.
+        self.progress.fetch_add(1, Ordering::Release);
+        let result = self.pipe.read(buf);
+        self.progress.fetch_add(1, Ordering::Release);
+        result
+    }
 }
 
 // Retain the start of one logical line and discard its entire tail before
@@ -303,7 +321,11 @@ impl Readers {
         generation: u64,
         on_layout: impl Fn(crate::settings::LayoutReport) + Send + 'static,
     ) -> Self {
-        let stdout = child.stdout.take().expect("stdout is piped");
+        let read_progress = Arc::new(AtomicUsize::new(0));
+        let stdout = OutputPipe {
+            pipe: child.stdout.take().expect("stdout is piped"),
+            progress: Arc::clone(&read_progress),
+        };
         let stderr = child.stderr.take().expect("stderr is piped");
         let last_line = Arc::new(Mutex::new(None));
         let line = Arc::clone(&last_line);
@@ -338,6 +360,7 @@ impl Readers {
             output,
             diagnostics: Some(diagnostics),
             last_line,
+            read_progress,
             exited_at: None,
         }
     }
@@ -350,24 +373,42 @@ impl Readers {
     }
 
     pub fn ready_to_report(&mut self) -> bool {
-        let since = self.exited_at.get_or_insert_with(Instant::now);
-        (self.output.is_finished()
+        let finished = self.output.is_finished();
+        if finished
             && self
                 .diagnostics
                 .as_ref()
-                .is_none_or(JoinHandle::is_finished))
-            || since.elapsed() >= Duration::from_millis(200)
+                .is_none_or(JoinHandle::is_finished)
+        {
+            return true;
+        }
+        // A descendant can keep a descriptor open indefinitely. Only time out
+        // a stationary pipe read, not a callback with a settlement behind it.
+        let ticket = self.read_progress.load(Ordering::Acquire);
+        let (since, previous) = self
+            .exited_at
+            .get_or_insert_with(|| (Instant::now(), ticket));
+        if ticket != *previous {
+            *previous = ticket;
+            *since = Instant::now();
+        }
+        (finished || ticket & 1 != 0) && since.elapsed() >= Duration::from_millis(200)
     }
 
     /// Only Stop waits, with the GUI's overlay mutex released. On macOS the
     /// reader inherits stderr and releases its instance lock before EOF.
     pub fn drain(&mut self) -> bool {
         let deadline = Instant::now() + Duration::from_secs(2);
+        #[cfg(not(target_os = "macos"))]
+        self.ready_to_report();
         while !self.output.is_finished()
             || self.diagnostics.as_ref().is_some_and(|t| !t.is_finished())
         {
             if Instant::now() >= deadline {
-                // Leave both readers with their owner so another Stop can retry.
+                // macOS must also wait for the owned reader's inherited stderr.
+                #[cfg(not(target_os = "macos"))]
+                return self.ready_to_report();
+                #[cfg(target_os = "macos")]
                 return false;
             }
             thread::sleep(Duration::from_millis(10));
@@ -713,6 +754,38 @@ mod tests {
                 Some(to)
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_cannot_overtake_a_settlement_behind_a_pending_layout() {
+        use std::process::{Command, Stdio};
+        use std::sync::mpsc;
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s\n' 'layout {"revision":1,"layout":{}}' 'live {"phase":"ended","revision":2,"total":321,"groupState":"ended","round":1,"rows":[]}'"#])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn().unwrap();
+        let feed = Feed::default();
+        let id = feed.begin(1);
+        let (started, waiting) = mpsc::channel();
+        let (resume, gate) = mpsc::channel();
+        let mut readers = Readers::start(&mut child, feed.clone(), id, move |_| {
+            started.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        child.wait().unwrap();
+        assert!(!readers.ready_to_report());
+        readers.exited_at.as_mut().unwrap().0 -= Duration::from_secs(1);
+        assert!(!readers.ready_to_report());
+        resume.send(()).unwrap();
+        assert!(readers.drain());
+        assert!(readers.ready_to_report());
+        feed.exited(id, true, None);
+        let state = feed.0.lock().unwrap();
+        assert_eq!(state.snapshot.group_state.as_deref(), Some("ended"));
+        assert_eq!(state.snapshot.total, Some(321.));
     }
 
     #[cfg(unix)]

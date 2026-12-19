@@ -509,6 +509,50 @@ mod tests {
     }
 
     #[test]
+    fn interruption_order_does_not_change_the_last_measured_peak() {
+        for phase in [
+            Phase::Uncertain,
+            Phase::Spectating,
+            Phase::Paused,
+            Phase::Rechecking,
+        ] {
+            for early in [false, true] {
+                let now = Instant::now();
+                let mut board = Board::new(None);
+                let mut status = Output::default();
+                let mut frames = Vec::new();
+                let mut publish = publisher(&mut frames);
+                let interruption = wire(event(4, 0, phase));
+                for (sequence, seconds, damage) in [(1, 0., 0.), (2, 1., 100.), (3, 1.02, 1020.)] {
+                    if early && sequence == 3 {
+                        feed(&mut status, &mut board, interruption.as_bytes(), now);
+                    }
+                    observe(
+                        &mut board,
+                        event(sequence, 1, Phase::Capturing),
+                        seconds,
+                        damage,
+                        now,
+                    );
+                    publish(&mut board, &status);
+                }
+                if !early {
+                    feed(&mut status, &mut board, interruption.as_bytes(), now);
+                    publish(&mut board, &status);
+                }
+                drop(publish);
+                let peak = frames.iter().find(|s| s["recentDps"] == 1000.).unwrap();
+                assert_eq!(peak["archiveOnly"], early);
+                assert_eq!(peak["recentHps"], 250.);
+                let shown = frames.iter().rfind(|s| s["archiveOnly"] == false).unwrap();
+                assert_eq!(shown["total"], 1020.);
+                assert!(shown["recentDps"].is_null() && shown["recentHps"].is_null());
+                assert!(shown["board"].is_null());
+            }
+        }
+    }
+
+    #[test]
     fn a_nonlocal_phase_fences_unread_rows_even_while_settlement_is_pending() {
         for (phase, expected) in [
             (Phase::Spectating, "spectating"),

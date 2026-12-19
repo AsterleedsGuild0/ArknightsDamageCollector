@@ -285,6 +285,7 @@ final class DPSApp: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTa
     }
     @discardableResult func accept(_ sample: Sample) throws -> DamageRound? {
         let now = ProcessInfo.processInfo.systemUptime
+        if let received = lastReceived, now - received > 3 { history.suspendRecent() }
         sourceStatus = sample.status; lastReceived = now
         if sample.status == "live" {
             try checked(sample.isValid, .invalidFrame)

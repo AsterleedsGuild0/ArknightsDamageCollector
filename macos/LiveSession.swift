@@ -235,7 +235,10 @@ final class LiveSession {
     }
 
     @discardableResult func accept(_ sample: Sample) throws -> DamageRound? {
-        sourceStatus = sample.status; lastReceived = clock()
+        let now = clock()
+        // A recovery can arrive between health checks. Fence the old window first.
+        if let received = lastReceived, now - received > 3 { history.suspendRecent() }
+        sourceStatus = sample.status; lastReceived = now
         if sample.status == "live" {
             try checked(sample.isValid, .invalidFrame)
             let changed = history.observe(sample)
@@ -245,7 +248,7 @@ final class LiveSession {
                 return nil
             }
             if lastSample?.battle_token != sample.battle_token || lastSample?.frame != sample.frame || lastSample?.game_seconds != sample.game_seconds {
-                lastAdvance = clock()
+                lastAdvance = now
             }
             lastSample = sample
             if !refreshHealth() { emit() }

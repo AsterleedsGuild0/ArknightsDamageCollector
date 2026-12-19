@@ -17,6 +17,7 @@ let readStatus;
 let starts;
 let startFailure;
 let onSave;
+let savedOperators;
 mock.module('@tauri-apps/api/core', () => ({
   Channel: class {
     constructor(callback) {
@@ -26,6 +27,7 @@ mock.module('@tauri-apps/api/core', () => ({
   invoke: async (command, args) => {
     // Tauri serializes the command before the asynchronous layout event is delivered.
     if (command === 'save_settings') return onSave(structuredClone(args));
+    if (command === 'save_operators') return savedOperators;
     if (command === 'runtime_capabilities')
       return { nativeStats: true, autoStart: platform === 'macos', platform };
     if (command === 'subscribe_live') deliver = args.onEvent.onmessage;
@@ -38,6 +40,7 @@ mock.module('@tauri-apps/api/core', () => ({
 }));
 const { useLiveStore } = await import('../src/stores/live');
 const { useSettingsStore } = await import('../src/stores/settings');
+const { useOperatorsStore } = await import('../src/stores/operators');
 const { reportText } = await import('../src/report');
 const { useOverlayStore } = await import('../src/stores/overlay');
 const { i18n, errorText } = await import('../src/i18n');
@@ -84,6 +87,29 @@ function freshSettings(overlay = {}) {
   settings.draft = structuredClone(initial);
   return settings;
 }
+
+test('a successful name update replaces fallback metadata and clears old read errors', async () => {
+  const fetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => new Response('{"chars":{"char_a":{"name":"A"}}}');
+    for (const changed of [true, false]) {
+      freshSettings();
+      const operators = useOperatorsStore();
+      operators.table = { origin: 'bundled', count: 2, modified: 0 };
+      operators.skipped = [{ path: 'operators.json', error: { kind: 'noOperators' } }];
+      operators.failure = { kind: 'noOperators' };
+      savedOperators = { changed, table: { origin: 'downloaded', count: 1, modified: 100 } };
+      await operators.update();
+      expect(operators.table).toEqual(savedOperators.table);
+      expect(operators.outcome.kind).toBe(changed ? 'updated' : 'upToDate');
+      expect(operators.skipped).toEqual([]);
+      expect(operators.failure).toBeNull();
+    }
+  } finally {
+    globalThis.fetch = fetch;
+    savedOperators = undefined;
+  }
+});
 
 test('validation failures lead to the affected tab and disappear when the draft is discarded', async () => {
   for (const [kind, tab] of [
@@ -1368,16 +1394,16 @@ async function liveReplay() {
   return { live, tick };
 }
 
-test('a queued spike updates history without reviving current rates after preparation', async () => {
-  for (const queued of [false, true]) {
+test('a queued spike updates history without reviving rates after an interruption', async () => {
+  for (const phase of [null, 'waitingBattle', 'uncertain', 'spectating', 'battlePaused', 'syncing']) {
     const { live, tick } = await liveReplay();
     tick(1, 0, 0, null);
     tick(1, 1, 100, 100);
-    if (queued) {
-      tick(1, 1.02, 1020, null, { phase: 'waitingBattle', groupState: 'lastObserved' });
+    if (phase) {
+      tick(1, 1.02, 1020, null, { phase, groupState: 'lastObserved' });
       tick(1, 1.02, 1020, 1000, { archiveOnly: true });
       expect(live.snapshot).toMatchObject({
-        phase: 'waitingBattle',
+        phase,
         board: null,
         recentDps: null,
         recentHps: null,

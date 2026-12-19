@@ -1072,7 +1072,10 @@ impl LiveOutput {
         // A marker-zero status can fence the display before stdout delivers the last
         // capturing rows. Only a new observation, never a status replay, can add a peak.
         let backfill = paused.is_none()
-            && phase == "waitingBattle"
+            && matches!(
+                phase,
+                "waitingBattle" | "uncertain" | "spectating" | "battlePaused" | "syncing"
+            )
             && board.unpublished
             && !board.ended
             && !board.delayed

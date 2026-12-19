@@ -271,14 +271,8 @@ fn poll(
             &mut reporter,
             if stopping { Schedule::STOP } else { schedule },
         )?;
-        let phase = monitor
-            .active
-            .as_ref()
-            .and_then(|s| s.stream.last.map(|(_, phase, _)| phase));
-        if matches!(
-            phase,
-            None | Some(Phase::Loading | Phase::Preparing | Phase::Restarting | Phase::Settling)
-        ) {
+        // Rejection or detachment can retire a stream without a final worker message.
+        if monitor.active.is_none() {
             recorder
                 .flush()
                 .map_err(|error| stage("write_capture", error))?;
@@ -498,6 +492,16 @@ impl Stream {
                     estimated,
                 })?;
                 self.last = Some(key);
+                // A new local group can start empty. Flush in FIFO order even if a
+                // later message in this batch resumes capture before the next poll.
+                if observation.is_none()
+                    && (matches!(
+                        phase,
+                        Phase::Loading | Phase::Preparing | Phase::Restarting | Phase::Settling
+                    ) || (phase == Phase::Starting && round_marker != 0))
+                {
+                    append(Publication::Flush).map_err(|error| stage("write_capture", error))?;
+                }
             }
             if let Some(observation) = observation {
                 append(Publication::Snapshot(self.id, self.sequence, observation))
@@ -720,6 +724,11 @@ mod tests {
         })
     }
 
+    fn only_flush(item: Publication<'_>) -> io::Result<()> {
+        assert!(matches!(item, Publication::Flush));
+        Ok(())
+    }
+
     #[test]
     fn a_worker_after_an_attach_retry_never_reuses_the_retired_loading_stream() -> io::Result<()> {
         let mut last_id = 1;
@@ -729,7 +738,7 @@ mod tests {
             events.push((event.stream_id, event.sequence, event.phase));
             Ok(())
         };
-        let _ = stream.dispatch([Ok(Message::Waiting)], &mut emit, |_| unreachable!())?;
+        let _ = stream.dispatch([Ok(Message::Waiting)], &mut emit, only_flush)?;
         stream.connect_worker(&mut last_id);
         let mut rows = Vec::new();
         let _ = stream.dispatch(
@@ -740,7 +749,7 @@ mod tests {
             emit,
             |item| {
                 let Publication::Snapshot(id, seq, _) = item else {
-                    unreachable!()
+                    return only_flush(item);
                 };
                 rows.push((id, seq));
                 Ok(())
@@ -788,7 +797,7 @@ mod tests {
             },
             |item| {
                 let Publication::Snapshot(stream, seq, obs) = item else {
-                    unreachable!()
+                    return only_flush(item);
                 };
                 assert_eq!(stream, 15);
                 rows.push((
@@ -879,7 +888,7 @@ mod tests {
                 phases.push(e.phase);
                 Ok(())
             },
-            |_| panic!("status-only message wrote a capture"),
+            only_flush,
         );
         assert_eq!(phases, [Phase::Paused, Phase::Restarting]);
         assert_eq!(
@@ -918,7 +927,7 @@ mod tests {
         let _ = Stream::new(1).dispatch(
             [Ok(Message::State(Phase::Settling))],
             |event| write_event(&mut line, false, event),
-            |_| unreachable!(),
+            only_flush,
         )?;
         assert_eq!(line, b"Waiting for settlement.\n");
         Ok(())

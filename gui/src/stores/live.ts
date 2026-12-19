@@ -440,13 +440,13 @@ export const useLiveStore = defineStore('live', () => {
         lastRevision = value.revision;
         const previous = snapshot.value;
         if (value.archiveOnly) {
-          // A queued measurement follows its rate-free waiting frame. Update the
+          // A queued measurement follows its rate-free interrupted frame. Update the
           // same round's trend and rollback checkpoint without changing the display.
           if (
             value.phase === 'live' &&
             value.groupState === 'active' &&
-            previous.phase === 'waitingBattle' &&
             previous.groupState === 'lastObserved' &&
+            !statusOnly(previous) &&
             previous.sessionId === value.sessionId &&
             previous.round === value.round &&
             previous.gameSeconds === value.gameSeconds
