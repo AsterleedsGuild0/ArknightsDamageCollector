@@ -283,6 +283,7 @@ pub fn disconnected_notice(line: &str) -> Option<&'static str> {
             "客户端或数据布局不受支持，正在等待其他进程。"
         }
         "Waiting for the authorized read-only worker." => "正在等待已授权的只读工作进程。",
+        "Waiting for the authorized enhanced worker." => "正在等待已授权的增强工作进程。",
         _ => return None,
     })
 }
@@ -324,6 +325,19 @@ pub fn operator(key: &str) -> &str {
     match NAMES.get().and_then(|names| names.get(key)) {
         Some((chinese, english)) => text!(english, chinese),
         None => key.splitn(3, '_').nth(2).unwrap_or(key),
+    }
+}
+
+pub fn collector_fallback_notice(code: Option<i32>) -> &'static str {
+    match code {
+        Some(crate::protocol::EXIT_HOOK_DENIED) => text!(
+            "Enhanced collector permission/hook denied; fell back to read-only mode.",
+            "增强采集器权限或 Hook 被拦截，已自动切回只读模式。",
+        ),
+        _ => text!(
+            "Enhanced collector does not support this client; fell back to read-only mode.",
+            "增强采集器暂不支持当前客户端，已自动切回只读模式。",
+        ),
     }
 }
 

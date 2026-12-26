@@ -322,7 +322,12 @@ pub fn total(totals: &Totals, key: &str) -> f64 {
 /// Sequence numbers and round markers both restart when the collector opens a new stream.
 type Position = (u64, u64);
 
-impl Event {
+trait EventExt {
+    fn position(self) -> Position;
+    fn local_round(self) -> Option<(u64, u64)>;
+}
+
+impl EventExt for Event {
     fn position(self) -> Position {
         (self.stream_id, self.sequence)
     }

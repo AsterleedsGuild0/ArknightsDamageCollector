@@ -3,16 +3,15 @@
 use crate::{
     error::Error,
     live::{self, Feed, Input},
-    settings::{LayoutReport, Settings},
+    settings::{CollectorMode, LayoutReport, Settings},
 };
+use adc_core::protocol::{COLLECTOR_EXE, ENHANCED_COLLECTOR_EXE};
 use std::{
     io,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
-
-const COLLECTOR_EXE: &str = "arknights-damage-collector.exe";
 const STOP_GRACE: Duration = Duration::from_secs(2);
 
 pub const OVERLAY_EXE: &str = "arknights-damage-overlay.exe";
@@ -216,12 +215,32 @@ fn resolve_collector(
     overlay: &Path,
     settings: &Settings,
 ) -> Result<(PathBuf, Option<PathBuf>), Error> {
-    match settings.collector_path() {
-        Some(custom) if custom.is_file() => Ok((custom.clone(), Some(custom))),
-        Some(custom) => Err(Error::CollectorMissing {
-            path: custom.display().to_string(),
-        }),
-        None => Ok((overlay.with_file_name(COLLECTOR_EXE), None)),
+    let builtin = overlay.with_file_name(COLLECTOR_EXE);
+    let sibling_enhanced = overlay.with_file_name(ENHANCED_COLLECTOR_EXE);
+    match settings.collector_mode {
+        CollectorMode::Readonly => Ok((builtin, None)),
+        CollectorMode::Auto => match settings.collector_path() {
+            Some(custom) if custom.is_file() => Ok((custom.clone(), Some(custom))),
+            Some(custom) => Err(Error::CollectorMissing {
+                path: custom.display().to_string(),
+            }),
+            None if sibling_enhanced.is_file() => {
+                Ok((sibling_enhanced.clone(), Some(sibling_enhanced)))
+            }
+            None => Ok((builtin, None)),
+        },
+        CollectorMode::Enhanced => match settings.collector_path() {
+            Some(custom) if custom.is_file() => Ok((custom.clone(), Some(custom))),
+            Some(custom) => Err(Error::CollectorMissing {
+                path: custom.display().to_string(),
+            }),
+            None if sibling_enhanced.is_file() => {
+                Ok((sibling_enhanced.clone(), Some(sibling_enhanced)))
+            }
+            None => Err(Error::CollectorMissing {
+                path: sibling_enhanced.display().to_string(),
+            }),
+        },
     }
 }
 
@@ -926,8 +945,38 @@ mod tests {
         };
         assert_eq!(
             resolve_collector(&overlay, &custom_settings).unwrap(),
-            (custom.clone(), Some(custom))
+            (custom.clone(), Some(custom.clone()))
         );
+
+        // Readonly mode forces the bundled read-only collector even when a custom path is set.
+        let readonly_settings = Settings {
+            collector_mode: CollectorMode::Readonly,
+            collector_path: custom.to_string_lossy().into_owned(),
+            ..Settings::default()
+        };
+        assert_eq!(
+            resolve_collector(&overlay, &readonly_settings).unwrap(),
+            (dir.join(COLLECTOR_EXE), None)
+        );
+
+        // Auto mode discovers a sibling enhanced collector when collector_path is empty.
+        let sibling = dir.join(ENHANCED_COLLECTOR_EXE);
+        std::fs::write(&sibling, b"enhanced").unwrap();
+        assert_eq!(
+            resolve_collector(&overlay, &Settings::default()).unwrap(),
+            (sibling.clone(), Some(sibling.clone()))
+        );
+
+        // Enhanced mode requires the sibling enhanced collector when collector_path is empty.
+        std::fs::remove_file(&sibling).unwrap();
+        let enhanced_only = Settings {
+            collector_mode: CollectorMode::Enhanced,
+            ..Settings::default()
+        };
+        assert!(matches!(
+            resolve_collector(&overlay, &enhanced_only),
+            Err(Error::CollectorMissing { .. })
+        ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -56,7 +56,6 @@ use windows_sys::Win32::{
 };
 
 const CAPTION: &str = "Arknights Damage Overlay";
-const COLLECTOR_EXE: &str = "arknights-damage-collector.exe";
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 const STOP_GRACE: Duration = Duration::from_millis(1500);
 const STOP_POLL: Duration = Duration::from_millis(20);
@@ -111,12 +110,13 @@ pub fn main() {
     // SAFETY: Called before any window exists; failure leaves the default awareness.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let _instance = single_instance();
-    let collector_exe = match &options.collector {
-        Some(path) => path.clone(),
-        None => env::current_exe()
-            .map(|exe| exe.with_file_name(COLLECTOR_EXE))
-            .unwrap_or_else(|error| fail(&text::cannot_locate_program(error))),
-    };
+    let self_exe = env::current_exe().unwrap_or_else(|error| fail(&text::cannot_locate_program(error)));
+    let plan = options::resolve_collector_plan(
+        &self_exe,
+        options.collector.as_deref(),
+        options.collector_mode,
+    );
+    let collector_exe = plan.primary;
     let output = options
         .output
         .clone()
@@ -161,6 +161,12 @@ pub fn main() {
         paused: None,
         live_output: capture::LiveOutput::default(),
         collector,
+        fallback_collector: plan.fallback,
+        fallback_notice: None,
+        output,
+        camera_token,
+        allow_uac: options.allow_uac,
+        thread_id,
         camera_link,
         problem: None,
         board: Board::new(keep(&config)),
@@ -249,6 +255,12 @@ struct App {
     paused: Option<Board>,
     live_output: capture::LiveOutput,
     collector: Collector,
+    fallback_collector: Option<PathBuf>,
+    fallback_notice: Option<String>,
+    output: PathBuf,
+    camera_token: [u8; 16],
+    allow_uac: bool,
+    thread_id: u32,
     camera_link: Link,
     /// A pipe failure. Drain the child so a more specific final diagnostic can take precedence.
     problem: Option<String>,
@@ -308,6 +320,30 @@ impl App {
             }
             let backlog = self.tick(choice == MENU_TOGGLE);
             if let Some(exit) = self.collector.finished() {
+                if self.stop_by.is_none()
+                    && crate::protocol::is_fallback_exit_code(exit.code())
+                    && let Some(fallback_exe) = self.fallback_collector.take()
+                {
+                    let notice = text::collector_fallback_notice(exit.code()).to_owned();
+                    eprintln!("{notice}");
+                    self.camera_link.invalidate();
+                    let tid = self.thread_id;
+                    self.collector = Collector::spawn(
+                        &fallback_exe,
+                        &self.output,
+                        &self.config,
+                        self.camera_token,
+                        self.allow_uac,
+                        move || {
+                            wake(tid);
+                        },
+                    )
+                    .unwrap_or_else(|error| fail(&text::cannot_start(&fallback_exe, error)));
+                    self.fallback_notice = Some(notice);
+                    self.rebuild = true;
+                    self.emit_live();
+                    continue;
+                }
                 if !exit.success() || self.stop_by.is_none() {
                     fail(&text::collector_exited(
                         exit.code(),
@@ -546,7 +582,10 @@ impl App {
     }
 
     fn live_phase(&self) -> (&'static str, Option<String>) {
-        let raw = self.collector.notice(&self.board);
+        let raw = self
+            .collector
+            .notice(&self.board)
+            .or(self.fallback_notice.as_deref());
         crate::status::live_phase(
             &self.board,
             self.game.is_some(),
@@ -752,7 +791,10 @@ impl App {
             self.rebuild = false;
             self.base = base;
             self.client_width = client_width;
-            let notice = self.collector.notice(&self.board);
+            let notice = self
+                .collector
+                .notice(&self.board)
+                .or(self.fallback_notice.as_deref());
             let phase = crate::status::phase(
                 &self.board,
                 true,
@@ -766,7 +808,15 @@ impl App {
                 self.problem.as_deref(),
                 notice,
             )
-            .unwrap_or_else(|| self.collector.status(&self.board).into_owned());
+            .unwrap_or_else(|| {
+                if self.collector.notice(&self.board).is_none()
+                    && let Some(fallback) = &self.fallback_notice
+                {
+                    fallback.clone()
+                } else {
+                    self.collector.status(&self.board).into_owned()
+                }
+            });
             let status_dot = Some(match phase {
                 _ if self.problem.is_some() => config::Rgba::rgb(255, 107, 107),
                 "live" => config::Rgba::rgb(46, 229, 157),

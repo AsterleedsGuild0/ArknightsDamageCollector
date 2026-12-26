@@ -5,10 +5,14 @@ import type { Layout } from './overlayConfig';
 /** Mirrors `Language` in `src-tauri/src/settings.rs`; `system` follows the system language. */
 export type Language = 'system' | 'en' | 'zh-CN';
 
+/** Mirrors `CollectorMode` in `src-tauri/src/settings.rs`. */
+export type CollectorMode = 'auto' | 'readonly' | 'enhanced';
+
 /** Mirrors `Settings` in `src-tauri/src/settings.rs`. */
 export interface Settings {
   overlay: Record<string, unknown>;
   outputDir: string;
+  collectorMode: CollectorMode;
   collectorPath: string;
   language: Language;
   autoUpdateOperators: boolean;

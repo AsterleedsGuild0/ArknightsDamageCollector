@@ -81,6 +81,7 @@ function freshSettings(overlay = {}) {
     language: 'system',
     overlay: fillOverlay(overlay),
     outputDir: '/captures',
+    collectorMode: 'auto',
     collectorPath: '',
     autoUpdateOperators: false,
     operatorsUrl: '',

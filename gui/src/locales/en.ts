@@ -210,10 +210,18 @@ const en = {
     captureDirPlaceholder: 'Collector default',
     captureDirHint:
       'An absolute path; leave empty for the collector default. Under Proton, Linux paths are passed as Z: paths.',
+    collectorMode: 'Collector mode',
+    collectorModeHint:
+      'Auto prefers an installed enhanced collector (arknights-instance-collector.exe) and automatically falls back to the built-in read-only collector if unsupported or blocked.',
+    collectorModes: {
+      auto: 'Auto (prefer enhanced, fallback to read-only)',
+      readonly: 'Read-only only (built-in open-source)',
+      enhanced: 'Enhanced only (no automatic fallback)',
+    },
     collectorPath: 'External collector executable',
-    collectorPathPlaceholder: 'Built-in read-only collector',
+    collectorPathPlaceholder: 'Auto-discover sibling enhanced collector or built-in read-only',
     collectorPathHint:
-      'Optional absolute path to a separate JSONL v5 collector process (--collector); leave empty for the built-in read-only collector. Under Proton, Linux paths are passed as Z: paths. Takes effect on next Start.',
+      'Optional absolute path to a separate JSONL v5 collector process (--collector); leave empty to auto-discover arknights-instance-collector.exe next to the app or use the built-in read-only collector. Under Proton, Linux paths are passed as Z: paths. Takes effect on next Start.',
     restoreDefaults: 'Restore overlay defaults',
     defaultsSaved: 'Overlay defaults saved',
     unsaved: 'Unsaved changes',

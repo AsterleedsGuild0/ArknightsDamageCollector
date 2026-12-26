@@ -23,7 +23,10 @@ pub fn phase(
         _ if paused => "paused",
         _ if read_failed => "delayed",
         Some("Client or data layout unsupported; waiting for a different process.") => "error",
-        Some("Waiting for the authorized read-only worker.") => "starting",
+        Some(
+            "Waiting for the authorized read-only worker."
+            | "Waiting for the authorized enhanced worker.",
+        ) => "starting",
         Some("Waiting for the official Windows client." | crate::capture::MULTIPLE_GAMES) => {
             "waitingGame"
         }

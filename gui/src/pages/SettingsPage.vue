@@ -105,8 +105,21 @@ async function save() {
             :hint="t(live.isMacos ? 'live.captureDirHint' : 'settings.captureDirHint')"
             persistent-hint
           />
-          <v-text-field
+          <v-select
             v-if="!live.isMacos"
+            v-model="settings.draft.collectorMode"
+            class="mt-4"
+            :label="t('settings.collectorMode')"
+            :hint="t('settings.collectorModeHint')"
+            persistent-hint
+            :items="[
+              { title: t('settings.collectorModes.auto'), value: 'auto' },
+              { title: t('settings.collectorModes.readonly'), value: 'readonly' },
+              { title: t('settings.collectorModes.enhanced'), value: 'enhanced' },
+            ]"
+          />
+          <v-text-field
+            v-if="!live.isMacos && settings.draft.collectorMode !== 'readonly'"
             v-model="settings.draft.collectorPath"
             class="mt-4"
             :label="t('settings.collectorPath')"

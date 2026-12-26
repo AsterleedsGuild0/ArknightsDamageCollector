@@ -20,14 +20,41 @@ pub enum RestoreScope {
     Overlay,
 }
 
+/// Strategy for selecting between the bundled read-only collector and an optional enhanced
+/// external collector (`arknights-instance-collector.exe`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CollectorMode {
+    /// Prefer a configured `collectorPath` or sibling `arknights-instance-collector.exe`,
+    /// automatically falling back to the bundled read-only collector on exit codes 10/11.
+    #[default]
+    Auto,
+    /// Always use the bundled read-only collector.
+    Readonly,
+    /// Require the enhanced/external collector without automatic fallback.
+    Enhanced,
+}
+
+impl CollectorMode {
+    pub fn cli_value(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Readonly => Some("readonly"),
+            Self::Enhanced => Some("enhanced"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub overlay: OverlayConfig,
     /// Capture directory for the collector; empty keeps the collector default.
     pub output_dir: String,
-    /// Optional path to an external JSONL collector executable; empty uses the bundled read-only
-    /// collector.
+    /// Strategy for choosing between built-in read-only and optional enhanced collectors.
+    pub collector_mode: CollectorMode,
+    /// Optional path to an external JSONL collector executable; empty auto-discovers a sibling
+    /// enhanced collector in `auto`/`enhanced` mode or uses the bundled read-only collector.
     pub collector_path: String,
     pub language: Language,
     /// Downloads the operator name table when the GUI starts.
@@ -268,6 +295,7 @@ impl Default for Settings {
         Self {
             overlay: Map::new(),
             output_dir: String::new(),
+            collector_mode: CollectorMode::Auto,
             collector_path: String::new(),
             language: Language::System,
             auto_update_operators: true,
@@ -314,6 +342,9 @@ impl Settings {
         let mut args = Vec::new();
         if let Some(collector) = collector {
             args.extend(["--collector".into(), collector]);
+        }
+        if let Some(mode) = self.collector_mode.cli_value() {
+            args.extend(["--collector-mode".into(), mode.into()]);
         }
         if let Some(dir) = output_dir {
             args.extend(["--output-dir".into(), dir]);
@@ -738,6 +769,7 @@ mod tests {
             overlay: serde_json::from_str(r#"{"keepSeconds":30,"widgets":{"meter":{"x":0.2}}}"#)
                 .unwrap(),
             output_dir: "/tmp/captures".into(),
+            collector_mode: CollectorMode::Enhanced,
             collector_path: "/tmp/custom-collector.exe".into(),
             language: Language::SimplifiedChinese,
             auto_update_operators: false,
