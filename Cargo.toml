@@ -1,0 +1,46 @@
+[package]
+name = "arknights-damage-collector"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+members = [".", "overlay/win32", "gui/src-tauri"]
+exclude = ["overlay/win32-probe"]
+
+[dependencies]
+ctrlc = "3.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# static_vcruntime 3.0.0, which tauri-build requires, was published with both README.md and
+# Readme.md, so Cargo cannot unpack it on case-insensitive Windows file systems. This is the
+# commit it was published from: the same sources with one readme.
+[patch.crates-io]
+static_vcruntime = { git = "https://github.com/ChrisDenton/static_vcruntime", rev = "93a57e8d7441031ca685341cb7210f9b9b03e3b6" }

@@ -1,0 +1,87 @@
+[
+  {
+    "name": "Legacy coordinates remain inside",
+    "work": [0, 30, 1600, 900],
+    "items": [
+      {"x": 0.25, "y": 0.2, "size": [180, 140], "at": [600, 220]},
+      {"x": 1, "y": 1, "size": [100, 60], "at": [1100, 640]}
+    ]
+  },
+  {
+    "name": "Both sides use the visible border. Auto prefers the wider side",
+    "work": [-400, 24, 1600, 900],
+    "items": [
+      {"dock": 2, "y": 0.4, "size": [220, 120], "at": [1210, 340]},
+      {"dock": 1, "y": 0.1, "size": [160, 50], "at": [230, 160]},
+      {"dock": 3, "y": 0.5, "size": [260, 140], "at": [130, 400]}
+    ]
+  },
+  {
+    "name": "A dock height overrides the inside height and stays above the taskbar",
+    "work": [0, 30, 1600, 780],
+    "items": [
+      {"dock": 2, "y": 0.25, "dockY": 0.95, "size": [300, 100], "at": [1210, 624]},
+      {"dock": 2, "y": 0.95, "size": [120, 50], "at": [1210, 730]},
+      {"dock": 2, "y": 0.95, "size": [220, 170], "at": [1210, 448]}
+    ]
+  },
+  {
+    "name": "Insufficient space on one side redirects to the opposite side",
+    "work": [0, 180, 1380, 800],
+    "items": [
+      {"dock": 2, "y": 0.05, "size": [210, 80], "at": [180, 180]},
+      {"dock": 3, "y": 0.1, "size": [110, 44], "at": [280, 266]}
+    ]
+  },
+  {
+    "name": "Full screen restores inside coordinates without using dockY",
+    "work": [396, 70, 1204, 700],
+    "items": [
+      {"dock": 1, "x": 0.4, "y": 0.3, "dockY": 0.9, "size": [200, 60], "at": [720, 280]},
+      {"dock": 3, "x": 0.7, "y": 0, "size": [160, 40], "at": [960, 100]}
+    ]
+  },
+  {
+    "name": "Work area extends beyond the monitor on both sides of a maximized game",
+    "monitor": [396, 0, 1204, 900],
+    "work": [0, 30, 1920, 900],
+    "items": [
+      {"dock": 2, "x": 0.25, "y": 0.3, "size": [220, 140], "at": [600, 280]},
+      {"dock": 1, "x": 0.1, "y": 0.1, "size": [200, 40], "at": [480, 160]},
+      {"dock": 3, "x": 0.6, "y": 0.2, "size": [260, 170], "at": [880, 220]}
+    ]
+  },
+  {
+    "name": "The right edge of the monitor forces a switch to the available left side",
+    "monitor": [40, 0, 1204, 800],
+    "work": [0, 80, 1920, 770],
+    "items": [
+      {"dock": 2, "x": 0.1, "y": 0.3, "size": [200, 100], "at": [190, 280]}
+    ]
+  },
+  {
+    "name": "Disjoint work and monitor rectangles fall back inside",
+    "monitor": [0, 0, 1600, 900],
+    "work": [1600, 0, 3000, 900],
+    "items": [
+      {"dock": 2, "x": 0.2, "y": 0.1, "size": [240, 120], "at": [560, 160]}
+    ]
+  },
+  {
+    "name": "Overflow fills the opposite column and finally falls back inside",
+    "work": [0, 40, 1600, 520],
+    "items": [
+      {"dock": 1, "y": 0.1, "size": [360, 320], "at": [30, 160]},
+      {"dock": 1, "y": 0.2, "size": [300, 220], "at": [1210, 220]},
+      {"dock": 1, "x": 0.5, "y": 0.5, "size": [260, 260], "at": [800, 400]}
+    ]
+  },
+  {
+    "name": "Out of range docking preferences remain inside",
+    "work": [0, 30, 1600, 900],
+    "items": [
+      {"dock": 9, "x": 0.1, "y": 0.6, "size": [200, 80], "at": [480, 460]},
+      {"dock": 1, "y": 0.25, "dockY": 3, "size": [130, 50], "at": [260, 250]}
+    ]
+  }
+]

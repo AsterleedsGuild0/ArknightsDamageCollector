@@ -1,0 +1,9 @@
+/target/
+/dist/
+/overlay/win32-probe/target/
+/gui/node_modules/
+/gui/dist/
+/gui/.dist-*/
+/gui/src-tauri/gen/
+/captures/
+*.jsonl
