@@ -1,0 +1,18 @@
+{
+  "build": {
+    "beforeBuildCommand": "bash ../macos/prepare-tauri.sh"
+  },
+  "bundle": {
+    "targets": ["app"],
+    "externalBin": [
+      "../../macos/build/tauri/MacOS/NativeBridge",
+      "../../macos/build/tauri/MacOS/DamageCollector"
+    ],
+    "resources": {
+      "../../macos/build/tauri/MacOSRuntime/": "MacOSRuntime/"
+    },
+    "macOS": {
+      "minimumSystemVersion": "13.0"
+    }
+  }
+}
