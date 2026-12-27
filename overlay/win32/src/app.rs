@@ -2,6 +2,7 @@
 //! observations follow the collector; widget painting and game-window placement have their own clock.
 use crate::{
     camera::Camera,
+    camera_file::FileCameraHost,
     camera_link::Link,
     capture::{self, Board, UnitTile},
     collector::Collector,
@@ -142,32 +143,68 @@ pub fn main() {
     let (camera_token, camera_link) = Link::create(config.camera_hz)
         .unwrap_or_else(|error| fail(&text::cannot_create_camera_link(error)));
     camera_link.set_enabled(config.widgets.heads.enabled);
-    let collector = Collector::spawn(
-        &collector_exe,
-        &output,
-        &config,
-        camera_token,
-        options.allow_uac,
-        move || {
-            wake(thread_id);
-        },
-    )
-    .unwrap_or_else(|error| fail(&text::cannot_start(&collector_exe, error)));
+    let builtin = self_exe.with_file_name(crate::protocol::COLLECTOR_EXE);
+    let (collector, camera_file, wine_enhanced_fallback, fallback_collector, initial_kind) =
+        if options.external_feed {
+            let cam_file = options.camera_file.as_deref().map(|path| {
+                let host = FileCameraHost::open(path, config.camera_hz)
+                    .unwrap_or_else(|error| fail(&text::cannot_create_camera_link(error)));
+                host.set_enabled(config.widgets.heads.enabled);
+                host
+            });
+            let (tier2, tier3) = match options.collector_mode {
+                options::CollectorMode::Auto => {
+                    if collector_exe != builtin && collector_exe.is_file() {
+                        (Some(collector_exe), plan.fallback)
+                    } else {
+                        (None, builtin.is_file().then_some(builtin))
+                    }
+                }
+                options::CollectorMode::Enhanced => {
+                    let tier2 = options
+                        .collector
+                        .is_some()
+                        .then_some(collector_exe)
+                        .filter(|p| p.is_file());
+                    (tier2, None)
+                }
+                options::CollectorMode::Readonly => (None, builtin.is_file().then_some(builtin)),
+            };
+            (Collector::external(), cam_file, tier2, tier3, "nativeHook")
+        } else {
+            let kind = collector_kind_for_exe(&collector_exe, wine);
+            let child = Collector::spawn(
+                &collector_exe,
+                &output,
+                &config,
+                camera_token,
+                options.allow_uac,
+                move || {
+                    wake(thread_id);
+                },
+            )
+            .unwrap_or_else(|error| fail(&text::cannot_start(&collector_exe, error)));
+            (child, None, None, plan.fallback, kind)
+        };
+    let mut live_output = capture::LiveOutput::default();
+    live_output.set_collector_kind(Some(initial_kind));
     let now = Instant::now();
     let mut app = App {
         commands: commands(thread_id, options.live),
         wine,
         live: options.live,
         paused: None,
-        live_output: capture::LiveOutput::default(),
+        live_output,
         collector,
-        fallback_collector: plan.fallback,
+        wine_enhanced_fallback,
+        fallback_collector,
         fallback_code: None,
         output,
         camera_token,
         allow_uac: options.allow_uac,
         thread_id,
         camera_link,
+        camera_file,
         problem: None,
         board: Board::new(keep(&config)),
         sample: Board::sample(),
@@ -255,6 +292,8 @@ struct App {
     paused: Option<Board>,
     live_output: capture::LiveOutput,
     collector: Collector,
+    /// Optional Tier-2 Wine/Proton enhanced `.exe` tried when Tier-1 native Linux ELF is denied.
+    wine_enhanced_fallback: Option<PathBuf>,
     fallback_collector: Option<PathBuf>,
     /// Exit code of the enhanced collector that triggered automatic read-only fallback;
     /// translated on demand (follows live `Command::Lang` changes) and cleared as soon as the
@@ -265,6 +304,8 @@ struct App {
     allow_uac: bool,
     thread_id: u32,
     camera_link: Link,
+    /// Optional `ADC3` file-backed 60 Hz camera host active while `--external-feed` runs.
+    camera_file: Option<FileCameraHost>,
     /// A pipe failure. Drain the child so a more specific final diagnostic can take precedence.
     problem: Option<String>,
     board: Board,
@@ -342,6 +383,8 @@ impl App {
                         },
                     )
                     .unwrap_or_else(|error| fail(&text::cannot_start(&fallback_exe, error)));
+                    self.live_output
+                        .set_collector_kind(Some(collector_kind_for_exe(&fallback_exe, self.wine)));
                     self.fallback_code = Some(code);
                     self.rebuild = true;
                     self.emit_live();
@@ -382,8 +425,17 @@ impl App {
     fn tick(&mut self, mut place: bool) -> bool {
         let mut publish = false;
         while let Ok(command) = self.commands.try_recv() {
-            if self.stop_by.is_none() {
-                place = true;
+            let is_feed = matches!(
+                command,
+                Command::FeedEntry(_)
+                    | Command::FeedState(_)
+                    | Command::FeedFallback(_)
+                    | Command::FeedExit(_)
+            );
+            if self.stop_by.is_none() || is_feed {
+                if !is_feed {
+                    place = true;
+                }
                 publish |= self.apply(command);
             }
         }
@@ -395,21 +447,42 @@ impl App {
             publish |= changed;
         }
 
-        let mut entry = self.collector.next_entry();
         let status_due = now >= self.next_status;
         let board_due = self.board.next_deadline().is_some_and(|due| now >= due);
-        if status_due || board_due || entry.is_some() || self.collector.input_drained() {
-            let had_tiles = self.board.placement().is_some();
-            let changed = self.collector.poll(&mut self.board, now);
-            if self.fallback_code.is_some() && self.collector.has_state() {
-                self.fallback_code = None;
-                self.rebuild = true;
-                publish = true;
+        let mut entry = if self.collector.is_external() {
+            if status_due
+                || board_due
+                || self.collector.has_pending_external_events()
+                || self.collector.input_drained()
+            {
+                let had_tiles = self.board.placement().is_some();
+                let changed = self.collector.poll(&mut self.board, now);
+                if self.fallback_code.is_some() && self.collector.has_state() {
+                    self.fallback_code = None;
+                    self.rebuild = true;
+                    publish = true;
+                }
+                self.hide_lost_tiles(had_tiles);
+                publish |= changed;
+                self.rebuild |= changed;
             }
-            self.hide_lost_tiles(had_tiles);
-            publish |= changed;
-            self.rebuild |= changed;
-        }
+            self.collector.next_entry()
+        } else {
+            let entry = self.collector.next_entry();
+            if status_due || board_due || entry.is_some() || self.collector.input_drained() {
+                let had_tiles = self.board.placement().is_some();
+                let changed = self.collector.poll(&mut self.board, now);
+                if self.fallback_code.is_some() && self.collector.has_state() {
+                    self.fallback_code = None;
+                    self.rebuild = true;
+                    publish = true;
+                }
+                self.hide_lost_tiles(had_tiles);
+                publish |= changed;
+                self.rebuild |= changed;
+            }
+            entry
+        };
 
         let mut count = 0;
         let mut backlog = false;
@@ -435,6 +508,13 @@ impl App {
             if count == LIVE_BATCH || now.elapsed() >= LIVE_BUDGET {
                 backlog = true;
                 break;
+            }
+            if self.collector.is_external() {
+                let had_tiles = self.board.placement().is_some();
+                let changed = self.collector.poll(&mut self.board, now);
+                self.hide_lost_tiles(had_tiles);
+                publish |= changed;
+                self.rebuild |= changed;
             }
             entry = self.collector.next_entry();
         }
@@ -521,8 +601,14 @@ impl App {
         }
         if config.camera_hz != self.config.camera_hz {
             self.camera_link.set_hz(config.camera_hz);
+            if let Some(cf) = &self.camera_file {
+                cf.set_hz(config.camera_hz);
+            }
         }
         self.camera_link.set_enabled(config.widgets.heads.enabled);
+        if let Some(cf) = &self.camera_file {
+            cf.set_enabled(config.widgets.heads.enabled);
+        }
         if config.refresh_hz != self.config.refresh_hz {
             self.next_frame = now;
         }
@@ -577,7 +663,91 @@ impl App {
                 self.rebuild = true;
                 return true;
             }
-            Command::Quit => self.stop(None),
+            Command::FeedEntry(line) => {
+                if self.collector.is_external() {
+                    self.collector.push_external_entry(&line);
+                }
+            }
+            Command::FeedState(line) => {
+                if self.collector.is_external() {
+                    self.collector.push_external_state(line);
+                }
+            }
+            Command::FeedFallback(code) => {
+                if self.collector.is_external() {
+                    if self.stop_by.is_some() {
+                        self.collector.mark_external_exit(code);
+                    } else {
+                        if let Some(cf) = self.camera_file.take() {
+                            cf.invalidate();
+                        }
+                        self.camera_link.invalidate();
+                        if code == Some(crate::protocol::EXIT_HOOK_DENIED)
+                            && let Some(wine_hook) = self.wine_enhanced_fallback.take()
+                        {
+                            eprintln!(
+                                "Native Linux hook denied; switching to Wine/Proton hook collector."
+                            );
+                            let tid = self.thread_id;
+                            self.collector = Collector::spawn(
+                                &wine_hook,
+                                &self.output,
+                                &self.config,
+                                self.camera_token,
+                                self.allow_uac,
+                                move || {
+                                    wake(tid);
+                                },
+                            )
+                            .unwrap_or_else(|error| fail(&text::cannot_start(&wine_hook, error)));
+                            self.live_output.set_collector_kind(Some(collector_kind_for_exe(
+                                &wine_hook,
+                                self.wine,
+                            )));
+                            self.rebuild = true;
+                            return true;
+                        } else if let Some(fallback_exe) = self.fallback_collector.take() {
+                            eprintln!("{}", text::collector_fallback_notice(code));
+                            let tid = self.thread_id;
+                            self.collector = Collector::spawn(
+                                &fallback_exe,
+                                &self.output,
+                                &self.config,
+                                self.camera_token,
+                                self.allow_uac,
+                                move || {
+                                    wake(tid);
+                                },
+                            )
+                            .unwrap_or_else(|error| {
+                                fail(&text::cannot_start(&fallback_exe, error))
+                            });
+                            self.live_output.set_collector_kind(Some(collector_kind_for_exe(
+                                &fallback_exe,
+                                self.wine,
+                            )));
+                            self.fallback_code = Some(code);
+                            self.rebuild = true;
+                            return true;
+                        } else {
+                            self.collector.mark_external_exit(code);
+                        }
+                    }
+                }
+            }
+            Command::FeedExit(code) => {
+                if self.collector.is_external() {
+                    self.collector.mark_external_exit(code);
+                }
+            }
+            Command::Quit => {
+                self.stop(None);
+                // When stdin itself reached EOF, no external `feed-exit` can follow; let the
+                // overlay finish cleanly without waiting out `STOP_GRACE`.
+                if self.collector.is_external() {
+                    self.collector.mark_external_exit(Some(0));
+                }
+            }
             Command::ShowGame => {
                 // A second client may have started since we cached the widget target.
                 if self.collector.notice(&self.board) != Some(capture::MULTIPLE_GAMES)
@@ -784,10 +954,13 @@ impl App {
             common.enabled && common.position.dock != config::Dock::Inside
         });
         let space = docked.then(|| game::dock_space(game.hwnd)).flatten();
+        let wine = self.wine;
         let fit = |id, natural: Option<&Picture>| match (space, natural) {
-            (Some(area), Some(picture)) => {
-                area.compact_widths(self.config.common(id).position.dock, picture.width)
-            }
+            (Some(area), Some(picture)) => area
+                .compact_widths(self.config.common(id).position.dock, picture.width)
+                .map(|limit| {
+                    limit.and_then(|w| if wine { floor_wine_limit(w) } else { Some(w) })
+                }),
             _ => [None; 2],
         };
         // A horizontal drag or a game window move may change the available width
@@ -846,6 +1019,7 @@ impl App {
                     board
                 },
                 edit: self.edit,
+                wine: self.wine,
                 status: &status,
                 status_dot,
             };
@@ -855,7 +1029,12 @@ impl App {
                 if *id == WidgetId::Curve
                     && natural.as_ref().is_some_and(|p| p.width > client_width)
                 {
-                    natural = scene.picture(*id, base, Some(client_width), &mut self.painter);
+                    let max_w = if self.wine {
+                        floor_wine_limit(client_width).unwrap_or(client_width)
+                    } else {
+                        client_width
+                    };
+                    natural = scene.picture(*id, base, Some(max_w), &mut self.painter);
                 }
                 let compact = fit(*id, natural.as_ref()).map(|limit| {
                     limit.and_then(|width| scene.picture(*id, base, Some(width), &mut self.painter))
@@ -926,7 +1105,10 @@ impl App {
                     Camera::battle(
                         placement,
                         board.local_seat(),
-                        self.camera_link.latest(*key),
+                        self.camera_file
+                            .as_ref()
+                            .map(|cf| cf.latest(*key))
+                            .unwrap_or_else(|| self.camera_link.latest(*key)),
                         client.right - client.left,
                         client.bottom - client.top,
                     )
@@ -1034,11 +1216,53 @@ fn wait_until(deadline: Instant, timer: Option<&OwnedHandle>) {
     unsafe { MsgWaitForMultipleObjects(0, null(), 0, ms, QS_ALLINPUT) };
 }
 
+fn collector_kind_for_exe(exe: &std::path::Path, wine: bool) -> &'static str {
+    let name = exe.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if name.eq_ignore_ascii_case(crate::protocol::COLLECTOR_EXE) {
+        "readonly"
+    } else if name.eq_ignore_ascii_case(crate::protocol::ENHANCED_COLLECTOR_EXE) {
+        if wine { "wineHook" } else { "hook" }
+    } else {
+        "custom"
+    }
+}
+
+const WINE_DIM_STEP: i32 = 30;
+
+/// Floors a constrained dock/client width limit down to a multiple of `WINE_DIM_STEP` so compact
+/// docked widgets stay `<= free[side]` and never trigger perpetual rebuilds against `fit()`.
+fn floor_wine_limit(width: i32) -> Option<i32> {
+    let aligned = (width / WINE_DIM_STEP) * WINE_DIM_STEP;
+    (aligned >= 96).then_some(aligned)
+}
+
+/// Aligns layered-window dimensions to multiples of 30 px under Wine so common fractional Wayland
+/// scales (`1.0×`, `1.25×`, `1.5×`, `2.0×`, `2.5×`, `3.0×` in Niri/`xwayland-satellite`) map to
+/// exact integer viewports without 1-pixel `ConfigureNotify` ping-pong resizes or DMA-BUF
+/// stride/height mismatches, while also absorbing minor digit-width jitter.
+fn align_wine_picture(picture: &mut Picture) {
+    let old_width = picture.width;
+    let new_width = ((old_width.max(1) + WINE_DIM_STEP - 1) / WINE_DIM_STEP) * WINE_DIM_STEP;
+    let new_height = ((picture.height.max(1) + WINE_DIM_STEP - 1) / WINE_DIM_STEP) * WINE_DIM_STEP;
+    if new_width != old_width {
+        for op in &mut picture.ops {
+            if let view::Op::Fill(rect, _) = op
+                && rect.right == old_width
+            {
+                rect.right = new_width;
+            }
+        }
+    }
+    picture.width = new_width;
+    picture.height = new_height;
+}
+
 /// What the widgets are built from.
 struct Scene<'a> {
     config: &'a Config,
     board: &'a Board,
     edit: bool,
+    wine: bool,
     status: &'a str,
     status_dot: Option<config::Rgba>,
 }
@@ -1089,6 +1313,9 @@ impl Scene<'_> {
                 painter,
             );
         }
+        if self.wine {
+            align_wine_picture(&mut picture);
+        }
         Some(picture)
     }
 
@@ -1106,6 +1333,9 @@ impl Scene<'_> {
                 picture.background =
                     config::Rgba::or(&cfg.background, config::Rgba::rgb(16, 20, 24));
                 picture.opacity = (cfg.opacity * 255.0).round() as u8;
+                if self.wine {
+                    align_wine_picture(&mut picture);
+                }
                 Some((unit, picture))
             })
             .collect()

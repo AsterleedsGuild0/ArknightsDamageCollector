@@ -1,5 +1,16 @@
 <script setup lang="ts">
-import { mdiChartBar, mdiCog, mdiPlay, mdiPause, mdiTune, mdiCheck, mdiPulse } from '@mdi/js';
+import {
+  mdiChartBar,
+  mdiCog,
+  mdiEyeOutline,
+  mdiLightningBolt,
+  mdiPlay,
+  mdiPause,
+  mdiTune,
+  mdiCheck,
+  mdiPulse,
+} from '@mdi/js';
+import type { CollectorKind, CollectorMode } from './api';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useTheme } from 'vuetify';
@@ -47,6 +58,42 @@ const statusText = computed(() => {
 
 const settings = useSettingsStore();
 const operators = useOperatorsStore();
+
+const configuredMode = computed<CollectorMode>(
+  () => settings.saved?.collectorMode ?? settings.draft?.collectorMode ?? 'auto',
+);
+const activeCollectorKind = computed<CollectorKind | null>(() => {
+  if (!overlay.running) return null;
+  return live.snapshot.collectorKind ?? overlay.collectorKind;
+});
+const collectorBadgeText = computed(() => {
+  if (activeCollectorKind.value) {
+    return t(`settings.collectorKinds.${activeCollectorKind.value}`);
+  }
+  return t(`settings.collectorModesShort.${configuredMode.value}`);
+});
+const collectorBadgeIcon = computed(() => {
+  const kind = activeCollectorKind.value;
+  if (kind === 'readonly' || (!kind && configuredMode.value === 'readonly')) {
+    return mdiEyeOutline;
+  }
+  return mdiLightningBolt;
+});
+const collectorBadgeColor = computed(() => {
+  const kind = activeCollectorKind.value;
+  if (!kind) return undefined;
+  if (kind === 'nativeHook' || kind === 'hook') return 'success';
+  if (kind === 'wineHook') return 'info';
+  return 'secondary';
+});
+const collectorBadgeTitle = computed(() => {
+  const configured = t(`settings.collectorModesShort.${configuredMode.value}`);
+  if (activeCollectorKind.value) {
+    const actual = t(`settings.collectorKinds.${activeCollectorKind.value}`);
+    return `${t('settings.collectorActiveTooltip', { actual, configured })} · ${t('settings.collectorBadgeClickHint')}`;
+  }
+  return `${configured} · ${t('settings.collectorBadgeClickHint')}`;
+});
 
 function openSettings(tab: 'operators' | 'capture') {
   settingsTab.value = tab;
@@ -101,7 +148,26 @@ onUnmounted(() => {
           </nav>
           <span v-else class="font-weight-medium">{{ t('pages.settings') }}</span>
 
-          <v-chip class="session-status" :title="statusText" :color="statusColor" size="small">
+          <v-chip
+            v-if="!live.isMacos"
+            class="collector-mode-chip"
+            size="small"
+            variant="tonal"
+            :color="collectorBadgeColor"
+            :prepend-icon="collectorBadgeIcon"
+            :title="collectorBadgeTitle"
+            @click="openSettings('capture')"
+          >
+            {{ collectorBadgeText }}
+          </v-chip>
+
+          <v-chip
+            class="session-status"
+            :class="{ 'session-status--paired': !live.isMacos }"
+            :title="statusText"
+            :color="statusColor"
+            size="small"
+          >
             <span class="text-truncate">{{ statusText }}</span>
           </v-chip>
           <v-btn
@@ -216,10 +282,18 @@ onUnmounted(() => {
   box-shadow: var(--card-shadow);
   font-weight: 600;
 }
+.collector-mode-chip {
+  margin-left: auto;
+  flex-shrink: 0;
+  cursor: pointer;
+}
 .session-status {
   min-width: 0;
   margin-left: auto;
   flex-shrink: 1;
+}
+.session-status--paired {
+  margin-left: 0;
 }
 .session-status :deep(.v-chip__content) {
   min-width: 0;

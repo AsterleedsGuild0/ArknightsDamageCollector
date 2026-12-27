@@ -102,6 +102,18 @@ impl Output {
         Ok(read)
     }
 
+    /// Consumes one complete line pushed from an external host-managed collector (`--external-feed`).
+    pub fn push_line(&mut self, raw: &str, board: &mut Board, now: Instant) {
+        Self::line(
+            raw.as_bytes(),
+            true,
+            &mut self.latest,
+            &mut self.stream,
+            board,
+            now,
+        );
+    }
+
     fn line(
         raw: &[u8],
         complete: bool,

@@ -5,7 +5,12 @@ use crate::{
     config::Rgba,
     view::{Align, Font, Measure, Op, Picture, Rect},
 };
-use std::{collections::HashMap, ffi::c_void, io, ptr::null_mut};
+use std::{
+    collections::HashMap,
+    ffi::c_void,
+    io,
+    ptr::{null, null_mut},
+};
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT, SIZE},
     Graphics::Gdi::{
@@ -87,12 +92,16 @@ impl Painter {
     }
 
     /// Paints `picture` into the layered window at `at`, with `holes` in bitmap coordinates.
+    /// Passes `NULL` for `pptDst`/`psize` when unchanged to avoid triggering redundant X11
+    /// `XConfigureWindow` / `xwayland-satellite` surface reconfigurations under Wine.
     pub fn paint(
         &mut self,
         hwnd: HWND,
         picture: &Picture,
         at: (i32, i32),
         holes: &[Rect],
+        resize: bool,
+        reposition: bool,
     ) -> io::Result<()> {
         let (width, height) = (picture.width, picture.height);
         let background = Rgba {
@@ -217,15 +226,17 @@ impl Painter {
                 SourceConstantAlpha: 255,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
+            let dst = POINT { x: at.0, y: at.1 };
+            let size = SIZE {
+                cx: width,
+                cy: height,
+            };
             let screen = GetDC(null_mut());
             let ok = UpdateLayeredWindow(
                 hwnd,
                 screen,
-                &POINT { x: at.0, y: at.1 },
-                &SIZE {
-                    cx: width,
-                    cy: height,
-                },
+                if reposition || resize { &dst } else { null() },
+                &size,
                 self.dc,
                 &POINT { x: 0, y: 0 },
                 0,
@@ -324,6 +335,28 @@ unsafe fn fill(dc: HDC, rect: &Rect, color: Rgba) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn update_layered_window_handles_steady_state_repaint_and_reposition() {
+        crate::widget::register().ok();
+        let window = crate::widget::Window::create().expect("create layered window");
+        let mut painter = super::Painter::new().expect("create painter");
+        let pic = crate::view::Picture {
+            width: 120,
+            height: 60,
+            background: crate::config::Rgba::rgb(16, 20, 24),
+            opacity: 220,
+            ops: Vec::new(),
+        };
+        painter
+            .paint(window.hwnd(), &pic, (10, 20), &[], true, true)
+            .expect("initial paint with resize=true");
+        painter
+            .paint(window.hwnd(), &pic, (10, 20), &[], false, false)
+            .expect("steady-state paint with resize=false, reposition=false");
+        painter
+            .paint(window.hwnd(), &pic, (30, 40), &[], false, true)
+            .expect("move paint with resize=false, reposition=true");
+    }
     use super::*;
 
     #[test]

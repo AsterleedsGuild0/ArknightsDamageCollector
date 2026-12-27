@@ -216,14 +216,14 @@ pub fn fitted_meter(
     let hps_only = hps && !show_damage;
     let both_modes = show_damage && hps;
 
-    let all_rows = board.rows();
+    let all_rows = board.display_rows();
     let ordered: Vec<capture::Row> = if hps_only {
         let mut healers: Vec<capture::Row> = all_rows
             .into_iter()
             .filter(|row| row.healing > 0.0 || row.hps.is_some_and(|rate| rate > 0.0))
             .collect();
         if healers.is_empty() {
-            healers = board.rows();
+            healers = board.display_rows();
         }
         healers.sort_by(|a, b| {
             b.healing
@@ -332,9 +332,15 @@ pub fn fitted_meter(
         .iter()
         .map(|row| {
             let base_name = text::operator(&row.key);
-            let copies = board.unit_copies(&row.key);
-            let name = if copies > 1 {
-                format!("{base_name} ×{copies}")
+            let name = if let Some(index) = row.instance_index {
+                format!("{base_name} #{index}")
+            } else if row.card_uid.is_none() {
+                let copies = board.unit_copies(&row.key);
+                if copies > 1 {
+                    format!("{base_name} ×{copies}")
+                } else {
+                    base_name.to_owned()
+                }
             } else {
                 base_name.to_owned()
             };
@@ -2575,6 +2581,8 @@ mod tests {
         let row = capture::Row {
             estimated: false,
             key: "char_test".into(),
+            card_uid: None,
+            instance_index: None,
             damage: 12_345.4,
             share: 0.254,
             average_dps: Some(1_000.0),

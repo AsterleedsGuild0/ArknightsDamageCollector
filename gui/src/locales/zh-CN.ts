@@ -202,16 +202,32 @@ const zhCN: Messages = {
       '填写绝对路径；留空则使用采集器默认目录。在 Proton 下，Linux 路径会以 Z: 路径传给采集器。',
     collectorMode: '采集器模式',
     collectorModeHint:
-      '自动模式会优先使用同目录或指定路径的增强采集器（arknights-instance-collector.exe），在客户端未适配或权限受限时自动切回内置只读采集器。',
+      '自动模式会优先使用同目录或指定路径的增强采集器（arknights-instance-collector / .exe），在客户端未适配或权限受限时自动切回内置只读采集器。保存后若正在采集会自动平滑重启生效。',
     collectorModes: {
       auto: '自动（优先增强采集器，失败回退只读）',
       readonly: '仅只读（强制使用内置开源采集器）',
       enhanced: '仅增强（不自动回退）',
     },
+    collectorModesShort: {
+      auto: '自动模式',
+      readonly: '只读模式',
+      enhanced: '增强模式',
+    },
+    collectorKinds: {
+      nativeHook: '原生 Hook',
+      wineHook: 'Wine Hook',
+      hook: '增强 Hook',
+      readonly: '只读',
+      custom: '外置采集器',
+    },
+    collectorBadgeClickHint: '点击前往采集设置',
+    collectorActiveTooltip: '当前实际运行：{actual} · 配置策略：{configured}',
+    enhancedUnavailableHint:
+      '未检测到外置增强采集器文件（同目录或指定路径），暂不可切换为仅增强模式。',
     collectorPath: '外置采集器可执行文件',
     collectorPathPlaceholder: '自动探测同目录增强采集器或内置只读采集器',
     collectorPathHint:
-      '可选：填写独立 JSONL v5 采集器进程的绝对路径（--collector）；留空将自动探测同目录的 arknights-instance-collector.exe，未找到则使用内置只读采集器。在 Proton 下，Linux 路径会以 Z: 路径传给浮窗。下次启动生效。',
+      '可选：填写独立 JSONL v5 采集器进程的绝对路径（--collector）；留空将自动探测同目录的 arknights-instance-collector / .exe，未找到则使用内置只读采集器。保存后若正在采集会自动平滑重启生效。',
     restoreDefaults: '恢复浮窗默认配置',
     defaultsSaved: '已保存浮窗默认配置',
     unsaved: '有未保存的更改',

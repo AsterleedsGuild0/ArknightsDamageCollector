@@ -12,6 +12,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub fn validate_collector(_overlay: &Path, _settings: &Settings) -> Result<(), Error> {
+    Ok(())
+}
+
+pub fn has_enhanced_collector(_overlay: &Path, _custom_path: Option<&Path>) -> bool {
+    false
+}
+
 pub fn overlay_path() -> Result<PathBuf, Error> {
     let executable = std::env::current_exe().map_err(Error::start)?;
     if let Some(macos_dir) = executable.parent() {
@@ -188,6 +196,10 @@ impl Overlay {
 
     pub fn collector(&self) -> &Path {
         &self.collector
+    }
+
+    pub fn collector_kind(&self) -> &'static str {
+        "readonly"
     }
 
     pub fn program(&self) -> &str {

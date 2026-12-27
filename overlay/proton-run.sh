@@ -14,7 +14,31 @@ esac
 env_of() { tr '\0' '\n' < "/proc/$pid/environ"; }
 runner=$(env_of | awk -F= '$1=="STEAM_COMPAT_TOOL_PATHS"{print substr($0, index($0,"=")+1)}')
 runner=${runner%%:*}
+wine_bin=""
+if [[ -n "$runner" && -x "$runner/files/bin/wine" ]]; then
+  wine_bin="$runner/files/bin/wine"
+else
+  wine_loader=$(env_of | awk -F= '$1=="WINELOADER"{print substr($0, index($0,"=")+1); exit}')
+  wine_env=$(env_of | awk -F= '$1=="WINE"{print substr($0, index($0,"=")+1); exit}')
+  if [[ -n "$wine_loader" && -x "$wine_loader" ]]; then
+    wine_bin="$wine_loader"
+  elif [[ -n "$wine_env" && -x "$wine_env" ]]; then
+    wine_bin="$wine_env"
+  else
+    exe_dir=$(dirname -- "$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)")
+    for cand in "$exe_dir/wine" "$exe_dir/wine64" "$exe_dir/../bin/wine" "$exe_dir/../bin/wine64" /usr/bin/wine; do
+      if [[ -x "$cand" ]]; then
+        wine_bin="$cand"
+        break
+      fi
+    done
+  fi
+fi
+if [[ -z "$wine_bin" ]]; then
+  echo "could not locate wine binary for Arknights.exe (pid $pid)" >&2
+  exit 1
+fi
 mapfile -t vars < <(env_of | awk -F= '
   $1 ~ /^(WINE[A-Z_]*|DISPLAY|WAYLAND_DISPLAY|XDG_RUNTIME_DIR|HOME|LANG|LC_ALL)$/ &&
   $1 !~ /^(WINESERVERSOCKET|WINEPRELOADRESERVE|WINELOADERNOEXEC|WINEDEBUG)$/')
-exec env -i "${vars[@]}" PATH=/usr/bin:/bin WINEDEBUG="${WINEDEBUG:--all}" "$runner/files/bin/wine" "$@"
+exec env -i "${vars[@]}" PATH=/usr/bin:/bin WINEDEBUG="${WINEDEBUG:--all}" "$wine_bin" "$@"

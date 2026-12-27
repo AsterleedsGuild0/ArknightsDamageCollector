@@ -106,6 +106,11 @@ pub struct Options {
     /// Emit `live <json>` presentation snapshots on stdout for the GUI.
     pub live: bool,
     pub initial_update: bool,
+    /// Receive collector snapshots/state from a host-managed external process (e.g. native Linux
+    /// ELF hook collector) over `feed-*` stdin commands instead of spawning a Win32 child first.
+    pub external_feed: bool,
+    /// Path to an `ADC3` file-backed 60 Hz camera link shared with a native Linux collector.
+    pub camera_file: Option<PathBuf>,
 }
 
 /// Returns `Ok(None)` for `--help`.
@@ -120,6 +125,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
         operators: None,
         live: false,
         initial_update: false,
+        external_feed: false,
+        camera_file: None,
     };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -133,6 +140,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
             Some("--allow-uac") => options.allow_uac = true,
             Some("--live") => options.live = true,
             Some("--initial-update") => options.initial_update = true,
+            Some("--external-feed") => options.external_feed = true,
+            Some("--camera-file") => options.camera_file = Some(value()?.into()),
             Some("--collector") => options.collector = Some(value()?.into()),
             Some("--collector-mode") => {
                 options.collector_mode = value()?
@@ -181,6 +190,14 @@ pub enum Command {
     Pause,
     Resume,
     ShowGame,
+    /// External host-managed collector JSONL snapshot line (`--external-feed`).
+    FeedEntry(String),
+    /// External host-managed collector stderr / `adc-state` line (`--external-feed`).
+    FeedState(String),
+    /// External collector exited with a fallback code (10/11); switch to Wine `.exe` fallback.
+    FeedFallback(Option<i32>),
+    /// External collector exited cleanly or fatally (no fallback).
+    FeedExit(Option<i32>),
     /// The launcher's command pipe closed; standalone stdin EOF is not a stop request.
     Quit,
 }
@@ -206,6 +223,24 @@ pub fn command(line: &str) -> Option<Result<Command, String>> {
             "off" => Some(Ok(Command::Edit(false))),
             _ => None,
         },
+        "feed-entry" if !argument.is_empty() => Some(Ok(Command::FeedEntry(argument.to_owned()))),
+        "feed-state" if !argument.is_empty() => Some(Ok(Command::FeedState(argument.to_owned()))),
+        "feed-fallback" => {
+            let code = if argument == "none" {
+                None
+            } else {
+                Some(argument.parse::<i32>().ok()?)
+            };
+            Some(Ok(Command::FeedFallback(code)))
+        }
+        "feed-exit" => {
+            let code = if argument == "none" {
+                None
+            } else {
+                Some(argument.parse::<i32>().ok()?)
+            };
+            Some(Ok(Command::FeedExit(code)))
+        }
         _ => None,
     }
 }
@@ -235,6 +270,41 @@ mod tests {
         let parsed = parse([OsString::from("--live")]).unwrap().unwrap();
         assert!(parsed.live);
         assert!(!parsed.initial_update);
+        assert!(!parsed.external_feed);
+        assert!(parsed.camera_file.is_none());
+
+        let ext = parse(
+            [
+                "--live",
+                "--external-feed",
+                "--camera-file",
+                r"Z:\tmp\adc-cam.bin",
+            ]
+            .map(OsString::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(ext.external_feed);
+        assert_eq!(ext.camera_file, Some(PathBuf::from(r"Z:\tmp\adc-cam.bin")));
+        assert_eq!(
+            command("feed-entry {\"version\":5}\n"),
+            Some(Ok(Command::FeedEntry("{\"version\":5}".into())))
+        );
+        assert_eq!(
+            command("feed-state Waiting for the official Windows client."),
+            Some(Ok(Command::FeedState(
+                "Waiting for the official Windows client.".into()
+            )))
+        );
+        assert_eq!(
+            command("feed-fallback 11"),
+            Some(Ok(Command::FeedFallback(Some(11))))
+        );
+        assert_eq!(
+            command("feed-fallback none"),
+            Some(Ok(Command::FeedFallback(None)))
+        );
+        assert_eq!(command("feed-exit 0"), Some(Ok(Command::FeedExit(Some(0)))));
     }
 
     #[test]

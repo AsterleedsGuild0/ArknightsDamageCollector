@@ -6,6 +6,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod camera;
+mod camera_file;
 #[cfg(windows)]
 pub use adc_core::camera_link;
 mod capture;

@@ -172,6 +172,10 @@ impl Placement {
 pub struct Row {
     /// The operator's key, such as `char_143_ghost`.
     pub key: String,
+    /// Deployed instance card UID when reported by an instance-aware collector.
+    pub card_uid: Option<u32>,
+    /// 1-based copy slot (`#1`, `#2`, ...) when an operator has multiple local instances.
+    pub instance_index: Option<usize>,
     pub estimated: bool,
     pub damage: f64,
     /// Of the round's damage by all operators.
@@ -1158,6 +1162,8 @@ impl Board {
                 });
                 Row {
                     key: key.clone(),
+                    card_uid: None,
+                    instance_index: None,
                     estimated: last.estimated,
                     damage,
                     share: if sum_damage > 0.0 {
@@ -1245,6 +1251,8 @@ impl Board {
         };
         Some(Row {
             key: inst.key.clone(),
+            card_uid: Some(card_uid),
+            instance_index: None,
             estimated: last.estimated,
             damage,
             share: if sum_damage > 0.0 {
@@ -1267,6 +1275,55 @@ impl Board {
             true_damage: inst.counters.true_damage.max(0.0),
             elemental: inst.counters.elemental.max(0.0),
         })
+    }
+
+    /// Rows for the meter widget and GUI table: when an instance-aware collector reports
+    /// per-instance figures (`latest_instances`), each local copy is emitted as its own row
+    /// (with stable `#1`/`#2` numbering by `card_uid` whenever an operator has 2+ local copies).
+    /// Read-only collectors with empty `latest_instances` keep operator-aggregated `rows()`.
+    pub fn display_rows(&self) -> Vec<Row> {
+        if self.latest_instances.is_empty() || self.local_seat.is_none() {
+            return self.rows();
+        }
+        let mut uids_by_key: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+        for (&(seat, uid), inst) in &self.latest_instances {
+            if self.local_seat.is_none_or(|local| local == seat) {
+                uids_by_key.entry(inst.key.clone()).or_default().insert(uid);
+            }
+        }
+        for unit in self.local_units() {
+            if let Some(uid) = unit.card_uid {
+                uids_by_key.entry(unit.key.clone()).or_default().insert(uid);
+            }
+        }
+        let mut rows = Vec::new();
+        let mut covered_keys = BTreeSet::new();
+        for (&(seat, uid), inst) in &self.latest_instances {
+            if self.local_seat.is_some_and(|local| local != seat) {
+                continue;
+            }
+            if let Some(mut row) = self.instance_row(seat, uid) {
+                if let Some(uids) = uids_by_key.get(&inst.key)
+                    && uids.len() > 1
+                {
+                    row.instance_index = uids.iter().position(|&u| u == uid).map(|i| i + 1);
+                }
+                covered_keys.insert(inst.key.clone());
+                rows.push(row);
+            }
+        }
+        for row in self.rows() {
+            if !covered_keys.contains(&row.key) {
+                rows.push(row);
+            }
+        }
+        rows.sort_by(|a, b| {
+            b.damage
+                .total_cmp(&a.damage)
+                .then_with(|| a.key.cmp(&b.key))
+                .then_with(|| a.card_uid.cmp(&b.card_uid))
+        });
+        rows
     }
 
     /// Operator rows paired with their deployed tiles for head labels. A frame with per-instance
@@ -1315,6 +1372,8 @@ struct WireSnapshot {
     archive_only: bool,
     phase: &'static str,
     detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    collector_kind: Option<&'static str>,
     revision: u64,
     observed_at: Option<f64>,
     game_seconds: Option<f64>,
@@ -1337,6 +1396,8 @@ struct WireSnapshot {
 struct WireRow {
     id: String,
     name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    card_uid: Option<u32>,
     total: f64,
     average_dps: Option<f64>,
     recent_dps: Option<f64>,
@@ -1355,9 +1416,13 @@ struct WireRow {
 pub struct LiveOutput {
     last: Option<WireSnapshot>,
     paused_at: Option<Position>,
+    collector_kind: Option<&'static str>,
 }
 
 impl LiveOutput {
+    pub fn set_collector_kind(&mut self, kind: Option<&'static str>) {
+        self.collector_kind = kind;
+    }
     pub fn emit(
         &mut self,
         board: &mut Board,
@@ -1405,6 +1470,7 @@ impl LiveOutput {
     ) -> Option<String> {
         let revision = self.last.as_ref().map_or(0, |last| last.revision);
         let mut payload = live_snapshot(board, phase, detail, revision, operator_name);
+        payload.collector_kind = self.collector_kind;
         if self.last.as_ref() == Some(&payload) {
             return None;
         }
@@ -1428,8 +1494,13 @@ impl LiveOutput {
         payload.recent_dps = rate(None, false);
         payload.recent_hps = rate(None, true);
         for row in &mut payload.rows {
-            row.recent_dps = rate(Some(&row.id), false);
-            row.recent_hps = rate(Some(&row.id), true);
+            if let (Some(uid), Some(seat)) = (row.card_uid, board.local_seat) {
+                row.recent_dps = instance_rate_for(&board.samples, at, (seat, uid), false);
+                row.recent_hps = instance_rate_for(&board.samples, at, (seat, uid), true);
+            } else {
+                row.recent_dps = rate(Some(&row.id), false);
+                row.recent_hps = rate(Some(&row.id), true);
+            }
         }
         let line = Self::encode(&payload)?;
         last.revision = payload.revision;
@@ -1449,6 +1520,7 @@ impl LiveOutput {
         }
         let last = self.last.as_mut()?;
         let mut payload = live_snapshot(board, "paused", None, last.revision + 1, operator_name);
+        payload.collector_kind = self.collector_kind;
         payload.archive_only = true;
         payload.group_state = Some("lastObserved");
         let line = Self::encode(&payload)?;
@@ -1503,16 +1575,28 @@ fn live_snapshot(
         Some("lastObserved")
     };
     let rows: Vec<WireRow> = board
-        .rows()
+        .display_rows()
         .into_iter()
+        .take(128)
         .map(|row| {
             let mut name = operator_name(&row.key);
             if name.is_empty() || name.len() > 1024 || name.chars().any(char::is_control) {
                 name.clone_from(&row.key);
             }
+            // Always key instance-aware rows by `char_X#<uid>` so mid-round copy additions or
+            // settlement board teardown never mutate `row.id` (preserving GUI peaks & sparklines).
+            let id = match row.card_uid {
+                Some(uid) => format!("{}#{uid}", row.key),
+                None => row.key,
+            };
+            let name = match row.instance_index {
+                Some(index) => format!("{name} #{index}"),
+                None => name,
+            };
             WireRow {
-                id: row.key,
+                id,
                 name,
+                card_uid: row.card_uid,
                 total: clean(row.damage),
                 average_dps: clean_opt(row.average_dps),
                 recent_dps: if !show_rates {
@@ -1539,6 +1623,7 @@ fn live_snapshot(
         archive_only: board.archive_only,
         phase,
         detail,
+        collector_kind: None,
         revision,
         estimated: has_rows.then(|| board.estimated()),
         rate_segment: board.rate_segment,
@@ -3370,5 +3455,56 @@ mod tests {
             let mut input = Input::default();
             assert!(input.feed(&line, |_| {}).is_err(), "accepted invalid {bad}");
         }
+    }
+
+    #[test]
+    fn display_rows_split_duplicate_local_instances_with_stable_numbering() {
+        let mut board = Board::new(None);
+        let now = Instant::now();
+        let ev = fixture::event(1, 1, Phase::Capturing);
+        let mut row = fixture::frame(ev, 2.0, 450.0);
+        row["local_seat"] = 1.into();
+        row["operators"] = serde_json::json!({
+            "char_103_angel": {"physical": 450.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0},
+            "char_002_amiya": {"physical": 0.0, "arts": 200.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0}
+        });
+        row["instances"] = serde_json::json!([
+            {"key": "char_103_angel", "card_uid": 102, "player_index": 1, "physical": 300.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0},
+            {"key": "char_103_angel", "card_uid": 101, "player_index": 1, "physical": 150.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0},
+            {"key": "char_002_amiya", "card_uid": 201, "player_index": 1, "physical": 0.0, "arts": 200.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0},
+            {"key": "char_103_angel", "card_uid": 999, "player_index": 2, "physical": 900.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0}
+        ]);
+        board.follow(ev, now);
+        let mut input = Input::default();
+        input
+            .feed(format!("{row}\n").as_bytes(), |entry| board.observe(entry, now))
+            .unwrap();
+
+        let rows = board.display_rows();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].key, "char_103_angel");
+        assert_eq!(rows[0].card_uid, Some(102));
+        assert_eq!(rows[0].instance_index, Some(2));
+        assert_eq!(rows[0].damage, 300.0);
+
+        assert_eq!(rows[1].key, "char_002_amiya");
+        assert_eq!(rows[1].card_uid, Some(201));
+        assert_eq!(rows[1].instance_index, None);
+        assert_eq!(rows[1].damage, 200.0);
+
+        assert_eq!(rows[2].key, "char_103_angel");
+        assert_eq!(rows[2].card_uid, Some(101));
+        assert_eq!(rows[2].instance_index, Some(1));
+        assert_eq!(rows[2].damage, 150.0);
+
+        let snap = live_snapshot(&board, "live", None, 1, |k| k.to_owned());
+        assert_eq!(snap.rows[0].id, "char_103_angel#102");
+        assert_eq!(snap.rows[0].name, "char_103_angel #2");
+        assert_eq!(snap.rows[0].card_uid, Some(102));
+        assert_eq!(snap.rows[1].id, "char_002_amiya#201");
+        assert_eq!(snap.rows[1].name, "char_002_amiya");
+        assert_eq!(snap.rows[2].id, "char_103_angel#101");
+        assert_eq!(snap.rows[2].name, "char_103_angel #1");
+        assert_eq!(snap.rows[2].card_uid, Some(101));
     }
 }

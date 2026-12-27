@@ -111,7 +111,11 @@ impl Session {
 #[serde(tag = "state", rename_all = "camelCase")]
 enum OverlayStatus {
     Stopped,
-    Running { editing: bool },
+    Running {
+        editing: bool,
+        #[serde(rename = "collectorKind")]
+        collector_kind: &'static str,
+    },
     Exited(Exit),
 }
 
@@ -170,6 +174,16 @@ struct SavedForm {
 
 /// Saves the form. Only placed coordinates changed from `base` reach the running overlay.
 #[tauri::command]
+fn enhanced_collector_available(collector_path: String) -> bool {
+    let Ok(overlay) = launcher::overlay_path() else {
+        return false;
+    };
+    let trimmed = collector_path.trim();
+    let custom = (!trimmed.is_empty()).then(|| Path::new(trimmed));
+    launcher::has_enhanced_collector(&overlay, custom)
+}
+
+#[tauri::command]
 async fn save_settings(
     app: AppHandle,
     session: State<'_, Session>,
@@ -179,6 +193,9 @@ async fn save_settings(
     undo: Option<u64>,
 ) -> Result<SavedForm, Error> {
     settings.validate()?;
+    if settings.collector_mode == settings::CollectorMode::Enhanced {
+        launcher::validate_collector(&launcher::overlay_path()?, &settings)?;
+    }
     let path = settings_path(&app)?;
     let mut lifecycle = lock(&session.lifecycle);
     let (update, revision, sequence, layout) =
@@ -214,17 +231,13 @@ fn record_layout(app: &AppHandle, path: &Path, report: LayoutReport) {
     }
 }
 
-/// Starts the overlay with the saved settings, in the language the GUI shows, so that the overlay
-/// never detects a different system language (under Proton it sees the game's locale). A switch
-/// made while this start waits for or holds `lifecycle` takes effect instead of `language`.
-#[tauri::command]
-async fn start_overlay(
-    app: AppHandle,
-    session: State<'_, Session>,
+fn start_overlay_locked(
+    app: &AppHandle,
+    session: &Session,
+    lifecycle: &mut Option<Input>,
     language: Language,
 ) -> Result<(), Error> {
     *lock(&session.language) = language;
-    let mut lifecycle = lock(&session.lifecycle);
     let previous = {
         let mut current = lock(&session.overlay);
         if let Some(overlay) = current.as_mut()
@@ -240,10 +253,10 @@ async fn start_overlay(
         session.cleanup(previous)?;
     }
     // The first usable name table; the GUI shows the damaged ones it passed over.
-    let names = operators::current(&operators_path(&app)?, operators::bundled().as_deref())
+    let names = operators::current(&operators_path(app)?, operators::bundled().as_deref())
         .table
         .map(|table| table.path);
-    let path = settings_path(&app)?;
+    let path = settings_path(app)?;
     let (settings, revision, started) = {
         let mut order = lock(&session.settings);
         let settings = Settings {
@@ -276,6 +289,20 @@ async fn start_overlay(
     Ok(())
 }
 
+/// Starts the overlay with the saved settings, in the language the GUI shows, so that the overlay
+/// never detects a different system language (under Proton it sees the game's locale). A switch
+/// made while this start waits for or holds `lifecycle` takes effect instead of `language`.
+#[tauri::command]
+async fn start_overlay(
+    app: AppHandle,
+    session: State<'_, Session>,
+    language: Language,
+) -> Result<(), Error> {
+    let mut lifecycle = lock(&session.lifecycle);
+    start_overlay_locked(&app, &session, &mut lifecycle, language)
+}
+
+
 /// Returns once the overlay and the collector are gone; a start waits for that.
 #[tauri::command]
 async fn stop_overlay(session: State<'_, Session>) -> Result<(), Error> {
@@ -304,6 +331,7 @@ fn overlay_status(session: State<'_, Session>) -> Result<OverlayStatus, Error> {
     Ok(match status {
         None => OverlayStatus::Running {
             editing: overlay.editing,
+            collector_kind: overlay.collector_kind(),
         },
         Some(status) => OverlayStatus::Exited(Exit {
             id: overlay.id(),
@@ -464,6 +492,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             load_settings,
             save_settings,
+            enhanced_collector_available,
             start_overlay,
             stop_overlay,
             overlay_status,
