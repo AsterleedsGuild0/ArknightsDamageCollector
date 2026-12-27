@@ -311,9 +311,10 @@ impl Settings {
         if self.output_dir().is_some_and(|dir| !dir.is_absolute()) {
             return Err(Error::RelativeCaptureDir);
         }
-        // macOS neither shows nor uses this field, so a Windows path in copied settings must
-        // not block saving or starting there.
+        // macOS and Readonly mode neither show nor use this field, so a relative or cross-OS
+        // path left in settings must not block saving or starting read-only collection.
         if !cfg!(target_os = "macos")
+            && self.collector_mode != CollectorMode::Readonly
             && self
                 .collector_path()
                 .is_some_and(|path| !path.is_absolute())
@@ -821,6 +822,16 @@ mod tests {
         } else {
             assert!(matches!(relative, Err(Error::RelativeCollectorPath)));
         }
+        // Readonly hides and ignores `collector_path`, so an invalid hidden value must not block.
+        assert!(
+            Settings {
+                collector_mode: CollectorMode::Readonly,
+                collector_path: "--collector".into(),
+                ..Settings::default()
+            }
+            .validate()
+            .is_ok()
+        );
         assert!(
             Settings {
                 collector_path: std::env::temp_dir()
