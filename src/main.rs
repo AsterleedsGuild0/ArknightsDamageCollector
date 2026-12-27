@@ -147,9 +147,12 @@ fn run() -> io::Result<()> {
     match parse_args(env::args_os().skip(1))? {
         Invocation::Help => {
             println!(
-                "Usage: arknights-damage-collector [--output-dir <directory>] [--sample-hz <1-100>] [--allow-uac | --no-uac]\n\n\
+                "Usage: arknights-damage-collector [--output-dir <directory>] [--sample-hz <1-100>] [--record-captures]\n\
+                 \t[--allow-coexist] [--allow-uac | --no-uac]\n\n\
                  Records validated {} damage frames locally in batches. Ctrl+C flushes and stops.\n\
                  --sample-hz: target battle samples per second (default 20).\n\
+                 --record-captures: enable disk JSONL archiving when launched by the overlay.\n\
+                 --allow-coexist: skip the single-instance mutex for A/B debugging (requires explicit --output-dir).\n\
                  Default output: %LOCALAPPDATA%\\ArknightsDamageCollector\\captures\n\
                  UAC may be requested once for a read-only worker if Windows denies the verified game's read handle.\n\
                  By default, this is allowed only when stdin, stdout and stderr are all terminals.\n\

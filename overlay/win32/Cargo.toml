@@ -7,7 +7,7 @@ license = "MIT"
 publish = false
 
 [dependencies]
-adc-core = { git = "https://github.com/AsterleedsGuild0/adc-core.git", rev = "a5eed35b1d93423999828ab0b7f82859d9894062" }
+adc-core = { git = "https://github.com/AsterleedsGuild0/adc-core.git", rev = "a7a84f2f46c55066df6cd3a43b0ef42a1dde2ecd" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 

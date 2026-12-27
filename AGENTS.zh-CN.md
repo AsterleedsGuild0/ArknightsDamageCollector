@@ -136,14 +136,8 @@ scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版
 
 |路径|职责|
 |---|---|
-|`src/main.rs`|平台限制、参数解析、`run`/`collect` 循环、`Monitor`、`Consent`、单实例互斥体|
-|`src/windows.rs`|进程发现、客户端身份校验（PE、Authenticode）、`Game` 连接、基于 `ReadProcessMemory` 的 `Memory` 实现|
-|`src/battle.rs`|布局常量、`Memory` trait、`Decoder`、结构与稳定性校验|
-|`src/battle/garrison.rs`|Windows PC 2.8.01 卫戍协议状态机、己方出战、结算与棋子归属|
-|`src/worker.rs`、`src/sampling.rs`|`Message`、分类、提权 `serve` 循环、独立读取线程、定时与有界传输|
-|`src/camera_link.rs`|通过会话内私有共享内存传输最新镜头。仅在管道认证后将随机令牌传给提权进程。投影前匹配流、分组和布阵，不能用匹配键代替归属校验。|
-|`src/uac.rs`|提权检测、`runas` 启动、命名管道和就绪事件、握手、消息分帧|
-|`src/record.rs`|`Frame`/`OperatorDamage`/`OperatorInstance`、含 `UnitTile` 条目和 `CameraPose` 的可选 `Board`、`RoundHistory`、`Recorder`、JSONL v5 的 `Entry`|
+|`src/main.rs`|平台限制、参数解析、`run`/`collect` 循环、`Monitor`、`Consent`、单实例互斥体（转发 `adc_core::camera_link`）|
+|`AsterleedsGuild0/adc-core`（`adc-core` git 依赖，MIT）|共享核心模块：`protocol`（JSONL v5 常量与降级退出码 `10`/`11`）、`record`（`Frame`/`Board`/`RoundHistory`/`Recorder`）、`battle` + `battle::garrison`（2.8.01 解码器、`StatsMode`、`BoardMode`）、`stream`、`worker`、`sampling`、`camera_link`、`clients`、`windows`（PE/Authenticode 校验）、`mutex` 与 `uac`（鉴权命名管道提权）|
 |`README.md`、`README.zh-CN.md`|用户文档（英文、简体中文）：用法、UAC 行为、组件及 JSONL v5 字段表；两份内容保持一致|
 |`LICENSE`、`THIRD-PARTY-NOTICES.txt`|项目采用 MIT 许可证（各 `Cargo.toml` 和 `gui/package.json` 的 `license`）。声明文件列出移植或随包分发的第三方内容（镜头模型、MAA 名称表；macOS 应用另见 `macos/THIRD-PARTY-NOTICES.txt`）。两个发布脚本都运行 `scripts/third-party-licenses.js <output> <target>=<packages>...` 生成 `THIRD-PARTY-LICENSES.txt`：各程序在其目标平台上链接的 crate（取自 `cargo metadata --filter-platform` 的普通依赖，不含过程宏和构建脚本）以及前端 `dependencies` 及其全部依赖的许可证；某个依赖既没有许可名称也没有许可文件时脚本失败；包内不带许可文件的依赖（少数 crate，如 `webview2-com`）会连同许可名称、仓库和发布时的修订号单独列出，并注明未收录其许可文本。许可文件从包内任意位置收集，因为有的只适用于包的一部分；`gui/tests/licenses.test.js`（由 `bun test tests` 运行；它让 Cargo 离线解析本机目标，因此需要本机构建 GUI 时已下载的 crate，或先运行 `cargo fetch --locked`）检查其中一个位于 crate 根目录之下的文件。`dist-linux.sh` 另把 llvm-mingw 的许可证放为 `LLVM-MINGW-LICENSE.txt`。两个发布脚本都把这两个文件和 `MAA-OPERATORS-LICENSE.txt` 一起放进发行包；移植或随包分发新内容时要补充条目|
 |`AGENTS.md`、`AGENTS.zh-CN.md`|本指南的英文版和简体中文版；两份内容保持一致|

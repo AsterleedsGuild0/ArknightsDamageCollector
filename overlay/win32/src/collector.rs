@@ -125,6 +125,10 @@ impl Collector {
         self.exit.filter(|_| self.drained)
     }
 
+    pub fn has_state(&self) -> bool {
+        self.output.has_state()
+    }
+
     pub fn notice(&self, board: &Board) -> Option<&str> {
         self.output.notice(board)
     }

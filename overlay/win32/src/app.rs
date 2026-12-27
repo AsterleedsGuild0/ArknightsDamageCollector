@@ -162,7 +162,7 @@ pub fn main() {
         live_output: capture::LiveOutput::default(),
         collector,
         fallback_collector: plan.fallback,
-        fallback_notice: None,
+        fallback_code: None,
         output,
         camera_token,
         allow_uac: options.allow_uac,
@@ -256,7 +256,10 @@ struct App {
     live_output: capture::LiveOutput,
     collector: Collector,
     fallback_collector: Option<PathBuf>,
-    fallback_notice: Option<String>,
+    /// Exit code of the enhanced collector that triggered automatic read-only fallback;
+    /// translated on demand (follows live `Command::Lang` changes) and cleared as soon as the
+    /// read-only fallback emits its first `adc-state` event or snapshot.
+    fallback_code: Option<Option<i32>>,
     output: PathBuf,
     camera_token: [u8; 16],
     allow_uac: bool,
@@ -324,8 +327,8 @@ impl App {
                     && crate::protocol::is_fallback_exit_code(exit.code())
                     && let Some(fallback_exe) = self.fallback_collector.take()
                 {
-                    let notice = text::collector_fallback_notice(exit.code()).to_owned();
-                    eprintln!("{notice}");
+                    let code = exit.code();
+                    eprintln!("{}", text::collector_fallback_notice(code));
                     self.camera_link.invalidate();
                     let tid = self.thread_id;
                     self.collector = Collector::spawn(
@@ -339,7 +342,7 @@ impl App {
                         },
                     )
                     .unwrap_or_else(|error| fail(&text::cannot_start(&fallback_exe, error)));
-                    self.fallback_notice = Some(notice);
+                    self.fallback_code = Some(code);
                     self.rebuild = true;
                     self.emit_live();
                     continue;
@@ -398,6 +401,11 @@ impl App {
         if status_due || board_due || entry.is_some() || self.collector.input_drained() {
             let had_tiles = self.board.placement().is_some();
             let changed = self.collector.poll(&mut self.board, now);
+            if self.fallback_code.is_some() && self.collector.has_state() {
+                self.fallback_code = None;
+                self.rebuild = true;
+                publish = true;
+            }
             self.hide_lost_tiles(had_tiles);
             publish |= changed;
             self.rebuild |= changed;
@@ -408,6 +416,7 @@ impl App {
         while let Some(result) = entry {
             match result {
                 Ok(entry) => {
+                    self.fallback_code = None;
                     let had_tiles = self.board.placement().is_some();
                     self.board.observe(entry, now);
                     self.hide_lost_tiles(had_tiles);
@@ -581,11 +590,15 @@ impl App {
         false
     }
 
+    fn fallback_notice_text(&self) -> Option<&'static str> {
+        self.fallback_code.map(text::collector_fallback_notice)
+    }
+
     fn live_phase(&self) -> (&'static str, Option<String>) {
         let raw = self
             .collector
             .notice(&self.board)
-            .or(self.fallback_notice.as_deref());
+            .or_else(|| self.fallback_notice_text());
         crate::status::live_phase(
             &self.board,
             self.game.is_some(),
@@ -791,10 +804,8 @@ impl App {
             self.rebuild = false;
             self.base = base;
             self.client_width = client_width;
-            let notice = self
-                .collector
-                .notice(&self.board)
-                .or(self.fallback_notice.as_deref());
+            let fallback_notice = self.fallback_code.map(text::collector_fallback_notice);
+            let notice = self.collector.notice(&self.board).or(fallback_notice);
             let phase = crate::status::phase(
                 &self.board,
                 true,
@@ -810,9 +821,9 @@ impl App {
             )
             .unwrap_or_else(|| {
                 if self.collector.notice(&self.board).is_none()
-                    && let Some(fallback) = &self.fallback_notice
+                    && let Some(fallback) = fallback_notice
                 {
-                    fallback.clone()
+                    fallback.to_owned()
                 } else {
                     self.collector.status(&self.board).into_owned()
                 }
