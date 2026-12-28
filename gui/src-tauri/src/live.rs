@@ -88,6 +88,8 @@ pub struct Row {
     pub true_damage: f64,
     pub elemental: f64,
     pub share: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub healing_share: Option<f64>,
 }
 
 impl Snapshot {
@@ -170,11 +172,13 @@ impl Snapshot {
                         row.healing,
                         row.average_hps,
                         row.recent_hps,
+                        row.healing_share,
                     ]
                     .into_iter()
                     .flatten()
                     .all(number)
                     && row.share <= 1.000001
+                    && row.healing_share.is_none_or(|v| v <= 1.000001)
             })
     }
 }
@@ -1141,6 +1145,15 @@ mod tests {
         assert_eq!(legacy.recent_dps, None);
         assert_eq!(legacy.total_healing, None);
         assert_eq!(legacy.rows[0].healing, None);
+        assert_eq!(legacy.rows[0].healing_share, None);
+
+        // Wire `healingShare` passes validation within [0, 1] and rejects out-of-range values.
+        let mut with_hs = decoded.clone();
+        with_hs.rows[0].healing_share = Some(102.0 / 202.0);
+        assert!(with_hs.valid());
+        let mut bad_hs = decoded.clone();
+        bad_hs.rows[0].healing_share = Some(1.05);
+        assert!(!bad_hs.valid());
 
         let feed = Feed::default();
         let generation = feed.begin(1);

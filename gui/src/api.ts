@@ -190,6 +190,7 @@ export interface LiveRow {
   trueDamage: number;
   elemental: number;
   share: number;
+  healingShare?: number | null;
 }
 
 export interface LiveSnapshot {

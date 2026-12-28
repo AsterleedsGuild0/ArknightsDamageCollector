@@ -2,7 +2,13 @@ import { expect, mock, test } from 'bun:test';
 import { createPinia, setActivePinia } from 'pinia';
 import { nextTick, ref } from 'vue';
 import { linePath, smoothingBucket } from '../src/linePath';
-import { operatorLines, sessionAction, useLiveSorting, useRetention } from '../src/liveControls';
+import {
+  operatorLines,
+  rowHealingShare,
+  sessionAction,
+  useLiveSorting,
+  useRetention,
+} from '../src/liveControls';
 import {
   dockModes,
   fillOverlay,
@@ -2172,4 +2178,19 @@ test('bucketed smooth lines follow the game clock and keep the exact ends', () =
   // Scrolling the window drops old samples but leaves the remaining buckets' means in place.
   const later = linePath(points.slice(20), 1);
   expect(later).toContain(d.split(' C')[3].split(' ').slice(-2).join(' '));
+});
+
+test('rowHealingShare prefers overlay healingShare over aggregate totalHealing and falls back for legacy feeds', () => {
+  const rowA = { healing: 102, healingShare: 102 / 202 };
+  const rowB = { healing: 100, healingShare: 100 / 202 };
+  const shareA = rowHealingShare(rowA, 200);
+  const shareB = rowHealingShare(rowB, 200);
+  expect(shareA).toBeCloseTo(102 / 202, 9);
+  expect(shareB).toBeCloseTo(100 / 202, 9);
+  expect(shareA + shareB).toBeCloseTo(1.0, 9);
+
+  // macOS / legacy rows without healingShare keep aggregate totalHealing division.
+  expect(rowHealingShare({ healing: 150 }, 300)).toBeCloseTo(0.5, 9);
+  expect(rowHealingShare({ healing: 0 }, 0)).toBe(0);
+  expect(rowHealingShare({ healing: null }, 300)).toBeNull();
 });

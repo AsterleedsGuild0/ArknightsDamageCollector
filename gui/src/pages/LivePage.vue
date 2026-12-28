@@ -18,7 +18,13 @@ import { useTheme } from 'vuetify';
 import { copyText, type LiveRow } from '../api';
 import { errorText } from '../i18n';
 import { linePath, smoothingBucket, type LinePoint } from '../linePath';
-import { operatorLines, useLiveSorting, type DamageTypeKey, type SortKey } from '../liveControls';
+import {
+  operatorLines,
+  rowHealingShare,
+  useLiveSorting,
+  type DamageTypeKey,
+  type SortKey,
+} from '../liveControls';
 import { overlayDefaults, type CurveStyle } from '../overlayConfig';
 import { TREND_SECONDS, useLiveStore, type LiveTrendPoint } from '../stores/live';
 import { useSettingsStore } from '../stores/settings';
@@ -229,9 +235,7 @@ function formatAxisRate(value: number): string {
 }
 
 function healingShare(row: LiveRow): number | null {
-  const total = viewSnapshot.value.totalHealing;
-  if (row.healing === null || total === null) return null;
-  return total > 0 ? row.healing / total : 0;
+  return rowHealingShare(row, viewSnapshot.value.totalHealing);
 }
 
 function operatorPeakDps(id: string): number | null {

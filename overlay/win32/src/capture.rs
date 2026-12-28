@@ -1471,6 +1471,8 @@ struct WireRow {
     true_damage: f64,
     elemental: f64,
     share: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    healing_share: Option<f64>,
 }
 
 /// Deduplicates display updates independently of unfinished observations during pause.
@@ -1684,6 +1686,7 @@ fn live_snapshot(
                 true_damage: clean(row.true_damage),
                 elemental: clean(row.elemental),
                 share: clean(row.share).min(1.0),
+                healing_share: Some(clean(row.healing_share).min(1.0)),
             }
         })
         .collect();
@@ -3655,6 +3658,36 @@ mod tests {
         assert!((sum2 - 1.0).abs() < 1e-9);
         assert!((rows2[0].share - 102.0 / 202.0).abs() < 1e-9);
         assert!((rows2[1].share - 100.0 / 202.0).abs() < 1e-9);
+
+        // Mixed healing reconciliation: A & B aggregates 100/100 (damage/healing); instance
+        // healing 102 (accepted within tolerance) vs 20 (rejected -> falls back to 100).
+        // Wire snapshot keeps authoritative totalHealing = 200 while rows carry unified
+        // healingShare over displayed sum 202 (102/202 + 100/202 == 1.0, matching overlay).
+        let mut mixed_heal = Board::new(None);
+        let mut r3 = fixture::frame(ev, 5.0, 200.0);
+        r3["local_seat"] = 1.into();
+        r3["operators"] = serde_json::json!({
+            "char_a": {"physical": 100.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 100.0},
+            "char_b": {"physical": 100.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 100.0}
+        });
+        r3["instances"] = serde_json::json!([
+            {"key": "char_a", "card_uid": 1, "player_index": 1, "physical": 100.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 102.0},
+            {"key": "char_b", "card_uid": 2, "player_index": 1, "physical": 100.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 20.0}
+        ]);
+        mixed_heal.follow(ev, now);
+        let mut in3 = Input::default();
+        in3.feed(format!("{r3}\n").as_bytes(), |entry| {
+            mixed_heal.observe(entry, now)
+        })
+        .unwrap();
+        let snap3 = live_snapshot(&mixed_heal, "live", None, 1, |k| k.to_owned());
+        assert_eq!(snap3.total_healing, Some(200.0));
+        assert_eq!(snap3.rows.len(), 2);
+        let hs_a = snap3.rows[0].healing_share.expect("row A healing_share");
+        let hs_b = snap3.rows[1].healing_share.expect("row B healing_share");
+        assert!((hs_a - 102.0 / 202.0).abs() < 1e-9);
+        assert!((hs_b - 100.0 / 202.0).abs() < 1e-9);
+        assert!((hs_a + hs_b - 1.0).abs() < 1e-9);
     }
 
     #[test]
