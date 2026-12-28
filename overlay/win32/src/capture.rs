@@ -464,6 +464,18 @@ impl Board {
         }
     }
 
+    /// Retires any unpublished observation of the active round into the pending archive queue
+    /// before replacing the collector process, matching normal round-rollover archival (even
+    /// when the display is paused on an unsettled round).
+    pub fn retire_for_switch(&mut self) {
+        if let Some(id) = self.round
+            && let Some(endpoint) = self.endpoint(id)
+        {
+            self.queue_endpoint(self.display_round, endpoint);
+            self.unpublished = false;
+        }
+    }
+
     /// Starts a fresh board for a replacement collector process (such as an automatic fallback),
     /// isolating per-process stream/sequence/round watermarks and displayed rows while keeping
     /// GUI round numbering monotonic, chart colors consistent, and rate segments separated.
@@ -1349,6 +1361,23 @@ impl Board {
             if !covered_keys.contains(&row.key) {
                 rows.push(row);
             }
+        }
+        // Recompute shares across the final displayed rows using one unified denominator so
+        // mixed accepted/rejected keys and within-tolerance differences never yield mismatched
+        // denominators or shares summing past 100%.
+        let displayed_damage: f64 = rows.iter().map(|r| r.damage).sum();
+        let displayed_healing: f64 = rows.iter().map(|r| r.healing).sum();
+        for row in &mut rows {
+            row.share = if displayed_damage > 0.0 {
+                (row.damage / displayed_damage).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            row.healing_share = if displayed_healing > 0.0 {
+                (row.healing / displayed_healing).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
         }
         rows.sort_by(|a, b| {
             b.damage
@@ -3580,6 +3609,52 @@ mod tests {
         assert_eq!(rows[1].damage, 100.0);
         let share_sum: f64 = rows.iter().map(|r| r.share).sum();
         assert!((share_sum - 1.0).abs() < 1e-9);
+
+        // Mixed reconciliation case 1: A matches (100 == 100), B mismatches (150 != 100).
+        // Both displayed rows must share one denominator (200 -> 50% + 50%, not 40% + 50%).
+        let mut mixed1 = Board::new(None);
+        let mut r1 = fixture::frame(ev, 3.0, 200.0);
+        r1["local_seat"] = 1.into();
+        r1["operators"] = serde_json::json!({
+            "char_a": {"physical": 100.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0},
+            "char_b": {"physical": 100.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0}
+        });
+        r1["instances"] = serde_json::json!([
+            {"key": "char_a", "card_uid": 1, "player_index": 1, "physical": 100.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0},
+            {"key": "char_b", "card_uid": 2, "player_index": 1, "physical": 150.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0}
+        ]);
+        mixed1.follow(ev, now);
+        let mut in1 = Input::default();
+        in1.feed(format!("{r1}\n").as_bytes(), |entry| mixed1.observe(entry, now))
+            .unwrap();
+        let rows1 = mixed1.display_rows();
+        assert_eq!(rows1.len(), 2);
+        assert!((rows1[0].share - 0.5).abs() < 1e-9);
+        assert!((rows1[1].share - 0.5).abs() < 1e-9);
+
+        // Mixed reconciliation case 2: A within tolerance (102 vs 100), B rejected (20 vs 100).
+        // Displayed rows are 102 and 100 -> unified denominator 202, sum == 100% (not 101%).
+        let mut mixed2 = Board::new(None);
+        let mut r2 = fixture::frame(ev, 4.0, 200.0);
+        r2["local_seat"] = 1.into();
+        r2["operators"] = serde_json::json!({
+            "char_a": {"physical": 100.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0},
+            "char_b": {"physical": 100.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0}
+        });
+        r2["instances"] = serde_json::json!([
+            {"key": "char_a", "card_uid": 1, "player_index": 1, "physical": 102.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0},
+            {"key": "char_b", "card_uid": 2, "player_index": 1, "physical": 20.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0}
+        ]);
+        mixed2.follow(ev, now);
+        let mut in2 = Input::default();
+        in2.feed(format!("{r2}\n").as_bytes(), |entry| mixed2.observe(entry, now))
+            .unwrap();
+        let rows2 = mixed2.display_rows();
+        assert_eq!(rows2.len(), 2);
+        let sum2: f64 = rows2.iter().map(|r| r.share).sum();
+        assert!((sum2 - 1.0).abs() < 1e-9);
+        assert!((rows2[0].share - 102.0 / 202.0).abs() < 1e-9);
+        assert!((rows2[1].share - 100.0 / 202.0).abs() < 1e-9);
     }
 
     #[test]
@@ -3650,5 +3725,93 @@ mod tests {
         assert!(parsed[0]["revision"].as_u64().unwrap() < parsed[1]["revision"].as_u64().unwrap());
         assert!(parsed[1]["revision"].as_u64().unwrap() < parsed[2]["revision"].as_u64().unwrap());
         assert!(parsed[2]["rateSegment"].as_u64().unwrap() > parsed[0]["rateSegment"].as_u64().unwrap());
+    }
+
+    #[test]
+    fn paused_unsettled_round_retires_to_archive_once_before_collector_switch() {
+        let now = Instant::now();
+        let mut live_out = LiveOutput::default();
+        let mut emitted = Vec::new();
+        let mut board = Board::new(None);
+        let mut input = Input::default();
+
+        // Round 7 reaches 600, then user pauses display.
+        let ev1 = fixture::event(1, 7, Phase::Capturing);
+        let f600 = fixture::frame(ev1, 10.0, 600.0);
+        board.follow(ev1, now);
+        input
+            .feed(format!("{f600}\n").as_bytes(), |entry| board.observe(entry, now))
+            .unwrap();
+        live_out.emit(&mut board, None, ("live", None), |k| k.to_owned(), |l| emitted.push(l));
+
+        let paused = board.freeze();
+        live_out.emit(
+            &mut board,
+            Some(&paused),
+            ("paused", None),
+            |k| k.to_owned(),
+            |l| emitted.push(l),
+        );
+
+        // While paused, unsettled Round 7 frame 700 arrives, then fallback switches collector.
+        let ev2 = fixture::event(2, 7, Phase::Capturing);
+        let f700 = fixture::frame(ev2, 12.0, 700.0);
+        board.follow(ev2, now);
+        input
+            .feed(format!("{f700}\n").as_bytes(), |entry| board.observe(entry, now))
+            .unwrap();
+        live_out.emit(
+            &mut board,
+            Some(&paused),
+            ("paused", None),
+            |k| k.to_owned(),
+            |l| emitted.push(l),
+        );
+
+        // Retire before swapping boards (as `App::switch_collector` does).
+        board.retire_for_switch();
+        live_out.emit(
+            &mut board,
+            Some(&paused),
+            ("paused", None),
+            |k| k.to_owned(),
+            |l| emitted.push(l),
+        );
+
+        let mut next = board.next_collector();
+        live_out.on_collector_switch();
+        let ev_new = fixture::event(1, 1, Phase::Capturing);
+        let f9 = fixture::frame(ev_new, 1.0, 9.0);
+        next.follow(ev_new, now);
+        let mut input_new = Input::default();
+        input_new
+            .feed(format!("{f9}\n").as_bytes(), |entry| next.observe(entry, now))
+            .unwrap();
+        live_out.emit(
+            &mut next,
+            None,
+            ("live", None),
+            |k| k.to_owned(),
+            |l| emitted.push(l),
+        );
+
+        let parsed: Vec<serde_json::Value> = emitted
+            .iter()
+            .map(|l| serde_json::from_str(l.strip_prefix("live ").unwrap()).unwrap())
+            .collect();
+        // Exactly one real waitingBattle/archiveOnly retirement carrying Round 7 total 700.
+        let retired_700: Vec<&serde_json::Value> = parsed
+            .iter()
+            .filter(|s| {
+                s["archiveOnly"] == true
+                    && s["phase"] == "waitingBattle"
+                    && s["round"] == 7
+                    && s["total"] == 700.0
+            })
+            .collect();
+        assert_eq!(retired_700.len(), 1, "emitted: {parsed:?}");
+        let last = parsed.last().unwrap();
+        assert_eq!(last["round"], 8);
+        assert_eq!(last["total"], 9.0);
     }
 }

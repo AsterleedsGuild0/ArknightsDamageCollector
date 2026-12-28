@@ -1187,4 +1187,51 @@ mod tests {
         assert_eq!(state.snapshot.phase, "starting");
         assert_eq!(state.snapshot.detail, None);
     }
+
+    #[test]
+    fn paused_collector_switch_delivers_retired_unsettled_round_to_subscriber_exactly_once() {
+        let feed = Feed::default();
+        let (tx, rx) = std::sync::mpsc::channel::<Snapshot>();
+        feed.subscribe(tauri::ipc::Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(json) = body {
+                let snap: Snapshot = serde_json::from_str(&json).unwrap();
+                let _ = tx.send(snap);
+            }
+            Ok(())
+        }));
+        let _initial = rx.recv().unwrap();
+        let generation = feed.begin(1);
+        let _starting = rx.recv().unwrap();
+
+        let snap = |phase: &str, archive_only: bool, round: u64, total: f64, group_state: &str| {
+            Snapshot {
+                archive_only,
+                phase: phase.into(),
+                round: Some(round),
+                group_state: Some(group_state.into()),
+                total: Some(total),
+                ..Snapshot::default()
+            }
+        };
+
+        // Round 7 live 600 -> pause -> unsettled 700 arrives (stashed as paused/archiveOnly)
+        // -> retire_for_switch emits waitingBattle/archiveOnly 700 -> frozen 600 stays on screen
+        // -> replacement collector sends Round 8 total 9 -> resume & stop.
+        feed.publish(generation, snap("live", false, 7, 600.0, "active"));
+        feed.publish(generation, snap("paused", false, 7, 600.0, "active"));
+        feed.publish(generation, snap("paused", true, 7, 700.0, "lastObserved"));
+        feed.publish(generation, snap("waitingBattle", true, 7, 700.0, "lastObserved"));
+        feed.publish(generation, snap("paused", false, 7, 600.0, "active"));
+        feed.publish(generation, snap("live", false, 8, 9.0, "active"));
+        feed.stop(generation, None);
+
+        let delivered: Vec<Snapshot> = rx.try_iter().collect();
+        let round7_700: Vec<&Snapshot> = delivered
+            .iter()
+            .filter(|s| s.round == Some(7) && s.total == Some(700.0))
+            .collect();
+        assert_eq!(round7_700.len(), 1, "delivered: {delivered:?}");
+        assert!(round7_700[0].archive_only);
+        assert!(delivered.iter().any(|s| s.round == Some(8) && s.total == Some(9.0)));
+    }
 }

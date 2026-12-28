@@ -496,4 +496,15 @@ mod tests {
         assert!(exit.success());
         assert_eq!(exit.code(), Some(0));
     }
+
+    #[test]
+    fn corrupt_external_entry_surfaces_error_identically_when_drained_before_fallback() {
+        let mut collector = Collector::external();
+        let mut board = Board::new(None);
+        let now = Instant::now();
+        collector.push_external_entry("{");
+        collector.poll(&mut board, now);
+        assert!(matches!(collector.next_entry(), Some(Err(_))));
+        assert!(!collector.has_pending_external_events());
+    }
 }

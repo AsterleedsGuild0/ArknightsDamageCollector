@@ -366,21 +366,26 @@ impl App {
             if let Some(exit) = self.collector.finished() {
                 if self.stop_by.is_none()
                     && crate::protocol::is_fallback_exit_code(exit.code())
-                    && let Some(fallback_exe) = self.fallback_collector.take()
+                    && self.fallback_collector.is_some()
                 {
-                    let code = exit.code();
-                    eprintln!("{}", text::collector_fallback_notice(code));
-                    self.switch_collector(&fallback_exe, Some(code), Instant::now());
-                    continue;
+                    let now = Instant::now();
+                    if self.drain_collector_for_switch(now)
+                        && let Some(fallback_exe) = self.fallback_collector.take()
+                    {
+                        let code = exit.code();
+                        eprintln!("{}", text::collector_fallback_notice(code));
+                        self.switch_collector(&fallback_exe, Some(code), now);
+                        continue;
+                    }
+                }
+                if let Some(problem) = &self.problem {
+                    fail(problem);
                 }
                 if !exit.success() || self.stop_by.is_none() {
                     fail(&text::collector_exited(
                         exit.code(),
                         &self.collector.status(&self.board),
                     ));
-                }
-                if let Some(problem) = &self.problem {
-                    fail(problem);
                 }
                 return;
             }
@@ -471,23 +476,7 @@ impl App {
         let mut count = 0;
         let mut backlog = false;
         while let Some(result) = entry {
-            match result {
-                Ok(entry) => {
-                    self.fallback_code = None;
-                    let had_tiles = self.board.placement().is_some();
-                    self.board.observe(entry, now);
-                    self.hide_lost_tiles(had_tiles);
-                    self.rebuild |= self.paused.is_none();
-                    // The launcher's per-observation history must not be limited by refreshHz.
-                    self.emit_live();
-                    publish = false;
-                }
-                Err(error) => {
-                    self.problem = Some(text::cannot_read_capture(error));
-                    self.stop(None);
-                    publish = true;
-                }
-            }
+            publish = !self.handle_entry_result(result, now, true);
             count += 1;
             if count == LIVE_BATCH || now.elapsed() >= LIVE_BUDGET {
                 backlog = true;
@@ -551,9 +540,39 @@ impl App {
         }
     }
 
+    /// Applies one decoded capture entry or records a fatal read error identically in normal
+    /// ticks and pre-switch drains so command batching never changes parse-error behavior.
+    fn handle_entry_result(
+        &mut self,
+        result: io::Result<capture::Entry>,
+        now: Instant,
+        clear_fallback_notice: bool,
+    ) -> bool {
+        match result {
+            Ok(entry) => {
+                if clear_fallback_notice {
+                    self.fallback_code = None;
+                }
+                let had_tiles = self.board.placement().is_some();
+                self.board.observe(entry, now);
+                self.hide_lost_tiles(had_tiles);
+                self.rebuild |= self.paused.is_none();
+                // The launcher's per-observation history must not be limited by refreshHz.
+                self.emit_live();
+                true
+            }
+            Err(error) => {
+                self.problem = Some(text::cannot_read_capture(error));
+                self.stop(None);
+                false
+            }
+        }
+    }
+
     /// Drains any remaining state/snapshot items from the current collector before replacing it
     /// (preventing batched Linux `feed-*` tail frames from being dropped on `feed-fallback`).
-    fn drain_collector_for_switch(&mut self, now: Instant) {
+    /// Returns `false` if a corrupt entry triggered `stop()`, aborting the fallback switch.
+    fn drain_collector_for_switch(&mut self, now: Instant) -> bool {
         let mut publish = false;
         loop {
             let had_tiles = self.board.placement().is_some();
@@ -569,13 +588,11 @@ impl App {
                 }
                 continue;
             };
-            if let Ok(entry) = result {
-                let had_tiles = self.board.placement().is_some();
-                self.board.observe(entry, now);
-                self.hide_lost_tiles(had_tiles);
-                self.rebuild |= self.paused.is_none();
-                self.emit_live();
+            if self.handle_entry_result(result, now, false) {
                 publish = false;
+            } else {
+                publish = true;
+                break;
             }
         }
         if self.board.finish_observations() {
@@ -585,17 +602,20 @@ impl App {
         if publish {
             self.emit_live();
         }
+        self.stop_by.is_none()
     }
 
-    /// Replaces the current collector with a fallback executable, draining any queued events first
-    /// and resetting per-process board watermarks while preserving monotonic GUI rounds/revisions.
+    /// Replaces the current collector with a fallback executable after the old collector has been
+    /// cleanly drained, retiring any paused/unpublished round observation into GUI history and
+    /// resetting per-process board watermarks while preserving monotonic GUI rounds/revisions.
     fn switch_collector(
         &mut self,
         exe: &std::path::Path,
         fallback_code: Option<Option<i32>>,
-        now: Instant,
+        _now: Instant,
     ) {
-        self.drain_collector_for_switch(now);
+        self.board.retire_for_switch();
+        self.emit_live();
         if let Some(cf) = self.camera_file.take() {
             cf.invalidate();
         }
@@ -731,7 +751,8 @@ impl App {
             }
             Command::FeedFallback(code) => {
                 if self.collector.is_external() {
-                    if self.stop_by.is_some() {
+                    let now = Instant::now();
+                    if self.stop_by.is_some() || !self.drain_collector_for_switch(now) {
                         self.collector.mark_external_exit(code);
                     } else if code == Some(crate::protocol::EXIT_HOOK_DENIED)
                         && let Some(wine_hook) = self.wine_enhanced_fallback.take()
@@ -739,11 +760,11 @@ impl App {
                         eprintln!(
                             "Native Linux hook denied; switching to Wine/Proton hook collector."
                         );
-                        self.switch_collector(&wine_hook, None, Instant::now());
+                        self.switch_collector(&wine_hook, None, now);
                         return false;
                     } else if let Some(fallback_exe) = self.fallback_collector.take() {
                         eprintln!("{}", text::collector_fallback_notice(code));
-                        self.switch_collector(&fallback_exe, Some(code), Instant::now());
+                        self.switch_collector(&fallback_exe, Some(code), now);
                         return false;
                     } else {
                         self.collector.mark_external_exit(code);
