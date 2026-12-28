@@ -417,6 +417,14 @@ pub struct Board {
     retention: Option<Retention>,
 }
 
+/// Tolerance for reconciling per-instance hook totals against `BattleStats` aggregates
+/// (accounts for minor float/integer rounding without accepting incomplete or stale tables).
+fn instances_match_aggregate(instance_sum: f64, aggregate: f64) -> bool {
+    const ABS_TOL: f64 = 1.0;
+    const REL_TOL: f64 = 0.02;
+    (instance_sum - aggregate).abs() <= ABS_TOL.max(aggregate.abs() * REL_TOL)
+}
+
 fn observed_ms() -> Option<f64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -454,6 +462,17 @@ impl Board {
             keep,
             retention: None,
         }
+    }
+
+    /// Starts a fresh board for a replacement collector process (such as an automatic fallback),
+    /// isolating per-process stream/sequence/round watermarks and displayed rows while keeping
+    /// GUI round numbering monotonic, chart colors consistent, and rate segments separated.
+    pub fn next_collector(&mut self) -> Self {
+        let mut next = Self::new(self.keep);
+        next.display_round = self.display_round;
+        next.rate_segment = self.rate_segment.saturating_add(1);
+        next.chart_colors = std::mem::take(&mut self.chart_colors);
+        next
     }
 
     /// A minute of a made-up battle, shown in edit mode while there is no real one.
@@ -1234,18 +1253,7 @@ impl Board {
         let (sum_damage, sum_healing) = if self.local_seat == Some(player_index) {
             let local_damage: f64 = last.damage.values().sum();
             let local_healing: f64 = last.healing.values().sum();
-            (
-                if local_damage > 0.0 {
-                    local_damage
-                } else {
-                    seat_damage
-                },
-                if local_healing > 0.0 {
-                    local_healing
-                } else {
-                    seat_healing
-                },
-            )
+            (local_damage.max(seat_damage), local_healing.max(seat_healing))
         } else {
             (seat_damage, seat_healing)
         };
@@ -1279,16 +1287,31 @@ impl Board {
 
     /// Rows for the meter widget and GUI table: when an instance-aware collector reports
     /// per-instance figures (`latest_instances`), each local copy is emitted as its own row
-    /// (with stable `#1`/`#2` numbering by `card_uid` whenever an operator has 2+ local copies).
-    /// Read-only collectors with empty `latest_instances` keep operator-aggregated `rows()`.
+    /// (with stable `#1`/`#2` numbering by `card_uid` whenever an operator has 2+ local copies)
+    /// as long as the operator's local instance sums reconcile with its aggregated totals.
+    /// Incomplete or mismatched instance sets (e.g. mid-round attach or carried-forward
+    /// settlements) keep the authoritative operator-aggregated row so displayed totals and
+    /// shares remain consistent with the round total.
     pub fn display_rows(&self) -> Vec<Row> {
-        if self.latest_instances.is_empty() || self.local_seat.is_none() {
+        let Some(local_seat) = self.local_seat else {
+            return self.rows();
+        };
+        if self.latest_instances.is_empty() {
             return self.rows();
         }
+        let Some(last) = self.samples.back() else {
+            return self.rows();
+        };
+        let has_aggregates = !last.damage.is_empty() || !last.healing.is_empty();
         let mut uids_by_key: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+        let mut inst_by_key: BTreeMap<String, Vec<Row>> = BTreeMap::new();
         for (&(seat, uid), inst) in &self.latest_instances {
-            if self.local_seat.is_none_or(|local| local == seat) {
-                uids_by_key.entry(inst.key.clone()).or_default().insert(uid);
+            if seat != local_seat {
+                continue;
+            }
+            uids_by_key.entry(inst.key.clone()).or_default().insert(uid);
+            if let Some(row) = self.instance_row(seat, uid) {
+                inst_by_key.entry(inst.key.clone()).or_default().push(row);
             }
         }
         for unit in self.local_units() {
@@ -1298,19 +1321,29 @@ impl Board {
         }
         let mut rows = Vec::new();
         let mut covered_keys = BTreeSet::new();
-        for (&(seat, uid), inst) in &self.latest_instances {
-            if self.local_seat.is_some_and(|local| local != seat) {
-                continue;
-            }
-            if let Some(mut row) = self.instance_row(seat, uid) {
-                if let Some(uids) = uids_by_key.get(&inst.key)
-                    && uids.len() > 1
+        for (key, mut inst_rows) in inst_by_key {
+            if has_aggregates {
+                let inst_damage: f64 = inst_rows.iter().map(|r| r.damage).sum();
+                let inst_healing: f64 = inst_rows.iter().map(|r| r.healing).sum();
+                let agg_damage = total(&last.damage, &key);
+                let agg_healing = total(&last.healing, &key);
+                if !instances_match_aggregate(inst_damage, agg_damage)
+                    || !instances_match_aggregate(inst_healing, agg_healing)
                 {
-                    row.instance_index = uids.iter().position(|&u| u == uid).map(|i| i + 1);
+                    continue;
                 }
-                covered_keys.insert(inst.key.clone());
-                rows.push(row);
             }
+            if let Some(uids) = uids_by_key.get(&key)
+                && uids.len() > 1
+            {
+                for row in &mut inst_rows {
+                    if let Some(uid) = row.card_uid {
+                        row.instance_index = uids.iter().position(|&u| u == uid).map(|i| i + 1);
+                    }
+                }
+            }
+            covered_keys.insert(key);
+            rows.extend(inst_rows);
         }
         for row in self.rows() {
             if !covered_keys.contains(&row.key) {
@@ -1422,6 +1455,12 @@ pub struct LiveOutput {
 impl LiveOutput {
     pub fn set_collector_kind(&mut self, kind: Option<&'static str>) {
         self.collector_kind = kind;
+    }
+
+    /// Clears per-process deduplication state when switching to a replacement collector while
+    /// keeping `last` so emitted `revision` numbers stay strictly monotonic.
+    pub fn on_collector_switch(&mut self) {
+        self.paused_at = None;
     }
     pub fn emit(
         &mut self,
@@ -3506,5 +3545,110 @@ mod tests {
         assert_eq!(snap.rows[2].id, "char_103_angel#101");
         assert_eq!(snap.rows[2].name, "char_103_angel #1");
         assert_eq!(snap.rows[2].card_uid, Some(101));
+    }
+
+    #[test]
+    fn display_rows_keep_aggregate_when_instances_diverge_or_are_incomplete() {
+        let mut board = Board::new(None);
+        let now = Instant::now();
+        let ev = fixture::event(1, 1, Phase::Capturing);
+        // Case 1: carried-forward settlement aggregate = 100, while hook instances updated to 80 + 70 = 150.
+        let mut row = fixture::frame(ev, 2.0, 100.0);
+        row["local_seat"] = 1.into();
+        row["operators"] = serde_json::json!({
+            "char_103_angel": {"physical": 100.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0},
+            "char_002_amiya": {"physical": 0.0, "arts": 1000.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0}
+        });
+        // Case 2: incomplete mid-round attach for char_002_amiya (aggregate 1000 vs single instance 200).
+        row["instances"] = serde_json::json!([
+            {"key": "char_103_angel", "card_uid": 101, "player_index": 1, "physical": 80.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0},
+            {"key": "char_103_angel", "card_uid": 102, "player_index": 1, "physical": 70.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0},
+            {"key": "char_002_amiya", "card_uid": 201, "player_index": 1, "physical": 0.0, "arts": 200.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0}
+        ]);
+        board.follow(ev, now);
+        let mut input = Input::default();
+        input
+            .feed(format!("{row}\n").as_bytes(), |entry| board.observe(entry, now))
+            .unwrap();
+
+        let rows = board.display_rows();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.card_uid.is_none()));
+        assert_eq!(rows[0].key, "char_002_amiya");
+        assert_eq!(rows[0].damage, 1000.0);
+        assert_eq!(rows[1].key, "char_103_angel");
+        assert_eq!(rows[1].damage, 100.0);
+        let share_sum: f64 = rows.iter().map(|r| r.share).sum();
+        assert!((share_sum - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn next_collector_isolates_disconnect_and_round_watermarks_while_keeping_monotonic_rounds() {
+        let now = Instant::now();
+        let tile = serde_json::json!({
+            "level": "garrison",
+            "width": 55,
+            "height": 36,
+            "units": [{"key": "char_103_angel", "col": 39, "row": 30, "height": 0, "player_index": 1, "card_uid": 101}]
+        });
+
+        // Scenario 1: old collector emitted only Loading on stream 1 and disconnected (`u64::MAX`).
+        let mut board = Board::new(None);
+        board.follow(fixture::event(1, 0, Phase::Loading), now);
+        board.disconnect(1, now);
+        board = board.next_collector();
+
+        let ev1 = fixture::event(1, 1, Phase::Capturing);
+        let mut frame1 = fixture::frame(ev1, 1.0, 9.0);
+        frame1["board"] = tile.clone();
+        board.follow(ev1, now);
+        let mut input = Input::default();
+        input
+            .feed(format!("{frame1}\n").as_bytes(), |entry| board.observe(entry, now))
+            .unwrap();
+        assert!(board.active());
+        assert_eq!(board.total_damage(), 9.0);
+        assert!(board.placement().is_some());
+        let (phase, _) = crate::status::live_phase(&board, true, false, None, None);
+        assert_eq!(phase, "live");
+
+        // Scenario 2: old collector reached round 7 with damage 700; replacement starts at stream 1 round 1 with damage 9.
+        let mut live_out = LiveOutput::default();
+        let mut emitted = Vec::new();
+        let mut old = Board::new(None);
+        let ev7 = fixture::event(1, 7, Phase::Capturing);
+        let frame7 = fixture::frame(ev7, 10.0, 700.0);
+        old.follow(ev7, now);
+        let mut input7 = Input::default();
+        input7
+            .feed(format!("{frame7}\n").as_bytes(), |entry| old.observe(entry, now))
+            .unwrap();
+        live_out.emit(&mut old, None, ("live", None), |k| k.to_owned(), |l| emitted.push(l));
+
+        let mut next = old.next_collector();
+        live_out.on_collector_switch();
+        live_out.emit(&mut next, None, ("starting", None), |k| k.to_owned(), |l| emitted.push(l));
+
+        let ev_new = fixture::event(1, 1, Phase::Capturing);
+        let frame_new = fixture::frame(ev_new, 1.0, 9.0);
+        next.follow(ev_new, now);
+        let mut input_new = Input::default();
+        input_new
+            .feed(format!("{frame_new}\n").as_bytes(), |entry| next.observe(entry, now))
+            .unwrap();
+        live_out.emit(&mut next, None, ("live", None), |k| k.to_owned(), |l| emitted.push(l));
+
+        let parsed: Vec<serde_json::Value> = emitted
+            .iter()
+            .map(|l| serde_json::from_str(l.strip_prefix("live ").unwrap()).unwrap())
+            .collect();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0]["round"], 7);
+        assert_eq!(parsed[0]["total"], 700.0);
+        assert_eq!(parsed[2]["round"], 8);
+        assert_eq!(parsed[2]["total"], 9.0);
+        assert!(parsed[0]["revision"].as_u64().unwrap() < parsed[1]["revision"].as_u64().unwrap());
+        assert!(parsed[1]["revision"].as_u64().unwrap() < parsed[2]["revision"].as_u64().unwrap());
+        assert!(parsed[2]["rateSegment"].as_u64().unwrap() > parsed[0]["rateSegment"].as_u64().unwrap());
     }
 }

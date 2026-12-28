@@ -326,13 +326,23 @@ impl Overlay {
 
     /// Release both instance locks even on failure. Only an exit observed before enforcing
     /// cleanup can tell us whether the collector finished its final archive write.
-    fn end_with_timeout(&mut self, grace: Duration) -> Result<ExitStatus, Error> {
-        // Ask any native Linux ELF collector to uninstall detours and flush gracefully first.
+    fn end_with_timeout(
+        &mut self,
+        #[cfg_attr(not(unix), allow(unused_mut))] mut input: Option<Input>,
+        grace: Duration,
+    ) -> Result<ExitStatus, Error> {
+        // Ask any native Linux ELF collector to uninstall detours and flush gracefully while
+        // the overlay's stdin pipe is STILL open, so final `feed-entry`/`feed-state` lines and
+        // the true `feed-exit` status reach the overlay before EOF.
         #[cfg(unix)]
         if let Some(mut bridge) = self.native_bridge.take() {
+            if let Some(pipe) = input.as_mut() {
+                let _ = pipe.send("stop");
+            }
             bridge.stop();
         }
-        // EOF on stdin asks the overlay to drain the last snapshots and the collector to flush.
+        // Close stdin after any native bridge has flushed its final exit code.
+        drop(input);
         let deadline = Instant::now() + grace;
         let status = loop {
             let status = self.child.try_wait().map_err(Error::stop)?;
@@ -364,14 +374,14 @@ impl Overlay {
     }
 
     /// A previous run's exit is diagnostic information, not a failure of the new start.
-    pub fn cleanup(&mut self) -> Result<(), Error> {
-        let status = self.end_with_timeout(STOP_GRACE)?;
+    pub fn cleanup(&mut self, input: Option<Input>) -> Result<(), Error> {
+        let status = self.end_with_timeout(input, STOP_GRACE)?;
         self.report_exit(status);
         Ok(())
     }
 
-    pub fn stop(&mut self) -> Result<(), Error> {
-        let status = self.end_with_timeout(STOP_GRACE)?;
+    pub fn stop(&mut self, input: Option<Input>) -> Result<(), Error> {
+        let status = self.end_with_timeout(input, STOP_GRACE)?;
         if status.success() {
             self.feed.stop(self.generation, None);
             return Ok(());
@@ -1156,7 +1166,9 @@ mod native_bridge {
                 if !waiter.is_finished() {
                     // SAFETY: Signals our own spawned native collector child.
                     let _ = unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGTERM) };
-                    let term_deadline = Instant::now() + Duration::from_millis(1500);
+                    // Stay comfortably below the overlay's 1500ms `STOP_GRACE` so a forced kill
+                    // still delivers `feed-exit none` before the overlay times out.
+                    let term_deadline = Instant::now() + Duration::from_millis(600);
                     while !waiter.is_finished() && Instant::now() < term_deadline {
                         thread::sleep(Duration::from_millis(10));
                     }
@@ -1590,8 +1602,7 @@ mod tests {
         for (id, code, detail) in [(1, 1, WRITE_ERROR), (2, 0, "a nonfatal notice")] {
             let (overlay, input) = bridge(&session.live, id, true, code, detail);
             await_live(&events);
-            drop(input);
-            let result = session.finish(overlay);
+            let result = session.finish(overlay, Some(input));
             let final_frame = events.recv_timeout(Duration::from_secs(2)).unwrap();
             assert_eq!(final_frame["overlayId"], id);
             assert_eq!(final_frame["total"], 1020.);
@@ -1616,10 +1627,10 @@ mod tests {
     fn cleanup_of_a_spontaneous_failure_does_not_reject_the_next_start() {
         let session = crate::Session::default();
         let events = subscribe(&session.live);
-        let (mut overlay, _input) = bridge(&session.live, 1, false, 7, "upstream error");
+        let (mut overlay, input) = bridge(&session.live, 1, false, 7, "upstream error");
         await_live(&events);
         assert_eq!(overlay.child.wait().unwrap().code(), Some(7));
-        session.cleanup(overlay).unwrap();
+        session.cleanup(overlay, Some(input)).unwrap();
         let final_frame = events.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(final_frame["phase"], "error");
         assert!(final_frame["diagnostic"].is_null());
@@ -1627,8 +1638,7 @@ mod tests {
 
         let (next, input) = bridge(&session.live, 2, true, 0, "clean exit");
         await_live(&events);
-        drop(input);
-        session.finish(next).unwrap();
+        session.finish(next, Some(input)).unwrap();
         let stopped = events.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(stopped["overlayId"], 2);
         assert_eq!(stopped["phase"], "stopped");
@@ -1643,7 +1653,7 @@ mod tests {
         let (mut overlay, _input) = bridge(&feed, 1, true, 0, "not written before EOF");
         await_live(&events);
         assert!(matches!(
-            overlay.end_with_timeout(Duration::ZERO),
+            overlay.end_with_timeout(None, Duration::ZERO),
             Err(Error::StopForced)
         ));
         assert!(!overlay.is_running().unwrap());
@@ -1662,8 +1672,14 @@ mod tests {
         let default = resolve_collector(&overlay, &Settings::default()).unwrap();
         assert_eq!(default, (dir.join(COLLECTOR_EXE), None));
 
+        let auto_defaults = Settings {
+            collector_mode: CollectorMode::Auto,
+            ..Settings::default()
+        };
+
         let missing = dir.join("missing-collector.exe");
         let missing_settings = Settings {
+            collector_mode: CollectorMode::Auto,
             collector_path: missing.to_string_lossy().into_owned(),
             ..Settings::default()
         };
@@ -1675,6 +1691,7 @@ mod tests {
         let custom = dir.join("external-collector.exe");
         std::fs::write(&custom, b"stub").unwrap();
         let custom_settings = Settings {
+            collector_mode: CollectorMode::Auto,
             collector_path: custom.to_string_lossy().into_owned(),
             ..Settings::default()
         };
@@ -1683,7 +1700,14 @@ mod tests {
             (custom.clone(), Some(custom.clone()))
         );
 
-        // Readonly mode forces the bundled read-only collector even when a custom path is set.
+        // Readonly mode (including default / legacy configs without collectorMode) ignores both
+        // custom paths and sibling enhanced binaries so upgrading never silently runs a sidecar.
+        let sibling = dir.join(ENHANCED_COLLECTOR_EXE);
+        std::fs::write(&sibling, b"enhanced").unwrap();
+        assert_eq!(
+            resolve_collector(&overlay, &Settings::default()).unwrap(),
+            (dir.join(COLLECTOR_EXE), None)
+        );
         let readonly_settings = Settings {
             collector_mode: CollectorMode::Readonly,
             collector_path: custom.to_string_lossy().into_owned(),
@@ -1695,10 +1719,8 @@ mod tests {
         );
 
         // Auto mode discovers a sibling enhanced collector when collector_path is empty.
-        let sibling = dir.join(ENHANCED_COLLECTOR_EXE);
-        std::fs::write(&sibling, b"enhanced").unwrap();
         assert_eq!(
-            resolve_collector(&overlay, &Settings::default()).unwrap(),
+            resolve_collector(&overlay, &auto_defaults).unwrap(),
             (sibling.clone(), Some(sibling.clone()))
         );
 
@@ -1715,11 +1737,16 @@ mod tests {
 
         #[cfg(unix)]
         {
-            // Native Linux ELF takes Tier 1 priority; sibling .exe remains Tier 2 fallback.
+            // Native Linux ELF takes Tier 1 priority in Auto mode; sibling .exe remains Tier 2 fallback.
             let native = dir.join(NATIVE_ENHANCED_COLLECTOR);
             std::fs::write(&native, b"elf").unwrap();
             std::fs::write(&sibling, b"pe").unwrap();
-            let plan = resolve_collector_plan(&overlay, &Settings::default()).unwrap();
+            // Default (Readonly) still ignores both sibling binaries.
+            assert_eq!(
+                resolve_collector(&overlay, &Settings::default()).unwrap(),
+                (dir.join(COLLECTOR_EXE), None)
+            );
+            let plan = resolve_collector_plan(&overlay, &auto_defaults).unwrap();
             assert_eq!(plan.reported, native);
             assert_eq!(plan.native_collector.as_deref(), Some(native.as_path()));
             assert_eq!(plan.wine_collector.as_deref(), Some(sibling.as_path()));
@@ -1756,6 +1783,79 @@ mod tests {
             assert_eq!(u32::from_le_bytes(raw[4..8].try_into().unwrap()), 60);
             let _ = std::fs::remove_file(&cam_path);
         }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_stop_keeps_overlay_stdin_open_for_final_entry_and_nonzero_exit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "adc-native-stop-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_collector = dir.join("fake-native-collector");
+        std::fs::write(
+            &fake_collector,
+            "#!/bin/sh\n\
+             # Wait for STOP byte (or stdin EOF), emit a final snapshot, then fail with code 1.\n\
+             IFS= read -r _ || true\n\
+             printf '{\"schema_version\":5,\"final\":true}\\n'\n\
+             exit 1\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_collector).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_collector, perms).unwrap();
+
+        // Spawn `cat` as a mock overlay receiving stdin lines and echoing them to stdout.
+        let mut mock_overlay = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = Input::take(&mut mock_overlay);
+        let cam_path = native_bridge::create_camera_file(777, 60).unwrap();
+        let mut bridge = native_bridge::NativeBridge::spawn(
+            &fake_collector,
+            cam_path,
+            &Settings::default(),
+            input.bridge(),
+        )
+        .unwrap();
+        // Complete the initial update so `InputBridge::wait_ready()` unblocks.
+        input.update(1, &serde_json::Map::new()).unwrap();
+        // Mirror `Overlay::end_with_timeout`: send `stop`, stop bridge while `input` is open,
+        // then drop `input` to close stdin.
+        input.send("stop").unwrap();
+        bridge.stop();
+        drop(input);
+
+        let output = mock_overlay.wait_with_output().unwrap();
+        let lines: Vec<&str> = std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .lines()
+            .collect();
+        assert!(lines.contains(&"stop"), "missing stop command: {lines:?}");
+        assert!(
+            lines.contains(&"feed-entry {\"schema_version\":5,\"final\":true}"),
+            "missing final flushed entry before EOF: {lines:?}"
+        );
+        assert!(
+            lines.contains(&"feed-exit 1"),
+            "missing real non-zero feed-exit before EOF: {lines:?}"
+        );
+        let stop_idx = lines.iter().position(|&l| l == "stop").unwrap();
+        let entry_idx = lines
+            .iter()
+            .position(|&l| l == "feed-entry {\"schema_version\":5,\"final\":true}")
+            .unwrap();
+        let exit_idx = lines.iter().position(|&l| l == "feed-exit 1").unwrap();
+        assert!(stop_idx < exit_idx && entry_idx < exit_idx, "unexpected order: {lines:?}");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

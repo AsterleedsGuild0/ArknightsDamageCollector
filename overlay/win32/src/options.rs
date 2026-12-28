@@ -39,8 +39,8 @@ pub const USAGE: &str = "Usage: arknights-damage-overlay [--collector <exe>] [--
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CollectorMode {
-    #[default]
     Auto,
+    #[default]
     Readonly,
     Enhanced,
 }
@@ -117,7 +117,7 @@ pub struct Options {
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>, String> {
     let mut options = Options {
         collector: None,
-        collector_mode: CollectorMode::Auto,
+        collector_mode: CollectorMode::Readonly,
         output: None,
         allow_uac: false,
         config: None,
@@ -128,6 +128,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
         external_feed: false,
         camera_file: None,
     };
+    let mut mode_explicit = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let mut value = || {
@@ -144,6 +145,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
             Some("--camera-file") => options.camera_file = Some(value()?.into()),
             Some("--collector") => options.collector = Some(value()?.into()),
             Some("--collector-mode") => {
+                mode_explicit = true;
                 options.collector_mode = value()?
                     .to_str()
                     .and_then(CollectorMode::parse)
@@ -162,6 +164,11 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
             }
             _ => return Err(format!("unknown option {}", arg.to_string_lossy())),
         }
+    }
+    // Preserve standalone `--collector <exe>` compatibility when `--collector-mode` is omitted:
+    // keep built-in read-only by default, but run an explicit custom collector with fallback.
+    if !mode_explicit && options.collector.is_some() {
+        options.collector_mode = CollectorMode::Auto;
     }
     Ok(Some(options))
 }
@@ -198,6 +205,8 @@ pub enum Command {
     FeedFallback(Option<i32>),
     /// External collector exited cleanly or fatally (no fallback).
     FeedExit(Option<i32>),
+    /// Graceful stop request while stdin remains open for final external feed frames and exit code.
+    Stop,
     /// The launcher's command pipe closed; standalone stdin EOF is not a stop request.
     Quit,
 }
@@ -210,6 +219,7 @@ pub fn command(line: &str) -> Option<Result<Command, String>> {
         "pause" => return Some(Ok(Command::Pause)),
         "resume" => return Some(Ok(Command::Resume)),
         "show-game" => return Some(Ok(Command::ShowGame)),
+        "stop" => return Some(Ok(Command::Stop)),
         _ => {}
     }
     let (name, argument) = trimmed.split_once(' ')?;
@@ -305,6 +315,7 @@ mod tests {
             Some(Ok(Command::FeedFallback(None)))
         );
         assert_eq!(command("feed-exit 0"), Some(Ok(Command::FeedExit(Some(0)))));
+        assert_eq!(command("stop"), Some(Ok(Command::Stop)));
     }
 
     #[test]
@@ -334,6 +345,17 @@ mod tests {
 
     #[test]
     fn collector_mode_parsing_and_plan_resolution() {
+        let default_parsed = parse(std::iter::empty::<OsString>()).unwrap().unwrap();
+        assert_eq!(default_parsed.collector_mode, CollectorMode::Readonly);
+
+        let explicit_collector = parse([
+            OsString::from("--collector"),
+            OsString::from("custom.exe"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(explicit_collector.collector_mode, CollectorMode::Auto);
+
         let parsed = parse([
             OsString::from("--collector-mode"),
             OsString::from("readonly"),

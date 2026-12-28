@@ -370,24 +370,7 @@ impl App {
                 {
                     let code = exit.code();
                     eprintln!("{}", text::collector_fallback_notice(code));
-                    self.camera_link.invalidate();
-                    let tid = self.thread_id;
-                    self.collector = Collector::spawn(
-                        &fallback_exe,
-                        &self.output,
-                        &self.config,
-                        self.camera_token,
-                        self.allow_uac,
-                        move || {
-                            wake(tid);
-                        },
-                    )
-                    .unwrap_or_else(|error| fail(&text::cannot_start(&fallback_exe, error)));
-                    self.live_output
-                        .set_collector_kind(Some(collector_kind_for_exe(&fallback_exe, self.wine)));
-                    self.fallback_code = Some(code);
-                    self.rebuild = true;
-                    self.emit_live();
+                    self.switch_collector(&fallback_exe, Some(code), Instant::now());
                     continue;
                 }
                 if !exit.success() || self.stop_by.is_none() {
@@ -432,7 +415,8 @@ impl App {
                     | Command::FeedFallback(_)
                     | Command::FeedExit(_)
             );
-            if self.stop_by.is_none() || is_feed {
+            let allowed_while_stopping = is_feed || matches!(command, Command::Stop | Command::Quit);
+            if self.stop_by.is_none() || allowed_while_stopping {
                 if !is_feed {
                     place = true;
                 }
@@ -567,6 +551,78 @@ impl App {
         }
     }
 
+    /// Drains any remaining state/snapshot items from the current collector before replacing it
+    /// (preventing batched Linux `feed-*` tail frames from being dropped on `feed-fallback`).
+    fn drain_collector_for_switch(&mut self, now: Instant) {
+        let mut publish = false;
+        loop {
+            let had_tiles = self.board.placement().is_some();
+            let polled = self.collector.poll(&mut self.board, now);
+            self.hide_lost_tiles(had_tiles);
+            if polled {
+                publish = true;
+                self.rebuild = true;
+            }
+            let Some(result) = self.collector.next_entry() else {
+                if !self.collector.has_pending_external_events() {
+                    break;
+                }
+                continue;
+            };
+            if let Ok(entry) = result {
+                let had_tiles = self.board.placement().is_some();
+                self.board.observe(entry, now);
+                self.hide_lost_tiles(had_tiles);
+                self.rebuild |= self.paused.is_none();
+                self.emit_live();
+                publish = false;
+            }
+        }
+        if self.board.finish_observations() {
+            self.rebuild = true;
+            publish = true;
+        }
+        if publish {
+            self.emit_live();
+        }
+    }
+
+    /// Replaces the current collector with a fallback executable, draining any queued events first
+    /// and resetting per-process board watermarks while preserving monotonic GUI rounds/revisions.
+    fn switch_collector(
+        &mut self,
+        exe: &std::path::Path,
+        fallback_code: Option<Option<i32>>,
+        now: Instant,
+    ) {
+        self.drain_collector_for_switch(now);
+        if let Some(cf) = self.camera_file.take() {
+            cf.invalidate();
+        }
+        self.camera_link.invalidate();
+        let had_tiles = self.board.placement().is_some();
+        self.board = self.board.next_collector();
+        self.live_output.on_collector_switch();
+        self.hide_lost_tiles(had_tiles);
+        let tid = self.thread_id;
+        self.collector = Collector::spawn(
+            exe,
+            &self.output,
+            &self.config,
+            self.camera_token,
+            self.allow_uac,
+            move || {
+                wake(tid);
+            },
+        )
+        .unwrap_or_else(|error| fail(&text::cannot_start(exe, error)));
+        self.live_output
+            .set_collector_kind(Some(collector_kind_for_exe(exe, self.wine)));
+        self.fallback_code = fallback_code;
+        self.rebuild = true;
+        self.emit_live();
+    }
+
     fn stop(&mut self, reason: Option<&str>) {
         if self.stop_by.is_some() {
             return;
@@ -677,61 +733,20 @@ impl App {
                 if self.collector.is_external() {
                     if self.stop_by.is_some() {
                         self.collector.mark_external_exit(code);
+                    } else if code == Some(crate::protocol::EXIT_HOOK_DENIED)
+                        && let Some(wine_hook) = self.wine_enhanced_fallback.take()
+                    {
+                        eprintln!(
+                            "Native Linux hook denied; switching to Wine/Proton hook collector."
+                        );
+                        self.switch_collector(&wine_hook, None, Instant::now());
+                        return false;
+                    } else if let Some(fallback_exe) = self.fallback_collector.take() {
+                        eprintln!("{}", text::collector_fallback_notice(code));
+                        self.switch_collector(&fallback_exe, Some(code), Instant::now());
+                        return false;
                     } else {
-                        if let Some(cf) = self.camera_file.take() {
-                            cf.invalidate();
-                        }
-                        self.camera_link.invalidate();
-                        if code == Some(crate::protocol::EXIT_HOOK_DENIED)
-                            && let Some(wine_hook) = self.wine_enhanced_fallback.take()
-                        {
-                            eprintln!(
-                                "Native Linux hook denied; switching to Wine/Proton hook collector."
-                            );
-                            let tid = self.thread_id;
-                            self.collector = Collector::spawn(
-                                &wine_hook,
-                                &self.output,
-                                &self.config,
-                                self.camera_token,
-                                self.allow_uac,
-                                move || {
-                                    wake(tid);
-                                },
-                            )
-                            .unwrap_or_else(|error| fail(&text::cannot_start(&wine_hook, error)));
-                            self.live_output.set_collector_kind(Some(collector_kind_for_exe(
-                                &wine_hook,
-                                self.wine,
-                            )));
-                            self.rebuild = true;
-                            return true;
-                        } else if let Some(fallback_exe) = self.fallback_collector.take() {
-                            eprintln!("{}", text::collector_fallback_notice(code));
-                            let tid = self.thread_id;
-                            self.collector = Collector::spawn(
-                                &fallback_exe,
-                                &self.output,
-                                &self.config,
-                                self.camera_token,
-                                self.allow_uac,
-                                move || {
-                                    wake(tid);
-                                },
-                            )
-                            .unwrap_or_else(|error| {
-                                fail(&text::cannot_start(&fallback_exe, error))
-                            });
-                            self.live_output.set_collector_kind(Some(collector_kind_for_exe(
-                                &fallback_exe,
-                                self.wine,
-                            )));
-                            self.fallback_code = Some(code);
-                            self.rebuild = true;
-                            return true;
-                        } else {
-                            self.collector.mark_external_exit(code);
-                        }
+                        self.collector.mark_external_exit(code);
                     }
                 }
             }
@@ -740,12 +755,16 @@ impl App {
                     self.collector.mark_external_exit(code);
                 }
             }
+            Command::Stop => {
+                self.stop(None);
+            }
             Command::Quit => {
                 self.stop(None);
-                // When stdin itself reached EOF, no external `feed-exit` can follow; let the
-                // overlay finish cleanly without waiting out `STOP_GRACE`.
+                // If stdin reached EOF before a confirmed `feed-exit` arrived, mark an
+                // unconfirmed failure (`None`) rather than fabricating exit code 0. A prior
+                // confirmed `feed-exit 0` (or non-zero) is preserved by `mark_external_exit`.
                 if self.collector.is_external() {
-                    self.collector.mark_external_exit(Some(0));
+                    self.collector.mark_external_exit(None);
                 }
             }
             Command::ShowGame => {

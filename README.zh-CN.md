@@ -120,7 +120,18 @@ bash scripts/dist-macos.sh
 | `board` | 仅战斗中出现：`level`（游戏的关卡路径）、地图的格数 `width` 和 `height`，以及 `units`：每名已部署干员一项，含 `key`、`col`（从左数）、`row`（从上数）、格子高度类型 `height`（0 为地面，1 为高台），以及可选的 `card_uid` 和 `player_index`。外置采集器可以列入其他席位的干员并标明 `player_index`；只有席位等于 `local_seat` 或未标明席位的条目算作己方。结算时或无法一致确认干员归属和位置时省略 |
 | `board.camera` | 可选，含世界坐标 `position` [x, y, z]、Unity 四元数 `rotation` [x, y, z, w] 和以度为单位的垂直视角 `vertical_fov`。独立采集器在确认镜头有效时写入。使用浮窗时，内置采集器通过独立通道实时传输镜头，统计快照和归档中省略此字段。外置采集器应在每帧中写入：两种来源都没有镜头时，干员标签保持隐藏。 |
 
-对同一轮，以最后一条快照计总伤，不对各帧累计值求和。结算期间若计数表先消失，结束帧沿用同轮最后一份有效计数并标注来源；若游戏随后提供结算修正，则记录修正。无数据、权限不足、结构不匹配都不补零。内置 Windows/Proton 采集器读取己方玩家的聚合计数（客户端 `2.8.01` 在写入内存 `BattleStats` 时已按 `char_*` 键聚合）。外部采集器可作为独立进程通过 `--collector <exe>`（或采集设置中的可选外置采集器路径）输出 JSONL v5 接入。
+对同一轮，以最后一条快照计总伤，不对各帧累计值求和。结算期间若计数表先消失，结束帧沿用同轮最后一份有效计数并标注来源；若游戏随后提供结算修正，则记录修正。无数据、权限不足、结构不匹配都不补零。内置 Windows/Proton 采集器读取己方玩家的聚合计数（客户端 `2.8.01` 在写入内存 `BattleStats` 时已按 `char_*` 键聚合）。外部采集器可作为独立进程通过 `--collector <exe>`（或“设置 → 记录”中的采集器模式与外置路径）输出 JSONL v5 接入。
+
+### 采集器模式与选择顺序（Windows 与 Linux/Proton）
+
+**设置 → 记录 → 采集器模式**在全新安装以及旧版 `settings.json` 缺少 `collectorMode` 且 `collectorPath` 为空时默认使用**仅只读（`readonly`）**，不会静默探测或启动同目录外置程序；若旧版配置已填写非空 `collectorPath`，升级后会自动迁移为**自动（`auto`）**并保留该显式路径。单独运行 `arknights-damage-overlay.exe` 遵循同样规则：默认 `readonly`，仅传入 `--collector <exe>` 且未传 `--collector-mode` 时按 `auto` 运行。
+
+- **仅只读（`readonly`，默认）**：始终启动内置 `arknights-damage-collector.exe`，忽略 `collectorPath` 与同目录增强采集器。
+- **自动（`auto`）**：按顺序探测并在增强采集器以退出码 `10`（客户端版本不匹配）或 `11`（Hook 被拒/受限）退出时自动逐级回退：
+  1. 显式 `collectorPath`（保存前即校验文件存在，避免先停旧会话再报错；在 Linux/Proton 下，非 `.exe` 路径作为原生 ELF 通过 `--external-feed` 运行，并依次支持同目录 `arknights-instance-collector.exe` 与内置 `arknights-damage-collector.exe` 回退）。
+  2. Linux/Proton 且 `collectorPath` 为空：同目录 `arknights-instance-collector`（原生 Linux ELF）→ 同目录 `arknights-instance-collector.exe`（Wine/Proton）→ 内置 `arknights-damage-collector.exe`。
+  3. Windows 且 `collectorPath` 为空：同目录 `arknights-instance-collector.exe` → 内置 `arknights-damage-collector.exe`。
+- **仅增强（`enhanced`）**：要求存在显式 `collectorPath` 或同目录增强采集器（`arknights-instance-collector` / `arknights-instance-collector.exe`），不自动回退只读。
 
 ## JSONL v1/v2（macOS 统计）
 

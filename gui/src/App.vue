@@ -60,7 +60,7 @@ const settings = useSettingsStore();
 const operators = useOperatorsStore();
 
 const configuredMode = computed<CollectorMode>(
-  () => settings.saved?.collectorMode ?? settings.draft?.collectorMode ?? 'auto',
+  () => settings.saved?.collectorMode ?? settings.draft?.collectorMode ?? 'readonly',
 );
 const activeCollectorKind = computed<CollectorKind | null>(() => {
   if (!overlay.running) return null;

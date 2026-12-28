@@ -470,4 +470,30 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn unconfirmed_external_eof_does_not_report_success_and_confirmed_code_wins() {
+        // Unconfirmed EOF (no `feed-exit` received before Quit) must fail, never succeed.
+        let mut unconfirmed = Collector::external();
+        unconfirmed.mark_external_exit(None);
+        let exit = unconfirmed.finished().expect("unconfirmed exit");
+        assert!(!exit.success());
+        assert_eq!(exit.code(), None);
+
+        // Confirmed `feed-exit 1` followed by EOF keeps exit code 1 (failure).
+        let mut failed = Collector::external();
+        failed.mark_external_exit(Some(1));
+        failed.mark_external_exit(None);
+        let exit = failed.finished().expect("failed exit");
+        assert!(!exit.success());
+        assert_eq!(exit.code(), Some(1));
+
+        // Confirmed `feed-exit 0` followed by EOF preserves clean success.
+        let mut ok = Collector::external();
+        ok.mark_external_exit(Some(0));
+        ok.mark_external_exit(None);
+        let exit = ok.finished().expect("clean exit");
+        assert!(exit.success());
+        assert_eq!(exit.code(), Some(0));
+    }
 }

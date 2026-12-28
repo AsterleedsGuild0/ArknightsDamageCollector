@@ -25,11 +25,12 @@ pub enum RestoreScope {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CollectorMode {
-    /// Prefer a configured `collectorPath` or sibling `arknights-instance-collector.exe`,
+    /// Prefer a configured `collectorPath` or sibling `arknights-instance-collector` / `.exe`,
     /// automatically falling back to the bundled read-only collector on exit codes 10/11.
-    #[default]
     Auto,
-    /// Always use the bundled read-only collector.
+    /// Always use the bundled read-only collector (default for fresh installs and legacy
+    /// configs without an explicit `collectorPath`).
+    #[default]
     Readonly,
     /// Require the enhanced/external collector without automatic fallback.
     Enhanced,
@@ -38,15 +39,15 @@ pub enum CollectorMode {
 impl CollectorMode {
     pub fn cli_value(self) -> Option<&'static str> {
         match self {
-            Self::Auto => None,
-            Self::Readonly => Some("readonly"),
+            Self::Auto => Some("auto"),
+            Self::Readonly => None,
             Self::Enhanced => Some("enhanced"),
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Settings {
     pub overlay: OverlayConfig,
     /// Capture directory for the collector; empty keeps the collector default.
@@ -61,6 +62,56 @@ pub struct Settings {
     pub auto_update_operators: bool,
     /// Another source of the operator name table, tried after GitHub and jsDelivr; empty for none.
     pub operators_url: String,
+}
+
+impl<'de> Deserialize<'de> for Settings {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(default, rename_all = "camelCase")]
+        struct RawSettings {
+            overlay: OverlayConfig,
+            output_dir: String,
+            collector_mode: Option<CollectorMode>,
+            collector_path: String,
+            language: Language,
+            auto_update_operators: bool,
+            operators_url: String,
+        }
+
+        impl Default for RawSettings {
+            fn default() -> Self {
+                let defaults = Settings::default();
+                Self {
+                    overlay: defaults.overlay,
+                    output_dir: defaults.output_dir,
+                    collector_mode: None,
+                    collector_path: defaults.collector_path,
+                    language: defaults.language,
+                    auto_update_operators: defaults.auto_update_operators,
+                    operators_url: defaults.operators_url,
+                }
+            }
+        }
+
+        let raw = RawSettings::deserialize(deserializer)?;
+        let collector_mode = match raw.collector_mode {
+            Some(mode) => mode,
+            // Legacy configs written before `collectorMode` existed: preserve an explicit
+            // external `collectorPath`, but stay on built-in read-only when no path was set
+            // so upgrading never silently launches a sibling executable.
+            None if !raw.collector_path.trim().is_empty() => CollectorMode::Auto,
+            None => CollectorMode::Readonly,
+        };
+        Ok(Self {
+            overlay: raw.overlay,
+            output_dir: raw.output_dir,
+            collector_mode,
+            collector_path: raw.collector_path,
+            language: raw.language,
+            auto_update_operators: raw.auto_update_operators,
+            operators_url: raw.operators_url,
+        })
+    }
 }
 
 /// Language of the GUI and the overlay. `System` follows the system language: the GUI detects it
@@ -295,7 +346,7 @@ impl Default for Settings {
         Self {
             overlay: Map::new(),
             output_dir: String::new(),
-            collector_mode: CollectorMode::Auto,
+            collector_mode: CollectorMode::Readonly,
             collector_path: String::new(),
             language: Language::System,
             auto_update_operators: true,
@@ -813,6 +864,7 @@ mod tests {
             .is_ok()
         );
         let relative = Settings {
+            collector_mode: CollectorMode::Auto,
             collector_path: "--collector".into(),
             ..Settings::default()
         }
@@ -834,6 +886,7 @@ mod tests {
         );
         assert!(
             Settings {
+                collector_mode: CollectorMode::Auto,
                 collector_path: std::env::temp_dir()
                     .join("custom-collector.exe")
                     .to_string_lossy()
@@ -843,6 +896,30 @@ mod tests {
             .validate()
             .is_ok()
         );
+    }
+
+    #[test]
+    fn legacy_settings_without_collector_mode_stay_readonly_unless_path_is_explicit() {
+        let empty: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.collector_mode, CollectorMode::Readonly);
+        assert!(empty.collector_path.is_empty());
+
+        let blank_path: Settings = serde_json::from_str(r#"{"collectorPath":"   "}"#).unwrap();
+        assert_eq!(blank_path.collector_mode, CollectorMode::Readonly);
+
+        let custom_path: Settings =
+            serde_json::from_str(r#"{"collectorPath":"C:\\tools\\custom.exe"}"#).unwrap();
+        assert_eq!(custom_path.collector_mode, CollectorMode::Auto);
+        assert_eq!(custom_path.collector_path, r"C:\tools\custom.exe");
+
+        let explicit_auto: Settings = serde_json::from_str(r#"{"collectorMode":"auto"}"#).unwrap();
+        assert_eq!(explicit_auto.collector_mode, CollectorMode::Auto);
+
+        // Preserve the pre-existing operators_url validation check in the previous test below.
+    }
+
+    #[test]
+    fn rejects_non_https_operators_url() {
         assert!(
             Settings {
                 operators_url: "http://mirror.example/battle_data.json".into(),
