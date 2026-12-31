@@ -5,10 +5,17 @@ import type { Layout } from './overlayConfig';
 /** Mirrors `Language` in `src-tauri/src/settings.rs`; `system` follows the system language. */
 export type Language = 'system' | 'en' | 'zh-CN';
 
+/** Mirrors `CollectorMode` in `src-tauri/src/settings.rs`. */
+export type CollectorMode = 'auto' | 'readonly' | 'enhanced';
+
+/** Actual active collector tier reported live by the overlay/launcher. */
+export type CollectorKind = 'nativeHook' | 'wineHook' | 'hook' | 'readonly' | 'custom';
+
 /** Mirrors `Settings` in `src-tauri/src/settings.rs`. */
 export interface Settings {
   overlay: Record<string, unknown>;
   outputDir: string;
+  collectorMode: CollectorMode;
   collectorPath: string;
   language: Language;
   autoUpdateOperators: boolean;
@@ -36,7 +43,7 @@ export interface OverlayExit {
 /** Mirrors `OverlayStatus` in `src-tauri/src/main.rs`. */
 export type OverlayStatus =
   | { state: 'stopped' }
-  | { state: 'running'; editing: boolean }
+  | { state: 'running'; editing: boolean; collectorKind: CollectorKind }
   | ({ state: 'exited' } & OverlayExit);
 
 /** Mirrors `Table` in `src-tauri/src/operators.rs`: the operator name table the overlay uses. */
@@ -127,6 +134,9 @@ export const saveSettings = (
 /** Starts the overlay in `language`, the one the GUI shows. */
 export const startOverlay = (language: Language) => invoke<void>('start_overlay', { language });
 export const stopOverlay = () => invoke<void>('stop_overlay');
+/** Whether an enhanced/external collector file exists at `collectorPath` or next to the app. */
+export const enhancedCollectorAvailable = (collectorPath: string) =>
+  invoke<boolean>('enhanced_collector_available', { collectorPath });
 /** Its state, and once it has exited, everything to troubleshoot that exit with. */
 export const overlayStatus = () => invoke<OverlayStatus>('overlay_status');
 /** Puts `text` on the system clipboard. */
@@ -168,6 +178,7 @@ export type LivePhase =
 export interface LiveRow {
   id: string;
   name: string;
+  cardUid?: number;
   total: number;
   averageDps: number | null;
   recentDps: number | null;
@@ -179,6 +190,7 @@ export interface LiveRow {
   trueDamage: number;
   elemental: number;
   share: number;
+  healingShare?: number | null;
 }
 
 export interface LiveSnapshot {
@@ -192,6 +204,7 @@ export interface LiveSnapshot {
   phase: LivePhase;
   detail: string | null;
   diagnostic?: string | null;
+  collectorKind?: CollectorKind | null;
   revision: number;
   observedAt: number | null;
   gameSeconds: number | null;

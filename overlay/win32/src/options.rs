@@ -4,8 +4,8 @@ use crate::{
 };
 use std::{ffi::OsString, path::PathBuf};
 
-pub const USAGE: &str = "Usage: arknights-damage-overlay [--collector <exe>] [--output-dir <directory>] [--allow-uac]\n\
-    [--config <file>] [--lang <en|zh-CN>] [--operators <file>] [--live]\n\n\
+pub const USAGE: &str = "Usage: arknights-damage-overlay [--collector <exe>] [--collector-mode <auto|readonly|enhanced>]\n\
+    [--output-dir <directory>] [--allow-uac] [--config <file>] [--lang <en|zh-CN>] [--operators <file>] [--live]\n\n\
     Starts arknights-damage-collector (default: next to this program) and shows per-operator\n\
     damage in widgets over the game window. On Windows, use the tray icon to hide the widgets or\n\
     exit; the overlay also exits a few seconds after the game closes. Under Wine/Proton there is\n\
@@ -37,9 +37,64 @@ pub const USAGE: &str = "Usage: arknights-damage-overlay [--collector <exe>] [--
     GUI uses `update {\"revision\":n,\"config\":{...}}` to preserve omitted placed coordinates.\n\
     Move and scale reports on standard output are `layout {\"revision\":n,\"layout\":{\"<widget>\":{...}}}`.";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CollectorMode {
+    Auto,
+    #[default]
+    Readonly,
+    Enhanced,
+}
+
+impl CollectorMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "readonly" => Some(Self::Readonly),
+            "enhanced" => Some(Self::Enhanced),
+            _ => None,
+        }
+    }
+}
+
+/// Primary collector to launch and optional built-in read-only fallback executable.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CollectorPlan {
+    pub primary: PathBuf,
+    pub fallback: Option<PathBuf>,
+}
+
+pub fn resolve_collector_plan(
+    overlay_exe: &std::path::Path,
+    explicit: Option<&std::path::Path>,
+    mode: CollectorMode,
+) -> CollectorPlan {
+    let builtin = overlay_exe.with_file_name(crate::protocol::COLLECTOR_EXE);
+    let sibling_enhanced = overlay_exe.with_file_name(crate::protocol::ENHANCED_COLLECTOR_EXE);
+    match mode {
+        CollectorMode::Readonly => CollectorPlan {
+            primary: builtin,
+            fallback: None,
+        },
+        CollectorMode::Enhanced => CollectorPlan {
+            primary: explicit.map(PathBuf::from).unwrap_or(sibling_enhanced),
+            fallback: None,
+        },
+        CollectorMode::Auto => {
+            let primary = match explicit {
+                Some(path) => path.to_path_buf(),
+                None if sibling_enhanced.is_file() => sibling_enhanced,
+                None => builtin.clone(),
+            };
+            let fallback = (primary != builtin && builtin.is_file()).then_some(builtin);
+            CollectorPlan { primary, fallback }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Options {
     pub collector: Option<PathBuf>,
+    pub collector_mode: CollectorMode,
     pub output: Option<PathBuf>,
     pub allow_uac: bool,
     /// Standalone configuration file.
@@ -51,12 +106,18 @@ pub struct Options {
     /// Emit `live <json>` presentation snapshots on stdout for the GUI.
     pub live: bool,
     pub initial_update: bool,
+    /// Receive collector snapshots/state from a host-managed external process (e.g. native Linux
+    /// ELF hook collector) over `feed-*` stdin commands instead of spawning a Win32 child first.
+    pub external_feed: bool,
+    /// Path to an `ADC3` file-backed 60 Hz camera link shared with a native Linux collector.
+    pub camera_file: Option<PathBuf>,
 }
 
 /// Returns `Ok(None)` for `--help`.
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>, String> {
     let mut options = Options {
         collector: None,
+        collector_mode: CollectorMode::Readonly,
         output: None,
         allow_uac: false,
         config: None,
@@ -64,7 +125,10 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
         operators: None,
         live: false,
         initial_update: false,
+        external_feed: false,
+        camera_file: None,
     };
+    let mut mode_explicit = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let mut value = || {
@@ -77,7 +141,16 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
             Some("--allow-uac") => options.allow_uac = true,
             Some("--live") => options.live = true,
             Some("--initial-update") => options.initial_update = true,
+            Some("--external-feed") => options.external_feed = true,
+            Some("--camera-file") => options.camera_file = Some(value()?.into()),
             Some("--collector") => options.collector = Some(value()?.into()),
+            Some("--collector-mode") => {
+                mode_explicit = true;
+                options.collector_mode = value()?
+                    .to_str()
+                    .and_then(CollectorMode::parse)
+                    .ok_or("--collector-mode takes auto, readonly, or enhanced")?;
+            }
             Some("--output-dir") => options.output = Some(value()?.into()),
             Some("--config") => options.config = Some(value()?.into()),
             Some("--operators") => options.operators = Some(value()?.into()),
@@ -91,6 +164,11 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
             }
             _ => return Err(format!("unknown option {}", arg.to_string_lossy())),
         }
+    }
+    // Preserve standalone `--collector <exe>` compatibility when `--collector-mode` is omitted:
+    // keep built-in read-only by default, but run an explicit custom collector with fallback.
+    if !mode_explicit && options.collector.is_some() {
+        options.collector_mode = CollectorMode::Auto;
     }
     Ok(Some(options))
 }
@@ -119,6 +197,16 @@ pub enum Command {
     Pause,
     Resume,
     ShowGame,
+    /// External host-managed collector JSONL snapshot line (`--external-feed`).
+    FeedEntry(String),
+    /// External host-managed collector stderr / `adc-state` line (`--external-feed`).
+    FeedState(String),
+    /// External collector exited with a fallback code (10/11); switch to Wine `.exe` fallback.
+    FeedFallback(Option<i32>),
+    /// External collector exited cleanly or fatally (no fallback).
+    FeedExit(Option<i32>),
+    /// Graceful stop request while stdin remains open for final external feed frames and exit code.
+    Stop,
     /// The launcher's command pipe closed; standalone stdin EOF is not a stop request.
     Quit,
 }
@@ -131,6 +219,7 @@ pub fn command(line: &str) -> Option<Result<Command, String>> {
         "pause" => return Some(Ok(Command::Pause)),
         "resume" => return Some(Ok(Command::Resume)),
         "show-game" => return Some(Ok(Command::ShowGame)),
+        "stop" => return Some(Ok(Command::Stop)),
         _ => {}
     }
     let (name, argument) = trimmed.split_once(' ')?;
@@ -144,6 +233,24 @@ pub fn command(line: &str) -> Option<Result<Command, String>> {
             "off" => Some(Ok(Command::Edit(false))),
             _ => None,
         },
+        "feed-entry" if !argument.is_empty() => Some(Ok(Command::FeedEntry(argument.to_owned()))),
+        "feed-state" if !argument.is_empty() => Some(Ok(Command::FeedState(argument.to_owned()))),
+        "feed-fallback" => {
+            let code = if argument == "none" {
+                None
+            } else {
+                Some(argument.parse::<i32>().ok()?)
+            };
+            Some(Ok(Command::FeedFallback(code)))
+        }
+        "feed-exit" => {
+            let code = if argument == "none" {
+                None
+            } else {
+                Some(argument.parse::<i32>().ok()?)
+            };
+            Some(Ok(Command::FeedExit(code)))
+        }
         _ => None,
     }
 }
@@ -173,6 +280,42 @@ mod tests {
         let parsed = parse([OsString::from("--live")]).unwrap().unwrap();
         assert!(parsed.live);
         assert!(!parsed.initial_update);
+        assert!(!parsed.external_feed);
+        assert!(parsed.camera_file.is_none());
+
+        let ext = parse(
+            [
+                "--live",
+                "--external-feed",
+                "--camera-file",
+                r"Z:\tmp\adc-cam.bin",
+            ]
+            .map(OsString::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(ext.external_feed);
+        assert_eq!(ext.camera_file, Some(PathBuf::from(r"Z:\tmp\adc-cam.bin")));
+        assert_eq!(
+            command("feed-entry {\"version\":5}\n"),
+            Some(Ok(Command::FeedEntry("{\"version\":5}".into())))
+        );
+        assert_eq!(
+            command("feed-state Waiting for the official Windows client."),
+            Some(Ok(Command::FeedState(
+                "Waiting for the official Windows client.".into()
+            )))
+        );
+        assert_eq!(
+            command("feed-fallback 11"),
+            Some(Ok(Command::FeedFallback(Some(11))))
+        );
+        assert_eq!(
+            command("feed-fallback none"),
+            Some(Ok(Command::FeedFallback(None)))
+        );
+        assert_eq!(command("feed-exit 0"), Some(Ok(Command::FeedExit(Some(0)))));
+        assert_eq!(command("stop"), Some(Ok(Command::Stop)));
     }
 
     #[test]
@@ -198,5 +341,65 @@ mod tests {
         assert!(!config.widgets.status.common.enabled);
         assert!(config.widgets.meter.common.enabled);
         assert!(matches!(command("config {"), Some(Err(_))));
+    }
+
+    #[test]
+    fn collector_mode_parsing_and_plan_resolution() {
+        let default_parsed = parse(std::iter::empty::<OsString>()).unwrap().unwrap();
+        assert_eq!(default_parsed.collector_mode, CollectorMode::Readonly);
+
+        let explicit_collector = parse([
+            OsString::from("--collector"),
+            OsString::from("custom.exe"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(explicit_collector.collector_mode, CollectorMode::Auto);
+
+        let parsed = parse([
+            OsString::from("--collector-mode"),
+            OsString::from("readonly"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed.collector_mode, CollectorMode::Readonly);
+        assert!(
+            parse([
+                OsString::from("--collector-mode"),
+                OsString::from("invalid"),
+            ])
+            .is_err()
+        );
+
+        let dir = std::env::temp_dir().join(format!("adc-overlay-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let overlay = dir.join("arknights-damage-overlay.exe");
+        let builtin = dir.join(crate::protocol::COLLECTOR_EXE);
+        let enhanced = dir.join(crate::protocol::ENHANCED_COLLECTOR_EXE);
+        std::fs::write(&builtin, b"open").unwrap();
+
+        // Auto without sibling enhanced -> built-in only, no fallback.
+        let plan = resolve_collector_plan(&overlay, None, CollectorMode::Auto);
+        assert_eq!(plan.primary, builtin);
+        assert_eq!(plan.fallback, None);
+
+        // Auto with sibling enhanced -> enhanced primary + built-in fallback.
+        std::fs::write(&enhanced, b"closed").unwrap();
+        let plan = resolve_collector_plan(&overlay, None, CollectorMode::Auto);
+        assert_eq!(plan.primary, enhanced);
+        assert_eq!(plan.fallback, Some(builtin.clone()));
+
+        // Readonly ignores sibling enhanced and custom collector.
+        let plan = resolve_collector_plan(&overlay, Some(&enhanced), CollectorMode::Readonly);
+        assert_eq!(plan.primary, builtin);
+        assert_eq!(plan.fallback, None);
+
+        // Enhanced never sets a fallback.
+        let plan = resolve_collector_plan(&overlay, None, CollectorMode::Enhanced);
+        assert_eq!(plan.primary, enhanced);
+        assert_eq!(plan.fallback, None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

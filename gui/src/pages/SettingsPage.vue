@@ -6,10 +6,11 @@ import {
   mdiRefresh,
   mdiRestore,
 } from '@mdi/js';
-import { computed, ref, shallowRef } from 'vue';
+import { computed, onActivated, onMounted, ref, shallowRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import OverlaySettings from '../components/OverlaySettings.vue';
 import SettingsIssue from '../components/SettingsIssue.vue';
+import { enhancedCollectorAvailable } from '../api';
 import { errorText } from '../i18n';
 import { useOperatorsStore } from '../stores/operators';
 import { useOverlayStore } from '../stores/overlay';
@@ -24,6 +25,43 @@ const live = useLiveStore();
 const tab = defineModel<'overlay' | 'capture' | 'operators'>('tab', { required: true });
 const restored = ref(false);
 const undo = shallowRef<() => Promise<boolean>>();
+const enhancedAvailable = ref(true);
+let availabilityCheck = 0;
+
+async function refreshEnhancedAvailability() {
+  if (live.isMacos) return;
+  const req = ++availabilityCheck;
+  const path = settings.draft?.collectorPath ?? '';
+  try {
+    const ok = await enhancedCollectorAvailable(path);
+    if (req === availabilityCheck) enhancedAvailable.value = ok;
+  } catch {
+    if (req === availabilityCheck) enhancedAvailable.value = false;
+  }
+}
+
+onMounted(() => void refreshEnhancedAvailability());
+onActivated(() => void refreshEnhancedAvailability());
+watch(
+  () => [settings.draft?.collectorPath, tab.value] as const,
+  () => void refreshEnhancedAvailability(),
+);
+
+const collectorModeItems = computed(() => [
+  { title: t('settings.collectorModes.auto'), value: 'auto' },
+  { title: t('settings.collectorModes.readonly'), value: 'readonly' },
+  {
+    title: t('settings.collectorModes.enhanced'),
+    value: 'enhanced',
+    props: { disabled: !enhancedAvailable.value },
+  },
+]);
+const enhancedBlocked = computed(
+  () =>
+    !live.isMacos &&
+    !enhancedAvailable.value &&
+    settings.draft?.collectorMode === 'enhanced',
+);
 
 async function restoreDefaults() {
   undo.value = await settings.restoreOverlayDefaults();
@@ -105,8 +143,22 @@ async function save() {
             :hint="t(live.isMacos ? 'live.captureDirHint' : 'settings.captureDirHint')"
             persistent-hint
           />
-          <v-text-field
+          <v-select
             v-if="!live.isMacos"
+            v-model="settings.draft.collectorMode"
+            class="mt-4"
+            :label="t('settings.collectorMode')"
+            :hint="
+              enhancedAvailable
+                ? t('settings.collectorModeHint')
+                : t('settings.enhancedUnavailableHint')
+            "
+            persistent-hint
+            :error="enhancedBlocked"
+            :items="collectorModeItems"
+          />
+          <v-text-field
+            v-if="!live.isMacos && settings.draft.collectorMode !== 'readonly'"
             v-model="settings.draft.collectorPath"
             class="mt-4"
             :label="t('settings.collectorPath')"
@@ -217,7 +269,7 @@ async function save() {
         <v-btn
           variant="flat"
           color="primary"
-          :disabled="!settings.dirty"
+          :disabled="!settings.dirty || enhancedBlocked"
           :loading="settings.saving"
           @click="save"
         >

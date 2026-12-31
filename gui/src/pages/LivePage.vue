@@ -18,7 +18,13 @@ import { useTheme } from 'vuetify';
 import { copyText, type LiveRow } from '../api';
 import { errorText } from '../i18n';
 import { linePath, smoothingBucket, type LinePoint } from '../linePath';
-import { operatorLines, useLiveSorting, type DamageTypeKey, type SortKey } from '../liveControls';
+import {
+  operatorLines,
+  rowHealingShare,
+  useLiveSorting,
+  type DamageTypeKey,
+  type SortKey,
+} from '../liveControls';
 import { overlayDefaults, type CurveStyle } from '../overlayConfig';
 import { TREND_SECONDS, useLiveStore, type LiveTrendPoint } from '../stores/live';
 import { useSettingsStore } from '../stores/settings';
@@ -229,9 +235,7 @@ function formatAxisRate(value: number): string {
 }
 
 function healingShare(row: LiveRow): number | null {
-  const total = viewSnapshot.value.totalHealing;
-  if (row.healing === null || total === null) return null;
-  return total > 0 ? row.healing / total : 0;
+  return rowHealingShare(row, viewSnapshot.value.totalHealing);
 }
 
 function operatorPeakDps(id: string): number | null {
@@ -265,7 +269,10 @@ const observed = computed(() =>
 );
 
 const boardUnitsById = computed(() => {
-  const map = new Map<string, { col: number; row: number; height: number }[]>();
+  const map = new Map<
+    string,
+    { col: number; row: number; height: number; card_uid?: number }[]
+  >();
   const board = viewSnapshot.value.board;
   if (board) {
     for (const unit of board.units) {
@@ -283,9 +290,15 @@ const boardSummaryTitle = computed(() => {
   return `${board.level} (${board.width}×${board.height})`;
 });
 
-function unitDeploymentInfo(id: string) {
-  const units = boardUnitsById.value.get(id);
-  if (!units || units.length === 0) return null;
+function unitDeploymentInfo(row: LiveRow) {
+  const baseId = row.id.split('#')[0];
+  const allUnits = boardUnitsById.value.get(baseId);
+  if (!allUnits || allUnits.length === 0) return null;
+  const units =
+    row.cardUid !== undefined
+      ? allUnits.filter((unit) => unit.card_uid === row.cardUid)
+      : allUnits;
+  if (units.length === 0) return null;
   const tiles = units.map((unit) => ({
     key: `${unit.col}-${unit.row}-${unit.height}`,
     tile: t('live.boardTile', { col: unit.col, row: unit.row }),
@@ -664,7 +677,7 @@ const displayRows = computed(() =>
     row,
     dmgShare: row.share,
     healShare: healingShare(row),
-    deployment: unitDeploymentInfo(row.id),
+    deployment: unitDeploymentInfo(row),
     peakDps: operatorPeakDps(row.id),
     peakHps: operatorPeakHps(row.id),
   })),
@@ -801,7 +814,7 @@ async function copyBattleSummary() {
   lines.push('');
   const list = rows.value.slice(0, 12);
   list.forEach((row, index) => {
-    const copies = unitDeploymentInfo(row.id)?.count ?? 0;
+    const copies = row.cardUid !== undefined ? 1 : (unitDeploymentInfo(row)?.count ?? 0);
     const label = copies > 1 ? `${row.name} ×${copies}` : row.name;
     if (metric.value === 'damage') {
       lines.push(

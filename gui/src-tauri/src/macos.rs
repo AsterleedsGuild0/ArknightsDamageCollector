@@ -12,6 +12,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub fn validate_collector(_overlay: &Path, _settings: &Settings) -> Result<(), Error> {
+    Ok(())
+}
+
+pub fn has_enhanced_collector(_overlay: &Path, _custom_path: Option<&Path>) -> bool {
+    false
+}
+
 pub fn overlay_path() -> Result<PathBuf, Error> {
     let executable = std::env::current_exe().map_err(Error::start)?;
     if let Some(macos_dir) = executable.parent() {
@@ -190,6 +198,10 @@ impl Overlay {
         &self.collector
     }
 
+    pub fn collector_kind(&self) -> &'static str {
+        "readonly"
+    }
+
     pub fn program(&self) -> &str {
         &self.program
     }
@@ -234,6 +246,11 @@ impl Overlay {
         self.end_with_timeout(Duration::from_secs(5))?;
         self.feed.stop(self.generation, None);
         Ok(())
+    }
+
+    pub fn stop_with_input(&mut self, input: Option<Input>) -> Result<(), Error> {
+        drop(input);
+        self.stop()
     }
 }
 
@@ -385,7 +402,7 @@ printf 'layout {"revision":1,"layout":{"meter":{"x":0.42}}}\n'"#,
             assert_eq!(owned.id(), 7);
             assert_eq!(owned.exit_status().unwrap().unwrap().code(), Some(code));
             assert_eq!(session.live.diagnostic().as_deref(), Some(key));
-            session.finish(owned).unwrap();
+            session.finish(owned, None).unwrap();
             fs::remove_dir_all(path.parent().unwrap()).unwrap();
         }
     }
@@ -455,15 +472,15 @@ exit 1"#,
         .unwrap();
         drop(input);
         let session = crate::Session::default();
-        let first = session.finish(overlay);
+        let first = session.finish(overlay, None);
         let pending = crate::lock(&session.overlay).take().unwrap();
-        let second = session.finish(pending);
+        let second = session.finish(pending, None);
         fs::write(path.with_extension("sh.end"), "").unwrap();
         assert!(matches!(first, Err(Error::StopTimedOut)));
         assert!(matches!(second, Err(Error::StopTimedOut)));
         let mut owned = crate::lock(&session.overlay).take().unwrap();
         let _ = owned.exit_status().unwrap();
-        session.finish(owned).unwrap();
+        session.finish(owned, None).unwrap();
         assert!(crate::lock(&session.overlay).is_none());
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }

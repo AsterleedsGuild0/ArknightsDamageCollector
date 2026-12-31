@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia';
 import { computed, ref, watch } from 'vue';
 import {
+  type CollectorKind,
   type OverlayStatus,
   overlayStatus,
   setOverlayEdit,
@@ -20,6 +21,9 @@ export const useOverlayStore = defineStore('overlay', () => {
 
   const running = computed(() => status.value.state === 'running');
   const editing = computed(() => status.value.state === 'running' && status.value.editing);
+  const collectorKind = computed<CollectorKind | null>(() =>
+    status.value.state === 'running' ? status.value.collectorKind : null,
+  );
   /** The overlay's exit, once it has exited on its own. */
   const exit = computed(() => (status.value.state === 'exited' ? status.value : null));
   /** The overlay exited with an error, which its troubleshooting report helps with. */
@@ -119,8 +123,14 @@ export const useOverlayStore = defineStore('overlay', () => {
     reportableExit,
     label,
     refresh,
+    collectorKind,
     // The overlay starts in the GUI's language and follows it while running.
     start: () => run(() => startOverlay(i18n.global.locale.value)),
     stop: () => run(stopOverlay),
+    restart: () =>
+      run(async () => {
+        await stopOverlay();
+        await startOverlay(i18n.global.locale.value);
+      }),
   };
 });

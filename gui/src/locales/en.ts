@@ -210,10 +210,34 @@ const en = {
     captureDirPlaceholder: 'Collector default',
     captureDirHint:
       'An absolute path; leave empty for the collector default. Under Proton, Linux paths are passed as Z: paths.',
+    collectorMode: 'Collector mode',
+    collectorModeHint:
+      'Auto prefers an installed enhanced collector (arknights-instance-collector / .exe) and automatically falls back to the built-in read-only collector if unsupported or blocked. Saving restarts a running overlay live.',
+    collectorModes: {
+      auto: 'Auto (prefer enhanced, fallback to read-only)',
+      readonly: 'Read-only only (built-in open-source)',
+      enhanced: 'Enhanced only (no automatic fallback)',
+    },
+    collectorModesShort: {
+      auto: 'Auto',
+      readonly: 'Read-only',
+      enhanced: 'Enhanced',
+    },
+    collectorKinds: {
+      nativeHook: 'Native Hook',
+      wineHook: 'Wine Hook',
+      hook: 'Hook',
+      readonly: 'Read-only',
+      custom: 'Custom',
+    },
+    collectorBadgeClickHint: 'Click to open capture settings',
+    collectorActiveTooltip: 'Active collector: {actual} · Policy: {configured}',
+    enhancedUnavailableHint:
+      'No external enhanced collector file found (sibling or custom path); Enhanced mode is disabled.',
     collectorPath: 'External collector executable',
-    collectorPathPlaceholder: 'Built-in read-only collector',
+    collectorPathPlaceholder: 'Auto-discover sibling enhanced collector or built-in read-only',
     collectorPathHint:
-      'Optional absolute path to a separate JSONL v5 collector process (--collector); leave empty for the built-in read-only collector. Under Proton, Linux paths are passed as Z: paths. Takes effect on next Start.',
+      'Optional absolute path to a separate JSONL v5 collector process (--collector); leave empty to auto-discover arknights-instance-collector / .exe next to the app or use the built-in read-only collector. Saving restarts a running overlay live.',
     restoreDefaults: 'Restore overlay defaults',
     defaultsSaved: 'Overlay defaults saved',
     unsaved: 'Unsaved changes',

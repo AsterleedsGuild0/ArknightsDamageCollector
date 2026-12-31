@@ -3,6 +3,16 @@
 version = 4
 
 [[package]]
+name = "adc-core"
+version = "0.1.0"
+source = "git+https://github.com/AsterleedsGuild0/adc-core.git?rev=a7a84f2f46c55066df6cd3a43b0ef42a1dde2ecd#a7a84f2f46c55066df6cd3a43b0ef42a1dde2ecd"
+dependencies = [
+ "serde",
+ "serde_json",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -72,16 +82,17 @@ dependencies = [
 name = "arknights-damage-collector"
 version = "0.1.0"
 dependencies = [
+ "adc-core",
  "ctrlc",
  "serde",
  "serde_json",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "arknights-damage-gui"
 version = "0.1.0"
 dependencies = [
+ "adc-core",
  "libc",
  "serde",
  "serde_json",
@@ -96,6 +107,7 @@ dependencies = [
 name = "arknights-damage-overlay"
 version = "0.1.0"
 dependencies = [
+ "adc-core",
  "serde",
  "serde_json",
  "windows-sys 0.61.2",

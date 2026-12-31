@@ -23,7 +23,10 @@ pub fn phase(
         _ if paused => "paused",
         _ if read_failed => "delayed",
         Some("Client or data layout unsupported; waiting for a different process.") => "error",
-        Some("Waiting for the authorized read-only worker.") => "starting",
+        Some(
+            "Waiting for the authorized read-only worker."
+            | "Waiting for the authorized enhanced worker.",
+        ) => "starting",
         Some("Waiting for the official Windows client." | crate::capture::MULTIPLE_GAMES) => {
             "waitingGame"
         }
@@ -99,6 +102,18 @@ impl Output {
         Ok(read)
     }
 
+    /// Consumes one complete line pushed from an external host-managed collector (`--external-feed`).
+    pub fn push_line(&mut self, raw: &str, board: &mut Board, now: Instant) {
+        Self::line(
+            raw.as_bytes(),
+            true,
+            &mut self.latest,
+            &mut self.stream,
+            board,
+            now,
+        );
+    }
+
     fn line(
         raw: &[u8],
         complete: bool,
@@ -154,6 +169,11 @@ impl Output {
         }
     }
 
+    /// Whether the collector has emitted a structured `adc-state` lifecycle event.
+    pub fn has_state(&self) -> bool {
+        matches!(self.latest, Some(Line::State(_)))
+    }
+
     // A snapshot from a newer worker supersedes the old worker's disconnect notice.
     pub fn notice(&self, board: &Board) -> Option<&str> {
         let Some(Line::Other(line)) = self.latest.as_ref() else {
@@ -203,11 +223,22 @@ mod tests {
             crate::capture::MULTIPLE_GAMES,
             "Client or data layout unsupported; waiting for a different process.",
             "Waiting for the authorized read-only worker.",
+            "Waiting for the authorized enhanced worker.",
         ] {
             let (phase, detail) = live_phase(&board, true, true, Some(line), None);
             assert_eq!(phase, "paused");
             assert_eq!(detail.as_deref(), Some(text::collector_line(line)));
         }
+        assert_eq!(
+            phase(
+                &board,
+                true,
+                false,
+                Some("Waiting for the authorized enhanced worker."),
+                false,
+            ),
+            "starting"
+        );
         assert_eq!(live_phase(&board, true, true, None, None), ("paused", None));
     }
 

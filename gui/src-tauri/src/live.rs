@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::process::{Child, ChildStdin};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tauri::ipc::Channel;
@@ -29,6 +29,8 @@ pub struct Snapshot {
     pub phase: String,
     pub detail: Option<String>,
     pub diagnostic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collector_kind: Option<String>,
     pub revision: u64,
     pub observed_at: Option<f64>,
     pub game_seconds: Option<f64>,
@@ -73,6 +75,8 @@ pub struct Unit {
 pub struct Row {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_uid: Option<u32>,
     pub total: f64,
     pub average_dps: Option<f64>,
     pub recent_dps: Option<f64>,
@@ -84,6 +88,8 @@ pub struct Row {
     pub true_damage: f64,
     pub elemental: f64,
     pub share: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub healing_share: Option<f64>,
 }
 
 impl Snapshot {
@@ -113,6 +119,8 @@ impl Snapshot {
             )
         }) && self.diagnostic.as_ref().is_none_or(|key| {
             !key.is_empty() && key.len() <= 64 && key.bytes().all(|b| b.is_ascii_alphabetic())
+        }) && self.collector_kind.as_deref().is_none_or(|kind| {
+            matches!(kind, "nativeHook" | "wineHook" | "hook" | "readonly" | "custom")
         }) && self.rows.len() <= 128
             && self.board.as_ref().is_none_or(|board| {
                 !board.level.is_empty()
@@ -147,6 +155,7 @@ impl Snapshot {
                 row.id.starts_with("char_")
                     && row.id.len() <= 256
                     && row.name.len() <= 1024
+                    && row.card_uid.is_none_or(|uid| uid > 0)
                     && [
                         row.total,
                         row.physical,
@@ -163,11 +172,13 @@ impl Snapshot {
                         row.healing,
                         row.average_hps,
                         row.recent_hps,
+                        row.healing_share,
                     ]
                     .into_iter()
                     .flatten()
                     .all(number)
                     && row.share <= 1.000001
+                    && row.healing_share.is_none_or(|v| v <= 1.000001)
             })
     }
 }
@@ -176,6 +187,7 @@ impl Snapshot {
 pub enum Message {
     Snapshot(Box<Snapshot>),
     Layout(crate::settings::LayoutReport),
+    Control(u8),
 }
 
 #[derive(Debug)]
@@ -220,6 +232,13 @@ fn read<R: BufRead>(reader: &mut R) -> Result<Option<Message>, StreamError> {
             serde_json::from_slice(json).map_err(|_| StreamError::protocol("streamInvalid"))?;
         return Ok(Some(Message::Layout(layout)));
     }
+    if let Some(rest) = bytes.strip_prefix(b"control ") {
+        let byte = std::str::from_utf8(rest)
+            .ok()
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .ok_or_else(|| StreamError::protocol("streamInvalid"))?;
+        return Ok(Some(Message::Control(byte)));
+    }
     let payload = bytes.strip_prefix(b"live ").unwrap_or(&bytes);
     let value: Snapshot =
         serde_json::from_slice(payload).map_err(|_| StreamError::protocol("streamInvalid"))?;
@@ -229,18 +248,94 @@ fn read<R: BufRead>(reader: &mut R) -> Result<Option<Message>, StreamError> {
     Ok(Some(Message::Snapshot(Box::new(value))))
 }
 
+struct InputPipe {
+    writer: Mutex<Option<BufWriter<ChildStdin>>>,
+    ready: (Mutex<bool>, Condvar),
+}
+
+impl InputPipe {
+    fn send_line(&self, line: &str) -> io::Result<()> {
+        let mut guard = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(writer) = guard.as_mut() else {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "overlay input pipe closed",
+            ));
+        };
+        writeln!(writer, "{line}")?;
+        writer.flush()
+    }
+
+    fn mark_ready(&self) {
+        let (lock, cvar) = &self.ready;
+        let mut ready = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*ready {
+            *ready = true;
+            cvar.notify_all();
+        }
+    }
+
+    fn close(&self) {
+        let _ = self
+            .writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        self.mark_ready();
+    }
+}
+
+/// Cloneable sender sharing the overlay's stdin pipe with a Linux native collector bridge.
+/// Waits until the GUI has written the first `update` (`--initial-update`) before forwarding
+/// `feed-*` lines so line 1 is guaranteed to be the initial config update.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[derive(Clone)]
+pub struct InputBridge(Arc<InputPipe>);
+
+#[cfg(all(unix, not(target_os = "macos")))]
+impl InputBridge {
+    pub fn wait_ready(&self) {
+        let (lock, cvar) = &self.0.ready;
+        let mut ready = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*ready {
+            ready = cvar.wait(ready).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    pub fn send_line(&self, line: &str) -> io::Result<()> {
+        self.0.send_line(line)
+    }
+}
+
 /// Shared by the native overlay and the macOS bridge. The lifecycle lock
 /// owns the command pipe separately so a blocked write never holds the status lock.
-pub struct Input(BufWriter<ChildStdin>);
+pub struct Input(Arc<InputPipe>);
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        // Close the underlying ChildStdin immediately on drop even if a background bridge thread
+        // still holds an `InputBridge`, preserving EOF-driven overlay shutdown semantics.
+        self.0.close();
+    }
+}
 
 impl Input {
     pub fn take(child: &mut Child) -> Self {
-        Self(BufWriter::new(child.stdin.take().expect("stdin is piped")))
+        Self(Arc::new(InputPipe {
+            writer: Mutex::new(Some(BufWriter::new(
+                child.stdin.take().expect("stdin is piped"),
+            ))),
+            ready: (Mutex::new(false), Condvar::new()),
+        }))
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub fn bridge(&self) -> InputBridge {
+        InputBridge(Arc::clone(&self.0))
     }
 
     pub fn send(&mut self, command: &str) -> io::Result<()> {
-        writeln!(self.0, "{command}")?;
-        self.0.flush()
+        self.0.send_line(command)
     }
 
     pub fn language(&mut self, code: &str) -> io::Result<()> {
@@ -253,10 +348,24 @@ impl Input {
             revision: u64,
             config: &'a OverlayConfig,
         }
-        self.0.write_all(b"update ")?;
-        serde_json::to_writer(&mut self.0, &Update { revision, config })?;
-        self.0.write_all(b"\n")?;
-        self.0.flush()
+        let mut guard = self
+            .0
+            .writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(writer) = guard.as_mut() else {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "overlay input pipe closed",
+            ));
+        };
+        writer.write_all(b"update ")?;
+        serde_json::to_writer(&mut *writer, &Update { revision, config })?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+        drop(guard);
+        self.0.mark_ready();
+        Ok(())
     }
 
     pub fn edit(&mut self, on: bool) -> io::Result<()> {
@@ -327,6 +436,16 @@ impl Readers {
         generation: u64,
         on_layout: impl Fn(crate::settings::LayoutReport) + Send + 'static,
     ) -> Self {
+        Self::start_with_control(child, feed, generation, on_layout, |_| {})
+    }
+
+    pub fn start_with_control(
+        child: &mut Child,
+        feed: Feed,
+        generation: u64,
+        on_layout: impl Fn(crate::settings::LayoutReport) + Send + 'static,
+        on_control: impl Fn(u8) + Send + 'static,
+    ) -> Self {
         let read_progress = Arc::new(AtomicUsize::new(0));
         let stdout = OutputPipe {
             pipe: child.stdout.take().expect("stdout is piped"),
@@ -354,6 +473,7 @@ impl Readers {
                 match read(&mut reader) {
                     Ok(Some(Message::Snapshot(snapshot))) => feed.publish(generation, *snapshot),
                     Ok(Some(Message::Layout(layout))) => on_layout(layout),
+                    Ok(Some(Message::Control(byte))) => on_control(byte),
                     Ok(None) => break,
                     Err(error) => {
                         feed.fail(generation, error.key, error.detail);
@@ -361,6 +481,9 @@ impl Readers {
                     }
                 }
             }
+            // If the overlay exits abruptly without emitting `control 255`, notify any attached
+            // native collector to stop and uninstall its detours immediately.
+            on_control(adc_core::protocol::STOP);
         });
         Self {
             output,
@@ -466,6 +589,7 @@ impl State {
             self.snapshot.group_state = Some("lastObserved".into());
         }
         self.snapshot.detail = detail;
+        self.snapshot.collector_kind = None;
         self.snapshot.recent_dps = None;
         self.snapshot.recent_hps = None;
         self.snapshot.board = None;
@@ -1021,6 +1145,15 @@ mod tests {
         assert_eq!(legacy.recent_dps, None);
         assert_eq!(legacy.total_healing, None);
         assert_eq!(legacy.rows[0].healing, None);
+        assert_eq!(legacy.rows[0].healing_share, None);
+
+        // Wire `healingShare` passes validation within [0, 1] and rejects out-of-range values.
+        let mut with_hs = decoded.clone();
+        with_hs.rows[0].healing_share = Some(102.0 / 202.0);
+        assert!(with_hs.valid());
+        let mut bad_hs = decoded.clone();
+        bad_hs.rows[0].healing_share = Some(1.05);
+        assert!(!bad_hs.valid());
 
         let feed = Feed::default();
         let generation = feed.begin(1);
@@ -1066,5 +1199,52 @@ mod tests {
         assert_eq!(state.snapshot.revision, 3);
         assert_eq!(state.snapshot.phase, "starting");
         assert_eq!(state.snapshot.detail, None);
+    }
+
+    #[test]
+    fn paused_collector_switch_delivers_retired_unsettled_round_to_subscriber_exactly_once() {
+        let feed = Feed::default();
+        let (tx, rx) = std::sync::mpsc::channel::<Snapshot>();
+        feed.subscribe(tauri::ipc::Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(json) = body {
+                let snap: Snapshot = serde_json::from_str(&json).unwrap();
+                let _ = tx.send(snap);
+            }
+            Ok(())
+        }));
+        let _initial = rx.recv().unwrap();
+        let generation = feed.begin(1);
+        let _starting = rx.recv().unwrap();
+
+        let snap = |phase: &str, archive_only: bool, round: u64, total: f64, group_state: &str| {
+            Snapshot {
+                archive_only,
+                phase: phase.into(),
+                round: Some(round),
+                group_state: Some(group_state.into()),
+                total: Some(total),
+                ..Snapshot::default()
+            }
+        };
+
+        // Round 7 live 600 -> pause -> unsettled 700 arrives (stashed as paused/archiveOnly)
+        // -> retire_for_switch emits waitingBattle/archiveOnly 700 -> frozen 600 stays on screen
+        // -> replacement collector sends Round 8 total 9 -> resume & stop.
+        feed.publish(generation, snap("live", false, 7, 600.0, "active"));
+        feed.publish(generation, snap("paused", false, 7, 600.0, "active"));
+        feed.publish(generation, snap("paused", true, 7, 700.0, "lastObserved"));
+        feed.publish(generation, snap("waitingBattle", true, 7, 700.0, "lastObserved"));
+        feed.publish(generation, snap("paused", false, 7, 600.0, "active"));
+        feed.publish(generation, snap("live", false, 8, 9.0, "active"));
+        feed.stop(generation, None);
+
+        let delivered: Vec<Snapshot> = rx.try_iter().collect();
+        let round7_700: Vec<&Snapshot> = delivered
+            .iter()
+            .filter(|s| s.round == Some(7) && s.total == Some(700.0))
+            .collect();
+        assert_eq!(round7_700.len(), 1, "delivered: {delivered:?}");
+        assert!(round7_700[0].archive_only);
+        assert!(delivered.iter().any(|s| s.round == Some(8) && s.total == Some(9.0)));
     }
 }

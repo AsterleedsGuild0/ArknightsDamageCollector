@@ -2,6 +2,7 @@
 //! observations follow the collector; widget painting and game-window placement have their own clock.
 use crate::{
     camera::Camera,
+    camera_file::FileCameraHost,
     camera_link::Link,
     capture::{self, Board, UnitTile},
     collector::Collector,
@@ -56,7 +57,6 @@ use windows_sys::Win32::{
 };
 
 const CAPTION: &str = "Arknights Damage Overlay";
-const COLLECTOR_EXE: &str = "arknights-damage-collector.exe";
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 const STOP_GRACE: Duration = Duration::from_millis(1500);
 const STOP_POLL: Duration = Duration::from_millis(20);
@@ -111,12 +111,13 @@ pub fn main() {
     // SAFETY: Called before any window exists; failure leaves the default awareness.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let _instance = single_instance();
-    let collector_exe = match &options.collector {
-        Some(path) => path.clone(),
-        None => env::current_exe()
-            .map(|exe| exe.with_file_name(COLLECTOR_EXE))
-            .unwrap_or_else(|error| fail(&text::cannot_locate_program(error))),
-    };
+    let self_exe = env::current_exe().unwrap_or_else(|error| fail(&text::cannot_locate_program(error)));
+    let plan = options::resolve_collector_plan(
+        &self_exe,
+        options.collector.as_deref(),
+        options.collector_mode,
+    );
+    let collector_exe = plan.primary;
     let output = options
         .output
         .clone()
@@ -142,26 +143,68 @@ pub fn main() {
     let (camera_token, camera_link) = Link::create(config.camera_hz)
         .unwrap_or_else(|error| fail(&text::cannot_create_camera_link(error)));
     camera_link.set_enabled(config.widgets.heads.enabled);
-    let collector = Collector::spawn(
-        &collector_exe,
-        &output,
-        &config,
-        camera_token,
-        options.allow_uac,
-        move || {
-            wake(thread_id);
-        },
-    )
-    .unwrap_or_else(|error| fail(&text::cannot_start(&collector_exe, error)));
+    let builtin = self_exe.with_file_name(crate::protocol::COLLECTOR_EXE);
+    let (collector, camera_file, wine_enhanced_fallback, fallback_collector, initial_kind) =
+        if options.external_feed {
+            let cam_file = options.camera_file.as_deref().map(|path| {
+                let host = FileCameraHost::open(path, config.camera_hz)
+                    .unwrap_or_else(|error| fail(&text::cannot_create_camera_link(error)));
+                host.set_enabled(config.widgets.heads.enabled);
+                host
+            });
+            let (tier2, tier3) = match options.collector_mode {
+                options::CollectorMode::Auto => {
+                    if collector_exe != builtin && collector_exe.is_file() {
+                        (Some(collector_exe), plan.fallback)
+                    } else {
+                        (None, builtin.is_file().then_some(builtin))
+                    }
+                }
+                options::CollectorMode::Enhanced => {
+                    let tier2 = options
+                        .collector
+                        .is_some()
+                        .then_some(collector_exe)
+                        .filter(|p| p.is_file());
+                    (tier2, None)
+                }
+                options::CollectorMode::Readonly => (None, builtin.is_file().then_some(builtin)),
+            };
+            (Collector::external(), cam_file, tier2, tier3, "nativeHook")
+        } else {
+            let kind = collector_kind_for_exe(&collector_exe, wine);
+            let child = Collector::spawn(
+                &collector_exe,
+                &output,
+                &config,
+                camera_token,
+                options.allow_uac,
+                move || {
+                    wake(thread_id);
+                },
+            )
+            .unwrap_or_else(|error| fail(&text::cannot_start(&collector_exe, error)));
+            (child, None, None, plan.fallback, kind)
+        };
+    let mut live_output = capture::LiveOutput::default();
+    live_output.set_collector_kind(Some(initial_kind));
     let now = Instant::now();
     let mut app = App {
         commands: commands(thread_id, options.live),
         wine,
         live: options.live,
         paused: None,
-        live_output: capture::LiveOutput::default(),
+        live_output,
         collector,
+        wine_enhanced_fallback,
+        fallback_collector,
+        fallback_code: None,
+        output,
+        camera_token,
+        allow_uac: options.allow_uac,
+        thread_id,
         camera_link,
+        camera_file,
         problem: None,
         board: Board::new(keep(&config)),
         sample: Board::sample(),
@@ -249,7 +292,20 @@ struct App {
     paused: Option<Board>,
     live_output: capture::LiveOutput,
     collector: Collector,
+    /// Optional Tier-2 Wine/Proton enhanced `.exe` tried when Tier-1 native Linux ELF is denied.
+    wine_enhanced_fallback: Option<PathBuf>,
+    fallback_collector: Option<PathBuf>,
+    /// Exit code of the enhanced collector that triggered automatic read-only fallback;
+    /// translated on demand (follows live `Command::Lang` changes) and cleared as soon as the
+    /// read-only fallback emits its first `adc-state` event or snapshot.
+    fallback_code: Option<Option<i32>>,
+    output: PathBuf,
+    camera_token: [u8; 16],
+    allow_uac: bool,
+    thread_id: u32,
     camera_link: Link,
+    /// Optional `ADC3` file-backed 60 Hz camera host active while `--external-feed` runs.
+    camera_file: Option<FileCameraHost>,
     /// A pipe failure. Drain the child so a more specific final diagnostic can take precedence.
     problem: Option<String>,
     board: Board,
@@ -308,14 +364,28 @@ impl App {
             }
             let backlog = self.tick(choice == MENU_TOGGLE);
             if let Some(exit) = self.collector.finished() {
+                if self.stop_by.is_none()
+                    && crate::protocol::is_fallback_exit_code(exit.code())
+                    && self.fallback_collector.is_some()
+                {
+                    let now = Instant::now();
+                    if self.drain_collector_for_switch(now)
+                        && let Some(fallback_exe) = self.fallback_collector.take()
+                    {
+                        let code = exit.code();
+                        eprintln!("{}", text::collector_fallback_notice(code));
+                        self.switch_collector(&fallback_exe, Some(code), now);
+                        continue;
+                    }
+                }
+                if let Some(problem) = &self.problem {
+                    fail(problem);
+                }
                 if !exit.success() || self.stop_by.is_none() {
                     fail(&text::collector_exited(
                         exit.code(),
                         &self.collector.status(&self.board),
                     ));
-                }
-                if let Some(problem) = &self.problem {
-                    fail(problem);
                 }
                 return;
             }
@@ -343,8 +413,18 @@ impl App {
     fn tick(&mut self, mut place: bool) -> bool {
         let mut publish = false;
         while let Ok(command) = self.commands.try_recv() {
-            if self.stop_by.is_none() {
-                place = true;
+            let is_feed = matches!(
+                command,
+                Command::FeedEntry(_)
+                    | Command::FeedState(_)
+                    | Command::FeedFallback(_)
+                    | Command::FeedExit(_)
+            );
+            let allowed_while_stopping = is_feed || matches!(command, Command::Stop | Command::Quit);
+            if self.stop_by.is_none() || allowed_while_stopping {
+                if !is_feed {
+                    place = true;
+                }
                 publish |= self.apply(command);
             }
         }
@@ -356,40 +436,58 @@ impl App {
             publish |= changed;
         }
 
-        let mut entry = self.collector.next_entry();
         let status_due = now >= self.next_status;
         let board_due = self.board.next_deadline().is_some_and(|due| now >= due);
-        if status_due || board_due || entry.is_some() || self.collector.input_drained() {
-            let had_tiles = self.board.placement().is_some();
-            let changed = self.collector.poll(&mut self.board, now);
-            self.hide_lost_tiles(had_tiles);
-            publish |= changed;
-            self.rebuild |= changed;
-        }
+        let mut entry = if self.collector.is_external() {
+            if status_due
+                || board_due
+                || self.collector.has_pending_external_events()
+                || self.collector.input_drained()
+            {
+                let had_tiles = self.board.placement().is_some();
+                let changed = self.collector.poll(&mut self.board, now);
+                if self.fallback_code.is_some() && self.collector.has_state() {
+                    self.fallback_code = None;
+                    self.rebuild = true;
+                    publish = true;
+                }
+                self.hide_lost_tiles(had_tiles);
+                publish |= changed;
+                self.rebuild |= changed;
+            }
+            self.collector.next_entry()
+        } else {
+            let entry = self.collector.next_entry();
+            if status_due || board_due || entry.is_some() || self.collector.input_drained() {
+                let had_tiles = self.board.placement().is_some();
+                let changed = self.collector.poll(&mut self.board, now);
+                if self.fallback_code.is_some() && self.collector.has_state() {
+                    self.fallback_code = None;
+                    self.rebuild = true;
+                    publish = true;
+                }
+                self.hide_lost_tiles(had_tiles);
+                publish |= changed;
+                self.rebuild |= changed;
+            }
+            entry
+        };
 
         let mut count = 0;
         let mut backlog = false;
         while let Some(result) = entry {
-            match result {
-                Ok(entry) => {
-                    let had_tiles = self.board.placement().is_some();
-                    self.board.observe(entry, now);
-                    self.hide_lost_tiles(had_tiles);
-                    self.rebuild |= self.paused.is_none();
-                    // The launcher's per-observation history must not be limited by refreshHz.
-                    self.emit_live();
-                    publish = false;
-                }
-                Err(error) => {
-                    self.problem = Some(text::cannot_read_capture(error));
-                    self.stop(None);
-                    publish = true;
-                }
-            }
+            publish = !self.handle_entry_result(result, now, true);
             count += 1;
             if count == LIVE_BATCH || now.elapsed() >= LIVE_BUDGET {
                 backlog = true;
                 break;
+            }
+            if self.collector.is_external() {
+                let had_tiles = self.board.placement().is_some();
+                let changed = self.collector.poll(&mut self.board, now);
+                self.hide_lost_tiles(had_tiles);
+                publish |= changed;
+                self.rebuild |= changed;
             }
             entry = self.collector.next_entry();
         }
@@ -442,6 +540,109 @@ impl App {
         }
     }
 
+    /// Applies one decoded capture entry or records a fatal read error identically in normal
+    /// ticks and pre-switch drains so command batching never changes parse-error behavior.
+    fn handle_entry_result(
+        &mut self,
+        result: io::Result<capture::Entry>,
+        now: Instant,
+        clear_fallback_notice: bool,
+    ) -> bool {
+        match result {
+            Ok(entry) => {
+                if clear_fallback_notice {
+                    self.fallback_code = None;
+                }
+                let had_tiles = self.board.placement().is_some();
+                self.board.observe(entry, now);
+                self.hide_lost_tiles(had_tiles);
+                self.rebuild |= self.paused.is_none();
+                // The launcher's per-observation history must not be limited by refreshHz.
+                self.emit_live();
+                true
+            }
+            Err(error) => {
+                self.problem = Some(text::cannot_read_capture(error));
+                self.stop(None);
+                false
+            }
+        }
+    }
+
+    /// Drains any remaining state/snapshot items from the current collector before replacing it
+    /// (preventing batched Linux `feed-*` tail frames from being dropped on `feed-fallback`).
+    /// Returns `false` if a corrupt entry triggered `stop()`, aborting the fallback switch.
+    fn drain_collector_for_switch(&mut self, now: Instant) -> bool {
+        let mut publish = false;
+        loop {
+            let had_tiles = self.board.placement().is_some();
+            let polled = self.collector.poll(&mut self.board, now);
+            self.hide_lost_tiles(had_tiles);
+            if polled {
+                publish = true;
+                self.rebuild = true;
+            }
+            let Some(result) = self.collector.next_entry() else {
+                if !self.collector.has_pending_external_events() {
+                    break;
+                }
+                continue;
+            };
+            if self.handle_entry_result(result, now, false) {
+                publish = false;
+            } else {
+                publish = true;
+                break;
+            }
+        }
+        if self.board.finish_observations() {
+            self.rebuild = true;
+            publish = true;
+        }
+        if publish {
+            self.emit_live();
+        }
+        self.stop_by.is_none()
+    }
+
+    /// Replaces the current collector with a fallback executable after the old collector has been
+    /// cleanly drained, retiring any paused/unpublished round observation into GUI history and
+    /// resetting per-process board watermarks while preserving monotonic GUI rounds/revisions.
+    fn switch_collector(
+        &mut self,
+        exe: &std::path::Path,
+        fallback_code: Option<Option<i32>>,
+        _now: Instant,
+    ) {
+        self.board.retire_for_switch();
+        self.emit_live();
+        if let Some(cf) = self.camera_file.take() {
+            cf.invalidate();
+        }
+        self.camera_link.invalidate();
+        let had_tiles = self.board.placement().is_some();
+        self.board = self.board.next_collector();
+        self.live_output.on_collector_switch();
+        self.hide_lost_tiles(had_tiles);
+        let tid = self.thread_id;
+        self.collector = Collector::spawn(
+            exe,
+            &self.output,
+            &self.config,
+            self.camera_token,
+            self.allow_uac,
+            move || {
+                wake(tid);
+            },
+        )
+        .unwrap_or_else(|error| fail(&text::cannot_start(exe, error)));
+        self.live_output
+            .set_collector_kind(Some(collector_kind_for_exe(exe, self.wine)));
+        self.fallback_code = fallback_code;
+        self.rebuild = true;
+        self.emit_live();
+    }
+
     fn stop(&mut self, reason: Option<&str>) {
         if self.stop_by.is_some() {
             return;
@@ -476,8 +677,14 @@ impl App {
         }
         if config.camera_hz != self.config.camera_hz {
             self.camera_link.set_hz(config.camera_hz);
+            if let Some(cf) = &self.camera_file {
+                cf.set_hz(config.camera_hz);
+            }
         }
         self.camera_link.set_enabled(config.widgets.heads.enabled);
+        if let Some(cf) = &self.camera_file {
+            cf.set_enabled(config.widgets.heads.enabled);
+        }
         if config.refresh_hz != self.config.refresh_hz {
             self.next_frame = now;
         }
@@ -532,7 +739,55 @@ impl App {
                 self.rebuild = true;
                 return true;
             }
-            Command::Quit => self.stop(None),
+            Command::FeedEntry(line) => {
+                if self.collector.is_external() {
+                    self.collector.push_external_entry(&line);
+                }
+            }
+            Command::FeedState(line) => {
+                if self.collector.is_external() {
+                    self.collector.push_external_state(line);
+                }
+            }
+            Command::FeedFallback(code) => {
+                if self.collector.is_external() {
+                    let now = Instant::now();
+                    if self.stop_by.is_some() || !self.drain_collector_for_switch(now) {
+                        self.collector.mark_external_exit(code);
+                    } else if code == Some(crate::protocol::EXIT_HOOK_DENIED)
+                        && let Some(wine_hook) = self.wine_enhanced_fallback.take()
+                    {
+                        eprintln!(
+                            "Native Linux hook denied; switching to Wine/Proton hook collector."
+                        );
+                        self.switch_collector(&wine_hook, None, now);
+                        return false;
+                    } else if let Some(fallback_exe) = self.fallback_collector.take() {
+                        eprintln!("{}", text::collector_fallback_notice(code));
+                        self.switch_collector(&fallback_exe, Some(code), now);
+                        return false;
+                    } else {
+                        self.collector.mark_external_exit(code);
+                    }
+                }
+            }
+            Command::FeedExit(code) => {
+                if self.collector.is_external() {
+                    self.collector.mark_external_exit(code);
+                }
+            }
+            Command::Stop => {
+                self.stop(None);
+            }
+            Command::Quit => {
+                self.stop(None);
+                // If stdin reached EOF before a confirmed `feed-exit` arrived, mark an
+                // unconfirmed failure (`None`) rather than fabricating exit code 0. A prior
+                // confirmed `feed-exit 0` (or non-zero) is preserved by `mark_external_exit`.
+                if self.collector.is_external() {
+                    self.collector.mark_external_exit(None);
+                }
+            }
             Command::ShowGame => {
                 // A second client may have started since we cached the widget target.
                 if self.collector.notice(&self.board) != Some(capture::MULTIPLE_GAMES)
@@ -545,8 +800,15 @@ impl App {
         false
     }
 
+    fn fallback_notice_text(&self) -> Option<&'static str> {
+        self.fallback_code.map(text::collector_fallback_notice)
+    }
+
     fn live_phase(&self) -> (&'static str, Option<String>) {
-        let raw = self.collector.notice(&self.board);
+        let raw = self
+            .collector
+            .notice(&self.board)
+            .or_else(|| self.fallback_notice_text());
         crate::status::live_phase(
             &self.board,
             self.game.is_some(),
@@ -732,10 +994,13 @@ impl App {
             common.enabled && common.position.dock != config::Dock::Inside
         });
         let space = docked.then(|| game::dock_space(game.hwnd)).flatten();
+        let wine = self.wine;
         let fit = |id, natural: Option<&Picture>| match (space, natural) {
-            (Some(area), Some(picture)) => {
-                area.compact_widths(self.config.common(id).position.dock, picture.width)
-            }
+            (Some(area), Some(picture)) => area
+                .compact_widths(self.config.common(id).position.dock, picture.width)
+                .map(|limit| {
+                    limit.and_then(|w| if wine { floor_wine_limit(w) } else { Some(w) })
+                }),
             _ => [None; 2],
         };
         // A horizontal drag or a game window move may change the available width
@@ -752,7 +1017,8 @@ impl App {
             self.rebuild = false;
             self.base = base;
             self.client_width = client_width;
-            let notice = self.collector.notice(&self.board);
+            let fallback_notice = self.fallback_code.map(text::collector_fallback_notice);
+            let notice = self.collector.notice(&self.board).or(fallback_notice);
             let phase = crate::status::phase(
                 &self.board,
                 true,
@@ -766,7 +1032,15 @@ impl App {
                 self.problem.as_deref(),
                 notice,
             )
-            .unwrap_or_else(|| self.collector.status(&self.board).into_owned());
+            .unwrap_or_else(|| {
+                if self.collector.notice(&self.board).is_none()
+                    && let Some(fallback) = fallback_notice
+                {
+                    fallback.to_owned()
+                } else {
+                    self.collector.status(&self.board).into_owned()
+                }
+            });
             let status_dot = Some(match phase {
                 _ if self.problem.is_some() => config::Rgba::rgb(255, 107, 107),
                 "live" => config::Rgba::rgb(46, 229, 157),
@@ -785,6 +1059,7 @@ impl App {
                     board
                 },
                 edit: self.edit,
+                wine: self.wine,
                 status: &status,
                 status_dot,
             };
@@ -794,7 +1069,12 @@ impl App {
                 if *id == WidgetId::Curve
                     && natural.as_ref().is_some_and(|p| p.width > client_width)
                 {
-                    natural = scene.picture(*id, base, Some(client_width), &mut self.painter);
+                    let max_w = if self.wine {
+                        floor_wine_limit(client_width).unwrap_or(client_width)
+                    } else {
+                        client_width
+                    };
+                    natural = scene.picture(*id, base, Some(max_w), &mut self.painter);
                 }
                 let compact = fit(*id, natural.as_ref()).map(|limit| {
                     limit.and_then(|width| scene.picture(*id, base, Some(width), &mut self.painter))
@@ -865,7 +1145,10 @@ impl App {
                     Camera::battle(
                         placement,
                         board.local_seat(),
-                        self.camera_link.latest(*key),
+                        self.camera_file
+                            .as_ref()
+                            .map(|cf| cf.latest(*key))
+                            .unwrap_or_else(|| self.camera_link.latest(*key)),
                         client.right - client.left,
                         client.bottom - client.top,
                     )
@@ -973,11 +1256,53 @@ fn wait_until(deadline: Instant, timer: Option<&OwnedHandle>) {
     unsafe { MsgWaitForMultipleObjects(0, null(), 0, ms, QS_ALLINPUT) };
 }
 
+fn collector_kind_for_exe(exe: &std::path::Path, wine: bool) -> &'static str {
+    let name = exe.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if name.eq_ignore_ascii_case(crate::protocol::COLLECTOR_EXE) {
+        "readonly"
+    } else if name.eq_ignore_ascii_case(crate::protocol::ENHANCED_COLLECTOR_EXE) {
+        if wine { "wineHook" } else { "hook" }
+    } else {
+        "custom"
+    }
+}
+
+const WINE_DIM_STEP: i32 = 30;
+
+/// Floors a constrained dock/client width limit down to a multiple of `WINE_DIM_STEP` so compact
+/// docked widgets stay `<= free[side]` and never trigger perpetual rebuilds against `fit()`.
+fn floor_wine_limit(width: i32) -> Option<i32> {
+    let aligned = (width / WINE_DIM_STEP) * WINE_DIM_STEP;
+    (aligned >= 96).then_some(aligned)
+}
+
+/// Aligns layered-window dimensions to multiples of 30 px under Wine so common fractional Wayland
+/// scales (`1.0×`, `1.25×`, `1.5×`, `2.0×`, `2.5×`, `3.0×` in Niri/`xwayland-satellite`) map to
+/// exact integer viewports without 1-pixel `ConfigureNotify` ping-pong resizes or DMA-BUF
+/// stride/height mismatches, while also absorbing minor digit-width jitter.
+fn align_wine_picture(picture: &mut Picture) {
+    let old_width = picture.width;
+    let new_width = ((old_width.max(1) + WINE_DIM_STEP - 1) / WINE_DIM_STEP) * WINE_DIM_STEP;
+    let new_height = ((picture.height.max(1) + WINE_DIM_STEP - 1) / WINE_DIM_STEP) * WINE_DIM_STEP;
+    if new_width != old_width {
+        for op in &mut picture.ops {
+            if let view::Op::Fill(rect, _) = op
+                && rect.right == old_width
+            {
+                rect.right = new_width;
+            }
+        }
+    }
+    picture.width = new_width;
+    picture.height = new_height;
+}
+
 /// What the widgets are built from.
 struct Scene<'a> {
     config: &'a Config,
     board: &'a Board,
     edit: bool,
+    wine: bool,
     status: &'a str,
     status_dot: Option<config::Rgba>,
 }
@@ -1028,6 +1353,9 @@ impl Scene<'_> {
                 painter,
             );
         }
+        if self.wine {
+            align_wine_picture(&mut picture);
+        }
         Some(picture)
     }
 
@@ -1045,6 +1373,9 @@ impl Scene<'_> {
                 picture.background =
                     config::Rgba::or(&cfg.background, config::Rgba::rgb(16, 20, 24));
                 picture.opacity = (cfg.opacity * 255.0).round() as u8;
+                if self.wine {
+                    align_wine_picture(&mut picture);
+                }
                 Some((unit, picture))
             })
             .collect()

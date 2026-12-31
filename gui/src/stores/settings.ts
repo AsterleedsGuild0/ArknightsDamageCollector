@@ -18,6 +18,7 @@ import {
   type OverlayConfig,
 } from '../overlayConfig';
 import { useLiveStore } from './live';
+import { useOverlayStore } from './overlay';
 
 type DisplaySettings = Omit<Settings, 'overlay'> & { overlay: OverlayConfig };
 type Restore =
@@ -66,12 +67,20 @@ export const useSettingsStore = defineStore('settings', () => {
   const rejected = shallowRef<{
     field: 'outputDir' | 'collectorPath' | 'operatorsUrl';
     value: string;
+    collectorMode?: Settings['collectorMode'];
     cause: unknown;
   } | null>(null);
   const invalidTab = computed(() => {
     const issue = rejected.value;
     if (!issue) return null;
-    const { field, value } = issue;
+    const { field, value, collectorMode } = issue;
+    if (
+      collectorMode !== undefined &&
+      draft.value?.collectorMode !== collectorMode &&
+      saved.value?.collectorMode !== collectorMode
+    ) {
+      return null;
+    }
     // Position resets and language changes submit saved values, not the draft.
     if (draft.value?.[field] !== value && saved.value?.[field] !== value) return null;
     return field === 'operatorsUrl' ? 'operators' : 'capture';
@@ -250,15 +259,21 @@ export const useSettingsStore = defineStore('settings', () => {
         sent &&
         (kind === 'relativeCaptureDir' ||
           kind === 'relativeCollectorPath' ||
+          kind === 'collectorMissing' ||
           kind === 'operatorsUrl')
       ) {
         const field =
           kind === 'relativeCaptureDir'
             ? 'outputDir'
-            : kind === 'relativeCollectorPath'
+            : kind === 'relativeCollectorPath' || kind === 'collectorMissing'
               ? 'collectorPath'
               : 'operatorsUrl';
-        rejected.value = { field, value: sent[field], cause };
+        rejected.value = {
+          field,
+          value: sent[field],
+          collectorMode: kind === 'collectorMissing' ? sent.collectorMode : undefined,
+          cause,
+        };
         return false;
       }
       // A disk change may be detected before its layout notice reaches us.
@@ -273,8 +288,19 @@ export const useSettingsStore = defineStore('settings', () => {
   }
 
   async function save(): Promise<boolean> {
+    const prevMode = saved.value?.collectorMode;
+    const prevPath = saved.value?.collectorPath;
     const result = draft.value && (await write(draft.value));
-    return !!result && !result.deliveryError;
+    const ok = !!result && !result.deliveryError;
+    if (ok && result) {
+      const collectorChanged =
+        prevMode !== result.settings.collectorMode || prevPath !== result.settings.collectorPath;
+      const overlay = useOverlayStore();
+      if (collectorChanged && overlay.running && !overlay.busy) {
+        await overlay.restart();
+      }
+    }
+    return ok;
   }
 
   async function restorePositions() {
@@ -320,6 +346,7 @@ export const useSettingsStore = defineStore('settings', () => {
 
   function revert() {
     if (saved.value) draft.value = structuredClone(toRaw(saved.value));
+    rejected.value = null;
   }
 
   return {

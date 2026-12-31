@@ -46,13 +46,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Session {
-    // Called with lifecycle held, after dropping stdin and releasing the status mutex.
+    // Called with lifecycle held after releasing the status mutex. Keeps `input` alive until
+    // `finish` stops any Linux native collector bridge and flushes its final exit status.
     fn finish_with(
         &self,
         mut overlay: Overlay,
-        finish: fn(&mut Overlay) -> Result<(), Error>,
+        input: Option<Input>,
+        finish: fn(&mut Overlay, Option<Input>) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let result = finish(&mut overlay);
+        let result = finish(&mut overlay, input);
         // Keep ownership only if cleanup itself failed. A failed archive after the child
         // exited must not leave the GUI running or make the user retry Stop before Start.
         if matches!(result, Err(Error::StopOverlay { .. } | Error::StopTimedOut)) {
@@ -61,16 +63,20 @@ impl Session {
         result
     }
 
-    fn finish(&self, overlay: Overlay) -> Result<(), Error> {
-        self.finish_with(overlay, Overlay::stop)
+    fn finish(&self, overlay: Overlay, input: Option<Input>) -> Result<(), Error> {
+        #[cfg(target_os = "macos")]
+        let stop = Overlay::stop_with_input;
+        #[cfg(not(target_os = "macos"))]
+        let stop = Overlay::stop;
+        self.finish_with(overlay, input, stop)
     }
 
-    fn cleanup(&self, overlay: Overlay) -> Result<(), Error> {
+    fn cleanup(&self, overlay: Overlay, input: Option<Input>) -> Result<(), Error> {
         #[cfg(target_os = "macos")]
-        let cleanup = Overlay::stop;
+        let cleanup = Overlay::stop_with_input;
         #[cfg(not(target_os = "macos"))]
         let cleanup = Overlay::cleanup;
-        self.finish_with(overlay, cleanup)
+        self.finish_with(overlay, input, cleanup)
     }
 
     fn initial_write_failed(&self, overlay: Overlay, error: io::Error) -> Result<(), Error> {
@@ -84,7 +90,7 @@ impl Session {
             result?;
         }
         #[cfg(not(target_os = "macos"))]
-        self.cleanup(overlay)?;
+        self.cleanup(overlay, None)?;
         Err(Error::start(error))
     }
 
@@ -111,7 +117,11 @@ impl Session {
 #[serde(tag = "state", rename_all = "camelCase")]
 enum OverlayStatus {
     Stopped,
-    Running { editing: bool },
+    Running {
+        editing: bool,
+        #[serde(rename = "collectorKind")]
+        collector_kind: &'static str,
+    },
     Exited(Exit),
 }
 
@@ -170,6 +180,16 @@ struct SavedForm {
 
 /// Saves the form. Only placed coordinates changed from `base` reach the running overlay.
 #[tauri::command]
+fn enhanced_collector_available(collector_path: String) -> bool {
+    let Ok(overlay) = launcher::overlay_path() else {
+        return false;
+    };
+    let trimmed = collector_path.trim();
+    let custom = (!trimmed.is_empty()).then(|| Path::new(trimmed));
+    launcher::has_enhanced_collector(&overlay, custom)
+}
+
+#[tauri::command]
 async fn save_settings(
     app: AppHandle,
     session: State<'_, Session>,
@@ -179,6 +199,12 @@ async fn save_settings(
     undo: Option<u64>,
 ) -> Result<SavedForm, Error> {
     settings.validate()?;
+    if settings.collector_mode == settings::CollectorMode::Enhanced
+        || (settings.collector_mode == settings::CollectorMode::Auto
+            && settings.collector_path().is_some())
+    {
+        launcher::validate_collector(&launcher::overlay_path()?, &settings)?;
+    }
     let path = settings_path(&app)?;
     let mut lifecycle = lock(&session.lifecycle);
     let (update, revision, sequence, layout) =
@@ -214,17 +240,13 @@ fn record_layout(app: &AppHandle, path: &Path, report: LayoutReport) {
     }
 }
 
-/// Starts the overlay with the saved settings, in the language the GUI shows, so that the overlay
-/// never detects a different system language (under Proton it sees the game's locale). A switch
-/// made while this start waits for or holds `lifecycle` takes effect instead of `language`.
-#[tauri::command]
-async fn start_overlay(
-    app: AppHandle,
-    session: State<'_, Session>,
+fn start_overlay_locked(
+    app: &AppHandle,
+    session: &Session,
+    lifecycle: &mut Option<Input>,
     language: Language,
 ) -> Result<(), Error> {
     *lock(&session.language) = language;
-    let mut lifecycle = lock(&session.lifecycle);
     let previous = {
         let mut current = lock(&session.overlay);
         if let Some(overlay) = current.as_mut()
@@ -234,16 +256,16 @@ async fn start_overlay(
         }
         current.take()
     };
-    lifecycle.take();
+    let previous_input = lifecycle.take();
     // It has exited; end anything it left, such as a collector still holding its lock.
     if let Some(previous) = previous {
-        session.cleanup(previous)?;
+        session.cleanup(previous, previous_input)?;
     }
     // The first usable name table; the GUI shows the damaged ones it passed over.
-    let names = operators::current(&operators_path(&app)?, operators::bundled().as_deref())
+    let names = operators::current(&operators_path(app)?, operators::bundled().as_deref())
         .table
         .map(|table| table.path);
-    let path = settings_path(&app)?;
+    let path = settings_path(app)?;
     let (settings, revision, started) = {
         let mut order = lock(&session.settings);
         let settings = Settings {
@@ -276,6 +298,20 @@ async fn start_overlay(
     Ok(())
 }
 
+/// Starts the overlay with the saved settings, in the language the GUI shows, so that the overlay
+/// never detects a different system language (under Proton it sees the game's locale). A switch
+/// made while this start waits for or holds `lifecycle` takes effect instead of `language`.
+#[tauri::command]
+async fn start_overlay(
+    app: AppHandle,
+    session: State<'_, Session>,
+    language: Language,
+) -> Result<(), Error> {
+    let mut lifecycle = lock(&session.lifecycle);
+    start_overlay_locked(&app, &session, &mut lifecycle, language)
+}
+
+
 /// Returns once the overlay and the collector are gone; a start waits for that.
 #[tauri::command]
 async fn stop_overlay(session: State<'_, Session>) -> Result<(), Error> {
@@ -283,9 +319,9 @@ async fn stop_overlay(session: State<'_, Session>) -> Result<(), Error> {
     // Retire it from status polling before EOF: a fast final flush belongs to this Stop,
     // not to the spontaneous-exit report.
     let overlay = lock(&session.overlay).take();
-    lifecycle.take();
+    let input = lifecycle.take();
     match overlay {
-        Some(overlay) => session.finish(overlay),
+        Some(overlay) => session.finish(overlay, input),
         None => Ok(()),
     }
 }
@@ -304,6 +340,7 @@ fn overlay_status(session: State<'_, Session>) -> Result<OverlayStatus, Error> {
     Ok(match status {
         None => OverlayStatus::Running {
             editing: overlay.editing,
+            collector_kind: overlay.collector_kind(),
         },
         Some(status) => OverlayStatus::Exited(Exit {
             id: overlay.id(),
@@ -464,6 +501,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             load_settings,
             save_settings,
+            enhanced_collector_available,
             start_overlay,
             stop_overlay,
             overlay_status,
@@ -493,9 +531,9 @@ fn main() {
             let session = app.state::<Session>();
             let mut lifecycle = lock(&session.lifecycle);
             let overlay = lock(&session.overlay).take();
-            lifecycle.take();
+            let input = lifecycle.take();
             if let Some(overlay) = overlay
-                && let Err(error) = session.finish(overlay)
+                && let Err(error) = session.finish(overlay, input)
             {
                 eprintln!("Cannot stop the overlay: {error:?}");
             }

@@ -6,19 +6,17 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod camera;
+mod camera_file;
 #[cfg(windows)]
-#[path = "../../../src/camera_link.rs"]
-pub mod camera_link;
+pub use adc_core::camera_link;
 mod capture;
-#[cfg(any(windows, test))]
-#[path = "../../../src/clients.rs"]
-mod clients;
+#[cfg(windows)]
+use adc_core::clients;
 mod config;
 mod names;
 mod options;
 mod placement;
-#[path = "../../../src/protocol.rs"]
-mod protocol;
+use adc_core::protocol;
 mod status;
 mod text;
 mod view;

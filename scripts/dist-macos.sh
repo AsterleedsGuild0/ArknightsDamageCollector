@@ -2,7 +2,7 @@
 # Builds and verifies the macOS Apple Silicon (arm64) DMG purely from source:
 # the Tauri GUI, Swift NativeBridge, Objective-C DamageCollector (with minimal
 # com.apple.security.cs.debugger entitlement), fresh MAA operators.json + AGPL license,
-# GPLv3 LICENSE, merged THIRD-PARTY-NOTICES.txt, and generated THIRD-PARTY-LICENSES.txt.
+# MIT LICENSE, merged THIRD-PARTY-NOTICES.txt, and generated THIRD-PARTY-LICENSES.txt.
 #
 # Usage: scripts/dist-macos.sh [output-dir] [--app-version X.Y.Z] [--operators-dir DIR]
 #
@@ -203,7 +203,7 @@ resources="$app/Contents/Resources"
 runtime="$resources/MacOSRuntime"
 mkdir -p "$runtime"
 
-# Copy GPLv3 LICENSE, MAA AGPL license, merged third-party notices, and generated crate/npm licenses.
+# Copy MIT LICENSE, MAA AGPL license, merged third-party notices, and generated crate/npm licenses.
 /bin/cp "$root/LICENSE" "$resources/LICENSE"
 /bin/cp "$maa_license_file" "$resources/MAA-OPERATORS-LICENSE.txt"
 /bin/cp "$operators_file" "$runtime/operators.json"

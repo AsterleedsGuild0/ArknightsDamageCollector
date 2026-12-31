@@ -1,26 +1,26 @@
 #[cfg(not(all(windows, target_arch = "x86_64")))]
 compile_error!("This collector targets Windows x86-64. The JSONL format is platform-independent.");
 
-mod battle;
-pub mod camera_link;
-mod protocol;
-mod record;
-mod sampling;
-mod uac;
-mod windows;
-mod worker;
-
-use protocol::{Event, Phase};
-use record::{Publication, Recorder, RoundHistory};
-use sampling::{CameraConfig, Sampler, Schedule};
+pub use adc_core::camera_link;
+use adc_core::{
+    mutex, protocol,
+    protocol::{Event, Phase},
+    record,
+    record::{Publication, Recorder},
+    sampling,
+    sampling::{CameraConfig, Sampler, Schedule},
+    stage,
+    stream::Stream,
+    uac, windows,
+    windows::{AttachFailure, Game, Target},
+    worker::Message,
+};
 use std::{
     env,
     ffi::OsString,
     io::{self, IsTerminal, Write},
     ops::ControlFlow,
-    os::windows::io::{FromRawHandle, OwnedHandle},
     path::PathBuf,
-    ptr::null,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -28,12 +28,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use windows::{AttachFailure, Game, Target};
-use windows_sys::Win32::{
-    Foundation::{ERROR_ALREADY_EXISTS, GetLastError, SetLastError},
-    System::Threading::CreateMutexW,
-};
-use worker::Message;
 
 const DISCOVERY_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -54,6 +48,7 @@ enum Invocation {
         uac_policy: UacPolicy,
         sample_hz: u32,
         record_captures: bool,
+        allow_coexist: bool,
     },
     Worker(Vec<OsString>),
 }
@@ -98,6 +93,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Invocation
     let mut uac_policy = None;
     let mut sample_hz = None;
     let mut record_captures = false;
+    let mut allow_coexist = false;
     while let Some(arg) = args.next() {
         if arg == "--allow-uac" || arg == "--no-uac" {
             if uac_policy.is_some() {
@@ -117,6 +113,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Invocation
             sample_hz = Some(hz);
         } else if arg == "--record-captures" && !record_captures {
             record_captures = true;
+        } else if arg == "--allow-coexist" && !allow_coexist {
+            allow_coexist = true;
         } else if arg == "--output-dir" && output.is_none() {
             let value = args
                 .next()
@@ -127,11 +125,17 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Invocation
             return Err(invalid_argument("unknown or repeated option; see --help"));
         }
     }
+    if allow_coexist && output.is_none() {
+        return Err(invalid_argument(
+            "--allow-coexist requires an explicit --output-dir",
+        ));
+    }
     Ok(Invocation::Collect {
         output,
         uac_policy: uac_policy.unwrap_or(UacPolicy::Terminal),
         sample_hz: sample_hz.unwrap_or(protocol::DEFAULT_SAMPLE_HZ),
         record_captures,
+        allow_coexist,
     })
 }
 
@@ -143,9 +147,12 @@ fn run() -> io::Result<()> {
     match parse_args(env::args_os().skip(1))? {
         Invocation::Help => {
             println!(
-                "Usage: arknights-damage-collector [--output-dir <directory>] [--sample-hz <1-100>] [--allow-uac | --no-uac]\n\n\
+                "Usage: arknights-damage-collector [--output-dir <directory>] [--sample-hz <1-100>] [--record-captures]\n\
+                 \t[--allow-coexist] [--allow-uac | --no-uac]\n\n\
                  Records validated {} damage frames locally in batches. Ctrl+C flushes and stops.\n\
                  --sample-hz: target battle samples per second (default 20).\n\
+                 --record-captures: enable disk JSONL archiving when launched by the overlay.\n\
+                 --allow-coexist: skip the single-instance mutex for A/B debugging (requires explicit --output-dir).\n\
                  Default output: %LOCALAPPDATA%\\ArknightsDamageCollector\\captures\n\
                  UAC may be requested once for a read-only worker if Windows denies the verified game's read handle.\n\
                  By default, this is allowed only when stdin, stdout and stderr are all terminals.\n\
@@ -165,6 +172,7 @@ fn run() -> io::Result<()> {
             uac_policy,
             sample_hz,
             record_captures,
+            allow_coexist,
         } => {
             let output = match output {
                 Some(output) => output,
@@ -179,13 +187,10 @@ fn run() -> io::Result<()> {
                 uac_policy.allows(interactive_terminal),
                 sample_hz,
                 record_captures,
+                allow_coexist,
             )
         }
     }
-}
-
-fn stage(name: &str, error: io::Error) -> io::Error {
-    io::Error::new(error.kind(), format!("{name}: {error}"))
 }
 
 fn collect(
@@ -193,6 +198,7 @@ fn collect(
     allow_uac: bool,
     sample_hz: u32,
     record_captures: bool,
+    allow_coexist: bool,
 ) -> io::Result<()> {
     if uac::below_medium_integrity().map_err(|error| stage("check_integrity", error))? {
         // The overlay translates this message by its text (`overlay/win32/src/text.rs`).
@@ -201,7 +207,11 @@ fn collect(
             "check_integrity: this process runs below medium integrity, so capture did not start; its program file may carry a Low integrity label inherited from its folder, or whatever started it may run restricted",
         ));
     }
-    let _instance = single_instance().map_err(|error| stage("single_instance", error))?;
+    let _instance = if allow_coexist {
+        None
+    } else {
+        Some(mutex::acquire_collector_instance().map_err(|error| stage("single_instance", error))?)
+    };
     let stopped = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&stopped);
     let thread = thread::current();
@@ -305,29 +315,7 @@ fn controls(commands: &[u8], schedule: &mut Schedule) -> io::Result<ControlFlow<
     Ok(ControlFlow::Continue(()))
 }
 
-fn single_instance() -> io::Result<OwnedHandle> {
-    let name: Vec<u16> = "Local\\ArknightsDamageCollector"
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    // An open named handle is the instance token; no wait/ownership is required.
-    unsafe { SetLastError(0) };
-    let handle = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
-    let error = unsafe { GetLastError() };
-    if handle.is_null() {
-        return Err(io::Error::from_raw_os_error(error as i32));
-    }
-    // SAFETY: CreateMutexW returned a non-null owned handle, closed by OwnedHandle.
-    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-    if error == ERROR_ALREADY_EXISTS {
-        // The overlay translates this message by its text (`overlay/win32/src/text.rs`).
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "another collector is already running",
-        ));
-    }
-    Ok(handle)
-}
+
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Notice {
@@ -398,122 +386,6 @@ struct Attached {
     stream: Stream,
 }
 
-struct Stream {
-    id: u64,
-    sequence: u64,
-    last: Option<(u64, Phase, bool)>,
-    history: RoundHistory,
-}
-
-impl Stream {
-    fn new(id: u64) -> Self {
-        Self {
-            id,
-            sequence: 0,
-            last: None,
-            history: RoundHistory::default(),
-        }
-    }
-
-    /// The connecting notice retires the last stream on the pipe. An earlier attach
-    /// attempt may already have announced this one with a Loading event.
-    fn connect_worker(&mut self, last_id: &mut u64) {
-        if self.sequence != 0 {
-            *last_id += 1;
-            *self = Self::new(*last_id);
-        }
-    }
-
-    /// Consume messages as they arrive: never collapse a pipe batch into its final phase.
-    fn dispatch(
-        &mut self,
-        messages: impl IntoIterator<Item = io::Result<Message>>,
-        mut emit: impl FnMut(Event) -> io::Result<()>,
-        mut append: impl FnMut(Publication<'_>) -> io::Result<()>,
-    ) -> io::Result<ControlFlow<()>> {
-        for message in messages {
-            let message = message?;
-            let stopped = matches!(message, Message::Stopped);
-            let (phase, frame) = match message {
-                Message::Recording(enabled) => {
-                    append(Publication::Recording(enabled))
-                        .map_err(|error| stage("write_capture", error))?;
-                    continue;
-                }
-                Message::Waiting | Message::Stopped => (Phase::Loading, None),
-                Message::InvalidFrame => (Phase::Rechecking, None),
-                Message::State(phase) => (phase, None),
-                Message::Frame(frame) => {
-                    let phase = if frame.ended {
-                        Phase::Settling
-                    } else if frame.operators.is_empty() {
-                        Phase::Starting
-                    } else {
-                        Phase::Capturing
-                    };
-                    (phase, Some(frame))
-                }
-                Message::Failure {
-                    stage,
-                    os_error,
-                    detail,
-                } => {
-                    let suffix = os_error
-                        .map(|code| format!(" [Win32 {code}]"))
-                        .unwrap_or_default();
-                    return Err(io::Error::other(format!(
-                        "worker/{stage}: {detail}{suffix}"
-                    )));
-                }
-            };
-            let (round_marker, estimated) = frame
-                .as_ref()
-                .map_or((0, false), |f| (f.round_marker, f.estimated));
-            let key = (round_marker, phase, estimated);
-            if frame
-                .as_ref()
-                .is_none_or(|frame| !frame.ended && frame.operators.is_empty())
-            {
-                self.history.resume();
-            }
-            let observation = frame.and_then(|f| self.history.observe(f));
-            // Sampling faster than the game can yield an identical live tick. It is
-            // not a missing observation and must not reset the consumer's rate window.
-            if phase == Phase::Capturing && observation.is_none() && self.last == Some(key) {
-                continue;
-            }
-            self.sequence += 1;
-            if self.last != Some(key) {
-                emit(Event {
-                    stream_id: self.id,
-                    sequence: self.sequence,
-                    round_marker,
-                    phase,
-                    estimated,
-                })?;
-                self.last = Some(key);
-                // A new local group can start empty. Flush in FIFO order even if a
-                // later message in this batch resumes capture before the next poll.
-                if observation.is_none()
-                    && (matches!(
-                        phase,
-                        Phase::Loading | Phase::Preparing | Phase::Restarting | Phase::Settling
-                    ) || (phase == Phase::Starting && round_marker != 0))
-                {
-                    append(Publication::Flush).map_err(|error| stage("write_capture", error))?;
-                }
-            }
-            if let Some(observation) = observation {
-                append(Publication::Snapshot(self.id, self.sequence, observation))
-                    .map_err(|error| stage("write_capture", error))?;
-            }
-            if stopped {
-                return Ok(ControlFlow::Break(()));
-            }
-        }
-        Ok(ControlFlow::Continue(()))
-    }
-}
 
 struct Consent(bool);
 

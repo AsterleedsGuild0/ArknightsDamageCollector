@@ -124,7 +124,18 @@ In ordinary combat the local completion flag can end your battle before other pl
 
 For a given round, take the total damage from the last snapshot; do not sum cumulative values across frames. If the counter table disappears during settlement, the end frame reuses the last valid counters of the same round and flags where they came from. If the game later provides a settlement correction, the correction is recorded. Missing data, insufficient permissions, and structure mismatches never produce zero values.
 
-The built-in Windows/Proton collector reads the local player's aggregated counters (client `2.8.01` aggregates `BattleStats` by `char_*` key before storing it in memory). External collectors may run as separate processes via `--collector <exe>` (or the optional external collector path in Capture settings) and emit JSONL v5.
+The built-in Windows/Proton collector reads the local player's aggregated counters (client `2.8.01` aggregates `BattleStats` by `char_*` key before storing it in memory). External collectors may run as separate processes via `--collector <exe>` (or **Settings → Capture** in the GUI) and emit JSONL v5.
+
+### Collector modes and selection order (Windows and Linux/Proton)
+
+**Settings → Capture → Collector mode** defaults to **Read-only only** (`readonly`) on fresh installs and when upgrading an older `settings.json` that omits `collectorMode` with an empty `collectorPath` (older configs that already had a non-empty `collectorPath` migrate to `auto` while preserving that path). Standalone `arknights-damage-overlay.exe` follows the same rule: `readonly` by default, or `auto` if `--collector <exe>` is passed without `--collector-mode`.
+
+- **Read-only only (`readonly`, default)**: always launches the bundled `arknights-damage-collector.exe`, ignoring any `collectorPath` or sibling enhanced binaries.
+- **Auto (`auto`)**: tries collectors in order and automatically falls back to the next tier when an enhanced collector exits with code `10` (unsupported client) or `11` (hook denied/blocked):
+  1. Explicit `collectorPath` (validated to exist before saving/restarting; on Linux/Proton, a non-`.exe` path runs natively via `--external-feed` with sibling `arknights-instance-collector.exe` as Tier 2 if present, then bundled `arknights-damage-collector.exe` as Tier 3).
+  2. On Linux/Proton when `collectorPath` is empty: sibling `arknights-instance-collector` (native Linux ELF) → sibling `arknights-instance-collector.exe` (Wine/Proton) → bundled `arknights-damage-collector.exe`.
+  3. On Windows when `collectorPath` is empty: sibling `arknights-instance-collector.exe` → bundled `arknights-damage-collector.exe`.
+- **Enhanced only (`enhanced`)**: requires the explicit `collectorPath` or a sibling enhanced binary (`arknights-instance-collector` / `arknights-instance-collector.exe`) with no automatic fallback to read-only.
 
 ## JSONL v1/v2 (macOS metrics)
 
@@ -143,6 +154,6 @@ Average HPS divides healing by `game_seconds`; recent HPS uses observed counter 
 
 ## License
 
-Copyright © the Arknights Damage Collector contributors. This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. It comes without any warranty; see [LICENSE](LICENSE).
+Copyright © the Arknights Damage Collector contributors. Licensed under the MIT License; see [LICENSE](LICENSE).
 
 Third-party material and its licenses are listed in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) and, for the macOS app, [macos/THIRD-PARTY-NOTICES.txt](macos/THIRD-PARTY-NOTICES.txt). The operator name table is MAA's data under AGPL-3.0; packages ship it unmodified with its license. Packages also carry `THIRD-PARTY-LICENSES.txt`, generated at packaging time, with the licenses of the Rust crates and frontend packages built into the programs; it names the few whose package ships no license text. This project is not affiliated with or endorsed by Hypergryph; Arknights and its game data belong to their rights holders.

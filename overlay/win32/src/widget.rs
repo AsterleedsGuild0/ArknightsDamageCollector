@@ -122,6 +122,7 @@ pub struct Window {
     use_compact: Option<usize>,
     /// The selected picture is what the window holds.
     painted: bool,
+    painted_size: Option<(i32, i32)>,
     at: (i32, i32),
     shown: bool,
     /// Covered parts of the painted bitmap, in widget coordinates.
@@ -159,6 +160,7 @@ impl Window {
             compact: [None, None],
             use_compact: None,
             painted: false,
+            painted_size: None,
             at: (0, 0),
             shown: false,
             holes: Vec::new(),
@@ -256,12 +258,16 @@ impl Window {
             self.hide();
             return Ok(());
         };
-        let holes = covered_parts(covered, at, (picture.width, picture.height));
+        let size = (picture.width, picture.height);
+        let holes = covered_parts(covered, at, size);
         if !self.painted || !holes.clone().eq(self.holes.iter().copied()) {
+            let resize = self.painted_size != Some(size);
+            let reposition = !self.shown || self.at != at;
             self.holes.clear();
             self.holes.extend(holes);
-            painter.paint(self.hwnd, picture, at, &self.holes)?;
+            painter.paint(self.hwnd, picture, at, &self.holes, resize, reposition)?;
             self.painted = true;
+            self.painted_size = Some(size);
             self.at = at;
         } else if self.at != at {
             // SAFETY: `hwnd` is owned by this window.

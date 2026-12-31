@@ -88,6 +88,21 @@ const metricColumns: Record<MetricTab, readonly LiveColumn[]> = {
   ],
 };
 
+/**
+ * Healing share for one table row: prefers the overlay's unified `healingShare` (which stays
+ * consistent with displayed rows even under mixed instance/aggregate reconciliation while
+ * preserving the authoritative aggregate `totalHealing`), falling back to `row.healing / total`
+ * for macOS and legacy feeds that omit `healingShare`.
+ */
+export function rowHealingShare(row: LiveRow, totalHealing: number | null): number | null {
+  if (row.healing === null) return null;
+  if (typeof row.healingShare === 'number' && Number.isFinite(row.healingShare)) {
+    return row.healingShare;
+  }
+  if (totalHealing === null) return null;
+  return totalHealing > 0 ? row.healing / totalHealing : 0;
+}
+
 export function useLiveSorting() {
   const metric = ref<MetricTab>('damage');
   const columns = computed(() => metricColumns[metric.value]);

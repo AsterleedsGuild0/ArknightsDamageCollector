@@ -172,6 +172,10 @@ impl Placement {
 pub struct Row {
     /// The operator's key, such as `char_143_ghost`.
     pub key: String,
+    /// Deployed instance card UID when reported by an instance-aware collector.
+    pub card_uid: Option<u32>,
+    /// 1-based copy slot (`#1`, `#2`, ...) when an operator has multiple local instances.
+    pub instance_index: Option<usize>,
     pub estimated: bool,
     pub damage: f64,
     /// Of the round's damage by all operators.
@@ -322,7 +326,12 @@ pub fn total(totals: &Totals, key: &str) -> f64 {
 /// Sequence numbers and round markers both restart when the collector opens a new stream.
 type Position = (u64, u64);
 
-impl Event {
+trait EventExt {
+    fn position(self) -> Position;
+    fn local_round(self) -> Option<(u64, u64)>;
+}
+
+impl EventExt for Event {
     fn position(self) -> Position {
         (self.stream_id, self.sequence)
     }
@@ -408,6 +417,14 @@ pub struct Board {
     retention: Option<Retention>,
 }
 
+/// Tolerance for reconciling per-instance hook totals against `BattleStats` aggregates
+/// (accounts for minor float/integer rounding without accepting incomplete or stale tables).
+fn instances_match_aggregate(instance_sum: f64, aggregate: f64) -> bool {
+    const ABS_TOL: f64 = 1.0;
+    const REL_TOL: f64 = 0.02;
+    (instance_sum - aggregate).abs() <= ABS_TOL.max(aggregate.abs() * REL_TOL)
+}
+
 fn observed_ms() -> Option<f64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -445,6 +462,29 @@ impl Board {
             keep,
             retention: None,
         }
+    }
+
+    /// Retires any unpublished observation of the active round into the pending archive queue
+    /// before replacing the collector process, matching normal round-rollover archival (even
+    /// when the display is paused on an unsettled round).
+    pub fn retire_for_switch(&mut self) {
+        if let Some(id) = self.round
+            && let Some(endpoint) = self.endpoint(id)
+        {
+            self.queue_endpoint(self.display_round, endpoint);
+            self.unpublished = false;
+        }
+    }
+
+    /// Starts a fresh board for a replacement collector process (such as an automatic fallback),
+    /// isolating per-process stream/sequence/round watermarks and displayed rows while keeping
+    /// GUI round numbering monotonic, chart colors consistent, and rate segments separated.
+    pub fn next_collector(&mut self) -> Self {
+        let mut next = Self::new(self.keep);
+        next.display_round = self.display_round;
+        next.rate_segment = self.rate_segment.saturating_add(1);
+        next.chart_colors = std::mem::take(&mut self.chart_colors);
+        next
     }
 
     /// A minute of a made-up battle, shown in edit mode while there is no real one.
@@ -1153,6 +1193,8 @@ impl Board {
                 });
                 Row {
                     key: key.clone(),
+                    card_uid: None,
+                    instance_index: None,
                     estimated: last.estimated,
                     damage,
                     share: if sum_damage > 0.0 {
@@ -1223,23 +1265,14 @@ impl Board {
         let (sum_damage, sum_healing) = if self.local_seat == Some(player_index) {
             let local_damage: f64 = last.damage.values().sum();
             let local_healing: f64 = last.healing.values().sum();
-            (
-                if local_damage > 0.0 {
-                    local_damage
-                } else {
-                    seat_damage
-                },
-                if local_healing > 0.0 {
-                    local_healing
-                } else {
-                    seat_healing
-                },
-            )
+            (local_damage.max(seat_damage), local_healing.max(seat_healing))
         } else {
             (seat_damage, seat_healing)
         };
         Some(Row {
             key: inst.key.clone(),
+            card_uid: Some(card_uid),
+            instance_index: None,
             estimated: last.estimated,
             damage,
             share: if sum_damage > 0.0 {
@@ -1262,6 +1295,97 @@ impl Board {
             true_damage: inst.counters.true_damage.max(0.0),
             elemental: inst.counters.elemental.max(0.0),
         })
+    }
+
+    /// Rows for the meter widget and GUI table: when an instance-aware collector reports
+    /// per-instance figures (`latest_instances`), each local copy is emitted as its own row
+    /// (with stable `#1`/`#2` numbering by `card_uid` whenever an operator has 2+ local copies)
+    /// as long as the operator's local instance sums reconcile with its aggregated totals.
+    /// Incomplete or mismatched instance sets (e.g. mid-round attach or carried-forward
+    /// settlements) keep the authoritative operator-aggregated row so displayed totals and
+    /// shares remain consistent with the round total.
+    pub fn display_rows(&self) -> Vec<Row> {
+        let Some(local_seat) = self.local_seat else {
+            return self.rows();
+        };
+        if self.latest_instances.is_empty() {
+            return self.rows();
+        }
+        let Some(last) = self.samples.back() else {
+            return self.rows();
+        };
+        let has_aggregates = !last.damage.is_empty() || !last.healing.is_empty();
+        let mut uids_by_key: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+        let mut inst_by_key: BTreeMap<String, Vec<Row>> = BTreeMap::new();
+        for (&(seat, uid), inst) in &self.latest_instances {
+            if seat != local_seat {
+                continue;
+            }
+            uids_by_key.entry(inst.key.clone()).or_default().insert(uid);
+            if let Some(row) = self.instance_row(seat, uid) {
+                inst_by_key.entry(inst.key.clone()).or_default().push(row);
+            }
+        }
+        for unit in self.local_units() {
+            if let Some(uid) = unit.card_uid {
+                uids_by_key.entry(unit.key.clone()).or_default().insert(uid);
+            }
+        }
+        let mut rows = Vec::new();
+        let mut covered_keys = BTreeSet::new();
+        for (key, mut inst_rows) in inst_by_key {
+            if has_aggregates {
+                let inst_damage: f64 = inst_rows.iter().map(|r| r.damage).sum();
+                let inst_healing: f64 = inst_rows.iter().map(|r| r.healing).sum();
+                let agg_damage = total(&last.damage, &key);
+                let agg_healing = total(&last.healing, &key);
+                if !instances_match_aggregate(inst_damage, agg_damage)
+                    || !instances_match_aggregate(inst_healing, agg_healing)
+                {
+                    continue;
+                }
+            }
+            if let Some(uids) = uids_by_key.get(&key)
+                && uids.len() > 1
+            {
+                for row in &mut inst_rows {
+                    if let Some(uid) = row.card_uid {
+                        row.instance_index = uids.iter().position(|&u| u == uid).map(|i| i + 1);
+                    }
+                }
+            }
+            covered_keys.insert(key);
+            rows.extend(inst_rows);
+        }
+        for row in self.rows() {
+            if !covered_keys.contains(&row.key) {
+                rows.push(row);
+            }
+        }
+        // Recompute shares across the final displayed rows using one unified denominator so
+        // mixed accepted/rejected keys and within-tolerance differences never yield mismatched
+        // denominators or shares summing past 100%.
+        let displayed_damage: f64 = rows.iter().map(|r| r.damage).sum();
+        let displayed_healing: f64 = rows.iter().map(|r| r.healing).sum();
+        for row in &mut rows {
+            row.share = if displayed_damage > 0.0 {
+                (row.damage / displayed_damage).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            row.healing_share = if displayed_healing > 0.0 {
+                (row.healing / displayed_healing).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+        }
+        rows.sort_by(|a, b| {
+            b.damage
+                .total_cmp(&a.damage)
+                .then_with(|| a.key.cmp(&b.key))
+                .then_with(|| a.card_uid.cmp(&b.card_uid))
+        });
+        rows
     }
 
     /// Operator rows paired with their deployed tiles for head labels. A frame with per-instance
@@ -1310,6 +1434,8 @@ struct WireSnapshot {
     archive_only: bool,
     phase: &'static str,
     detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    collector_kind: Option<&'static str>,
     revision: u64,
     observed_at: Option<f64>,
     game_seconds: Option<f64>,
@@ -1332,6 +1458,8 @@ struct WireSnapshot {
 struct WireRow {
     id: String,
     name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    card_uid: Option<u32>,
     total: f64,
     average_dps: Option<f64>,
     recent_dps: Option<f64>,
@@ -1343,6 +1471,8 @@ struct WireRow {
     true_damage: f64,
     elemental: f64,
     share: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    healing_share: Option<f64>,
 }
 
 /// Deduplicates display updates independently of unfinished observations during pause.
@@ -1350,9 +1480,19 @@ struct WireRow {
 pub struct LiveOutput {
     last: Option<WireSnapshot>,
     paused_at: Option<Position>,
+    collector_kind: Option<&'static str>,
 }
 
 impl LiveOutput {
+    pub fn set_collector_kind(&mut self, kind: Option<&'static str>) {
+        self.collector_kind = kind;
+    }
+
+    /// Clears per-process deduplication state when switching to a replacement collector while
+    /// keeping `last` so emitted `revision` numbers stay strictly monotonic.
+    pub fn on_collector_switch(&mut self) {
+        self.paused_at = None;
+    }
     pub fn emit(
         &mut self,
         board: &mut Board,
@@ -1400,6 +1540,7 @@ impl LiveOutput {
     ) -> Option<String> {
         let revision = self.last.as_ref().map_or(0, |last| last.revision);
         let mut payload = live_snapshot(board, phase, detail, revision, operator_name);
+        payload.collector_kind = self.collector_kind;
         if self.last.as_ref() == Some(&payload) {
             return None;
         }
@@ -1423,8 +1564,13 @@ impl LiveOutput {
         payload.recent_dps = rate(None, false);
         payload.recent_hps = rate(None, true);
         for row in &mut payload.rows {
-            row.recent_dps = rate(Some(&row.id), false);
-            row.recent_hps = rate(Some(&row.id), true);
+            if let (Some(uid), Some(seat)) = (row.card_uid, board.local_seat) {
+                row.recent_dps = instance_rate_for(&board.samples, at, (seat, uid), false);
+                row.recent_hps = instance_rate_for(&board.samples, at, (seat, uid), true);
+            } else {
+                row.recent_dps = rate(Some(&row.id), false);
+                row.recent_hps = rate(Some(&row.id), true);
+            }
         }
         let line = Self::encode(&payload)?;
         last.revision = payload.revision;
@@ -1444,6 +1590,7 @@ impl LiveOutput {
         }
         let last = self.last.as_mut()?;
         let mut payload = live_snapshot(board, "paused", None, last.revision + 1, operator_name);
+        payload.collector_kind = self.collector_kind;
         payload.archive_only = true;
         payload.group_state = Some("lastObserved");
         let line = Self::encode(&payload)?;
@@ -1498,16 +1645,28 @@ fn live_snapshot(
         Some("lastObserved")
     };
     let rows: Vec<WireRow> = board
-        .rows()
+        .display_rows()
         .into_iter()
+        .take(128)
         .map(|row| {
             let mut name = operator_name(&row.key);
             if name.is_empty() || name.len() > 1024 || name.chars().any(char::is_control) {
                 name.clone_from(&row.key);
             }
+            // Always key instance-aware rows by `char_X#<uid>` so mid-round copy additions or
+            // settlement board teardown never mutate `row.id` (preserving GUI peaks & sparklines).
+            let id = match row.card_uid {
+                Some(uid) => format!("{}#{uid}", row.key),
+                None => row.key,
+            };
+            let name = match row.instance_index {
+                Some(index) => format!("{name} #{index}"),
+                None => name,
+            };
             WireRow {
-                id: row.key,
+                id,
                 name,
+                card_uid: row.card_uid,
                 total: clean(row.damage),
                 average_dps: clean_opt(row.average_dps),
                 recent_dps: if !show_rates {
@@ -1527,6 +1686,7 @@ fn live_snapshot(
                 true_damage: clean(row.true_damage),
                 elemental: clean(row.elemental),
                 share: clean(row.share).min(1.0),
+                healing_share: Some(clean(row.healing_share).min(1.0)),
             }
         })
         .collect();
@@ -1534,6 +1694,7 @@ fn live_snapshot(
         archive_only: board.archive_only,
         phase,
         detail,
+        collector_kind: None,
         revision,
         estimated: has_rows.then(|| board.estimated()),
         rate_segment: board.rate_segment,
@@ -3365,5 +3526,325 @@ mod tests {
             let mut input = Input::default();
             assert!(input.feed(&line, |_| {}).is_err(), "accepted invalid {bad}");
         }
+    }
+
+    #[test]
+    fn display_rows_split_duplicate_local_instances_with_stable_numbering() {
+        let mut board = Board::new(None);
+        let now = Instant::now();
+        let ev = fixture::event(1, 1, Phase::Capturing);
+        let mut row = fixture::frame(ev, 2.0, 450.0);
+        row["local_seat"] = 1.into();
+        row["operators"] = serde_json::json!({
+            "char_103_angel": {"physical": 450.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0},
+            "char_002_amiya": {"physical": 0.0, "arts": 200.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0}
+        });
+        row["instances"] = serde_json::json!([
+            {"key": "char_103_angel", "card_uid": 102, "player_index": 1, "physical": 300.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0},
+            {"key": "char_103_angel", "card_uid": 101, "player_index": 1, "physical": 150.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0},
+            {"key": "char_002_amiya", "card_uid": 201, "player_index": 1, "physical": 0.0, "arts": 200.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0},
+            {"key": "char_103_angel", "card_uid": 999, "player_index": 2, "physical": 900.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0}
+        ]);
+        board.follow(ev, now);
+        let mut input = Input::default();
+        input
+            .feed(format!("{row}\n").as_bytes(), |entry| board.observe(entry, now))
+            .unwrap();
+
+        let rows = board.display_rows();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].key, "char_103_angel");
+        assert_eq!(rows[0].card_uid, Some(102));
+        assert_eq!(rows[0].instance_index, Some(2));
+        assert_eq!(rows[0].damage, 300.0);
+
+        assert_eq!(rows[1].key, "char_002_amiya");
+        assert_eq!(rows[1].card_uid, Some(201));
+        assert_eq!(rows[1].instance_index, None);
+        assert_eq!(rows[1].damage, 200.0);
+
+        assert_eq!(rows[2].key, "char_103_angel");
+        assert_eq!(rows[2].card_uid, Some(101));
+        assert_eq!(rows[2].instance_index, Some(1));
+        assert_eq!(rows[2].damage, 150.0);
+
+        let snap = live_snapshot(&board, "live", None, 1, |k| k.to_owned());
+        assert_eq!(snap.rows[0].id, "char_103_angel#102");
+        assert_eq!(snap.rows[0].name, "char_103_angel #2");
+        assert_eq!(snap.rows[0].card_uid, Some(102));
+        assert_eq!(snap.rows[1].id, "char_002_amiya#201");
+        assert_eq!(snap.rows[1].name, "char_002_amiya");
+        assert_eq!(snap.rows[2].id, "char_103_angel#101");
+        assert_eq!(snap.rows[2].name, "char_103_angel #1");
+        assert_eq!(snap.rows[2].card_uid, Some(101));
+    }
+
+    #[test]
+    fn display_rows_keep_aggregate_when_instances_diverge_or_are_incomplete() {
+        let mut board = Board::new(None);
+        let now = Instant::now();
+        let ev = fixture::event(1, 1, Phase::Capturing);
+        // Case 1: carried-forward settlement aggregate = 100, while hook instances updated to 80 + 70 = 150.
+        let mut row = fixture::frame(ev, 2.0, 100.0);
+        row["local_seat"] = 1.into();
+        row["operators"] = serde_json::json!({
+            "char_103_angel": {"physical": 100.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0},
+            "char_002_amiya": {"physical": 0.0, "arts": 1000.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0}
+        });
+        // Case 2: incomplete mid-round attach for char_002_amiya (aggregate 1000 vs single instance 200).
+        row["instances"] = serde_json::json!([
+            {"key": "char_103_angel", "card_uid": 101, "player_index": 1, "physical": 80.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0},
+            {"key": "char_103_angel", "card_uid": 102, "player_index": 1, "physical": 70.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0},
+            {"key": "char_002_amiya", "card_uid": 201, "player_index": 1, "physical": 0.0, "arts": 200.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0}
+        ]);
+        board.follow(ev, now);
+        let mut input = Input::default();
+        input
+            .feed(format!("{row}\n").as_bytes(), |entry| board.observe(entry, now))
+            .unwrap();
+
+        let rows = board.display_rows();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.card_uid.is_none()));
+        assert_eq!(rows[0].key, "char_002_amiya");
+        assert_eq!(rows[0].damage, 1000.0);
+        assert_eq!(rows[1].key, "char_103_angel");
+        assert_eq!(rows[1].damage, 100.0);
+        let share_sum: f64 = rows.iter().map(|r| r.share).sum();
+        assert!((share_sum - 1.0).abs() < 1e-9);
+
+        // Mixed reconciliation case 1: A matches (100 == 100), B mismatches (150 != 100).
+        // Both displayed rows must share one denominator (200 -> 50% + 50%, not 40% + 50%).
+        let mut mixed1 = Board::new(None);
+        let mut r1 = fixture::frame(ev, 3.0, 200.0);
+        r1["local_seat"] = 1.into();
+        r1["operators"] = serde_json::json!({
+            "char_a": {"physical": 100.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0},
+            "char_b": {"physical": 100.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0}
+        });
+        r1["instances"] = serde_json::json!([
+            {"key": "char_a", "card_uid": 1, "player_index": 1, "physical": 100.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0},
+            {"key": "char_b", "card_uid": 2, "player_index": 1, "physical": 150.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0}
+        ]);
+        mixed1.follow(ev, now);
+        let mut in1 = Input::default();
+        in1.feed(format!("{r1}\n").as_bytes(), |entry| mixed1.observe(entry, now))
+            .unwrap();
+        let rows1 = mixed1.display_rows();
+        assert_eq!(rows1.len(), 2);
+        assert!((rows1[0].share - 0.5).abs() < 1e-9);
+        assert!((rows1[1].share - 0.5).abs() < 1e-9);
+
+        // Mixed reconciliation case 2: A within tolerance (102 vs 100), B rejected (20 vs 100).
+        // Displayed rows are 102 and 100 -> unified denominator 202, sum == 100% (not 101%).
+        let mut mixed2 = Board::new(None);
+        let mut r2 = fixture::frame(ev, 4.0, 200.0);
+        r2["local_seat"] = 1.into();
+        r2["operators"] = serde_json::json!({
+            "char_a": {"physical": 100.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0},
+            "char_b": {"physical": 100.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0}
+        });
+        r2["instances"] = serde_json::json!([
+            {"key": "char_a", "card_uid": 1, "player_index": 1, "physical": 102.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0},
+            {"key": "char_b", "card_uid": 2, "player_index": 1, "physical": 20.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 0.0}
+        ]);
+        mixed2.follow(ev, now);
+        let mut in2 = Input::default();
+        in2.feed(format!("{r2}\n").as_bytes(), |entry| mixed2.observe(entry, now))
+            .unwrap();
+        let rows2 = mixed2.display_rows();
+        assert_eq!(rows2.len(), 2);
+        let sum2: f64 = rows2.iter().map(|r| r.share).sum();
+        assert!((sum2 - 1.0).abs() < 1e-9);
+        assert!((rows2[0].share - 102.0 / 202.0).abs() < 1e-9);
+        assert!((rows2[1].share - 100.0 / 202.0).abs() < 1e-9);
+
+        // Mixed healing reconciliation: A & B aggregates 100/100 (damage/healing); instance
+        // healing 102 (accepted within tolerance) vs 20 (rejected -> falls back to 100).
+        // Wire snapshot keeps authoritative totalHealing = 200 while rows carry unified
+        // healingShare over displayed sum 202 (102/202 + 100/202 == 1.0, matching overlay).
+        let mut mixed_heal = Board::new(None);
+        let mut r3 = fixture::frame(ev, 5.0, 200.0);
+        r3["local_seat"] = 1.into();
+        r3["operators"] = serde_json::json!({
+            "char_a": {"physical": 100.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 100.0},
+            "char_b": {"physical": 100.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 100.0}
+        });
+        r3["instances"] = serde_json::json!([
+            {"key": "char_a", "card_uid": 1, "player_index": 1, "physical": 100.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 102.0},
+            {"key": "char_b", "card_uid": 2, "player_index": 1, "physical": 100.0, "arts": 0.0, "true_damage": 0.0, "elemental": 0.0, "healing": 20.0}
+        ]);
+        mixed_heal.follow(ev, now);
+        let mut in3 = Input::default();
+        in3.feed(format!("{r3}\n").as_bytes(), |entry| {
+            mixed_heal.observe(entry, now)
+        })
+        .unwrap();
+        let snap3 = live_snapshot(&mixed_heal, "live", None, 1, |k| k.to_owned());
+        assert_eq!(snap3.total_healing, Some(200.0));
+        assert_eq!(snap3.rows.len(), 2);
+        let hs_a = snap3.rows[0].healing_share.expect("row A healing_share");
+        let hs_b = snap3.rows[1].healing_share.expect("row B healing_share");
+        assert!((hs_a - 102.0 / 202.0).abs() < 1e-9);
+        assert!((hs_b - 100.0 / 202.0).abs() < 1e-9);
+        assert!((hs_a + hs_b - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn next_collector_isolates_disconnect_and_round_watermarks_while_keeping_monotonic_rounds() {
+        let now = Instant::now();
+        let tile = serde_json::json!({
+            "level": "garrison",
+            "width": 55,
+            "height": 36,
+            "units": [{"key": "char_103_angel", "col": 39, "row": 30, "height": 0, "player_index": 1, "card_uid": 101}]
+        });
+
+        // Scenario 1: old collector emitted only Loading on stream 1 and disconnected (`u64::MAX`).
+        let mut board = Board::new(None);
+        board.follow(fixture::event(1, 0, Phase::Loading), now);
+        board.disconnect(1, now);
+        board = board.next_collector();
+
+        let ev1 = fixture::event(1, 1, Phase::Capturing);
+        let mut frame1 = fixture::frame(ev1, 1.0, 9.0);
+        frame1["board"] = tile.clone();
+        board.follow(ev1, now);
+        let mut input = Input::default();
+        input
+            .feed(format!("{frame1}\n").as_bytes(), |entry| board.observe(entry, now))
+            .unwrap();
+        assert!(board.active());
+        assert_eq!(board.total_damage(), 9.0);
+        assert!(board.placement().is_some());
+        let (phase, _) = crate::status::live_phase(&board, true, false, None, None);
+        assert_eq!(phase, "live");
+
+        // Scenario 2: old collector reached round 7 with damage 700; replacement starts at stream 1 round 1 with damage 9.
+        let mut live_out = LiveOutput::default();
+        let mut emitted = Vec::new();
+        let mut old = Board::new(None);
+        let ev7 = fixture::event(1, 7, Phase::Capturing);
+        let frame7 = fixture::frame(ev7, 10.0, 700.0);
+        old.follow(ev7, now);
+        let mut input7 = Input::default();
+        input7
+            .feed(format!("{frame7}\n").as_bytes(), |entry| old.observe(entry, now))
+            .unwrap();
+        live_out.emit(&mut old, None, ("live", None), |k| k.to_owned(), |l| emitted.push(l));
+
+        let mut next = old.next_collector();
+        live_out.on_collector_switch();
+        live_out.emit(&mut next, None, ("starting", None), |k| k.to_owned(), |l| emitted.push(l));
+
+        let ev_new = fixture::event(1, 1, Phase::Capturing);
+        let frame_new = fixture::frame(ev_new, 1.0, 9.0);
+        next.follow(ev_new, now);
+        let mut input_new = Input::default();
+        input_new
+            .feed(format!("{frame_new}\n").as_bytes(), |entry| next.observe(entry, now))
+            .unwrap();
+        live_out.emit(&mut next, None, ("live", None), |k| k.to_owned(), |l| emitted.push(l));
+
+        let parsed: Vec<serde_json::Value> = emitted
+            .iter()
+            .map(|l| serde_json::from_str(l.strip_prefix("live ").unwrap()).unwrap())
+            .collect();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0]["round"], 7);
+        assert_eq!(parsed[0]["total"], 700.0);
+        assert_eq!(parsed[2]["round"], 8);
+        assert_eq!(parsed[2]["total"], 9.0);
+        assert!(parsed[0]["revision"].as_u64().unwrap() < parsed[1]["revision"].as_u64().unwrap());
+        assert!(parsed[1]["revision"].as_u64().unwrap() < parsed[2]["revision"].as_u64().unwrap());
+        assert!(parsed[2]["rateSegment"].as_u64().unwrap() > parsed[0]["rateSegment"].as_u64().unwrap());
+    }
+
+    #[test]
+    fn paused_unsettled_round_retires_to_archive_once_before_collector_switch() {
+        let now = Instant::now();
+        let mut live_out = LiveOutput::default();
+        let mut emitted = Vec::new();
+        let mut board = Board::new(None);
+        let mut input = Input::default();
+
+        // Round 7 reaches 600, then user pauses display.
+        let ev1 = fixture::event(1, 7, Phase::Capturing);
+        let f600 = fixture::frame(ev1, 10.0, 600.0);
+        board.follow(ev1, now);
+        input
+            .feed(format!("{f600}\n").as_bytes(), |entry| board.observe(entry, now))
+            .unwrap();
+        live_out.emit(&mut board, None, ("live", None), |k| k.to_owned(), |l| emitted.push(l));
+
+        let paused = board.freeze();
+        live_out.emit(
+            &mut board,
+            Some(&paused),
+            ("paused", None),
+            |k| k.to_owned(),
+            |l| emitted.push(l),
+        );
+
+        // While paused, unsettled Round 7 frame 700 arrives, then fallback switches collector.
+        let ev2 = fixture::event(2, 7, Phase::Capturing);
+        let f700 = fixture::frame(ev2, 12.0, 700.0);
+        board.follow(ev2, now);
+        input
+            .feed(format!("{f700}\n").as_bytes(), |entry| board.observe(entry, now))
+            .unwrap();
+        live_out.emit(
+            &mut board,
+            Some(&paused),
+            ("paused", None),
+            |k| k.to_owned(),
+            |l| emitted.push(l),
+        );
+
+        // Retire before swapping boards (as `App::switch_collector` does).
+        board.retire_for_switch();
+        live_out.emit(
+            &mut board,
+            Some(&paused),
+            ("paused", None),
+            |k| k.to_owned(),
+            |l| emitted.push(l),
+        );
+
+        let mut next = board.next_collector();
+        live_out.on_collector_switch();
+        let ev_new = fixture::event(1, 1, Phase::Capturing);
+        let f9 = fixture::frame(ev_new, 1.0, 9.0);
+        next.follow(ev_new, now);
+        let mut input_new = Input::default();
+        input_new
+            .feed(format!("{f9}\n").as_bytes(), |entry| next.observe(entry, now))
+            .unwrap();
+        live_out.emit(
+            &mut next,
+            None,
+            ("live", None),
+            |k| k.to_owned(),
+            |l| emitted.push(l),
+        );
+
+        let parsed: Vec<serde_json::Value> = emitted
+            .iter()
+            .map(|l| serde_json::from_str(l.strip_prefix("live ").unwrap()).unwrap())
+            .collect();
+        // Exactly one real waitingBattle/archiveOnly retirement carrying Round 7 total 700.
+        let retired_700: Vec<&serde_json::Value> = parsed
+            .iter()
+            .filter(|s| {
+                s["archiveOnly"] == true
+                    && s["phase"] == "waitingBattle"
+                    && s["round"] == 7
+                    && s["total"] == 700.0
+            })
+            .collect();
+        assert_eq!(retired_700.len(), 1, "emitted: {parsed:?}");
+        let last = parsed.last().unwrap();
+        assert_eq!(last["round"], 8);
+        assert_eq!(last["total"], 9.0);
     }
 }
